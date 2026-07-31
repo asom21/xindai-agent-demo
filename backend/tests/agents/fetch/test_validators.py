@@ -19,6 +19,67 @@ from app.agents.fetch.models import (
 )
 from app.agents.fetch.validators import validate_balance_sheet
 
+BALANCE_FIXED_COMPONENTS: tuple[tuple[str, str, int], ...] = (
+    ("Monetary_Funds", "current_assets", 1),
+    ("Trading_Financial_Assets", "current_assets", 1),
+    ("Notes_Receivable", "current_assets", 1),
+    ("Accounts_Receivable", "current_assets", 1),
+    ("Prepayments", "current_assets", 1),
+    ("Interest_Receivable", "current_assets", 1),
+    ("Dividends_Receivable", "current_assets", 1),
+    ("Other_Receivables", "current_assets", 1),
+    ("Inventory", "current_assets", 1),
+    ("Inventory_Depreciation_Reserve", "current_assets", -1),
+    ("Net_Inventory", "current_assets", 1),
+    ("Unsettled_Current_Asset_Loss_Profit", "current_assets", 1),
+    ("Current_Matured_Noncurrent_Assets", "current_assets", 1),
+    ("Other_Current_Assets", "current_assets", 1),
+    ("Short_Term_Investment", "current_assets", 1),
+    ("Available_Sale_Financial_Assets", "noncurrent_assets", 1),
+    ("Long_Term_Investment", "noncurrent_assets", 1),
+    ("Held_Maturity_Investment", "noncurrent_assets", 1),
+    ("Long_Receivables", "noncurrent_assets", 1),
+    ("Investment_Real_Estate", "noncurrent_assets", 1),
+    ("Original_Fixed_Assets", "noncurrent_assets", 1),
+    ("Accumulated_Depreciation", "noncurrent_assets", -1),
+    ("Net_Fixed_Assets", "noncurrent_assets", 1),
+    ("Construction_In_Progress", "noncurrent_assets", 1),
+    ("Engineering_Materials", "noncurrent_assets", 1),
+    ("Fixed_Assets_Cleanup", "noncurrent_assets", 1),
+    ("Unsettled_Noncurrent_Asset_Loss_Profit", "noncurrent_assets", 1),
+    ("Intangible_Assets", "noncurrent_assets", 1),
+    ("Development_Expenditure", "noncurrent_assets", 1),
+    ("Goodwill", "noncurrent_assets", 1),
+    ("Long_Deferred_Expenses", "noncurrent_assets", 1),
+    ("Deferred_Assets", "noncurrent_assets", 1),
+    ("Other_Noncurrent_Assets", "noncurrent_assets", 1),
+    ("Short_Term_Loans", "current_liabilities", 1),
+    ("Trading_Financial_Liabilities", "current_liabilities", 1),
+    ("Notes_Payable", "current_liabilities", 1),
+    ("Accounts_Payable", "current_liabilities", 1),
+    ("Advance_Receipts", "current_liabilities", 1),
+    ("Employee_Payable", "current_liabilities", 1),
+    ("Taxes_Payable", "current_liabilities", 1),
+    ("Interest_Payable", "current_liabilities", 1),
+    ("Dividends_Payable", "current_liabilities", 1),
+    ("Other_Payables", "current_liabilities", 1),
+    ("Current_Matured_Long_Liabilities", "current_liabilities", 1),
+    ("Other_Current_Liabilities", "current_liabilities", 1),
+    ("Long_Term_Loans", "noncurrent_liabilities", 1),
+    ("Bonds_Payable", "noncurrent_liabilities", 1),
+    ("Long_Payables", "noncurrent_liabilities", 1),
+    ("Special_Payable", "noncurrent_liabilities", 1),
+    ("Estimated_Liabilities", "noncurrent_liabilities", 1),
+    ("Deferred_Income_Tax_Liability", "noncurrent_liabilities", 1),
+    ("Other_Noncurrent_Liabilities", "noncurrent_liabilities", 1),
+    ("Share_Capital", "equity", 1),
+    ("Capital_Reserve", "equity", 1),
+    ("Treasury_Stock", "equity", -1),
+    ("Surplus_Reserve", "equity", 1),
+    ("Undistributed_Profit", "equity", 1),
+    ("Minority_Equity", "equity", 1),
+)
+
 
 def amount_field(
     field_id: str,
@@ -63,7 +124,7 @@ def financial_result(
 
 
 def balance_sheet_fields() -> list[AmountField]:
-    return [
+    fields = [
         amount_field("Monetary_Funds", "40", section="current_assets"),
         amount_field("Inventory", "12", section="current_assets"),
         amount_field(
@@ -151,6 +212,13 @@ def balance_sheet_fields() -> list[AmountField]:
             calculation_role="memo",
         ),
     ]
+    existing_ids = {field.field_id for field in fields}
+    fields.extend(
+        amount_field(field_id, "0", section=section, sign=sign)
+        for field_id, section, sign in BALANCE_FIXED_COMPONENTS
+        if field_id not in existing_ids
+    )
+    return fields
 
 
 @pytest.fixture
@@ -175,11 +243,76 @@ def replace_amount(
     return result.model_copy(update={"periods": periods})
 
 
+def replace_amount_in_period(
+    result: FinancialStatementResult,
+    period_index: int,
+    field_id: str,
+    value: str,
+) -> FinancialStatementResult:
+    periods = list(result.periods)
+    period = periods[period_index]
+    fields = [
+        field.model_copy(update={"value": Decimal(value)})
+        if field.field_id == field_id
+        else field
+        for field in period.fields
+    ]
+    periods[period_index] = period.model_copy(update={"fields": fields})
+    return result.model_copy(update={"periods": periods})
+
+
+def duplicate_period(result: FinancialStatementResult) -> FinancialStatementResult:
+    return result.model_copy(
+        update={"periods": [result.periods[0], result.periods[0].model_copy()]}
+    )
+
+
 def remove_amount(
     result: FinancialStatementResult,
     field_id: str,
 ) -> FinancialStatementResult:
     return replace_amount(result, field_id, None)
+
+
+def delete_amount_field(
+    result: FinancialStatementResult,
+    field_id: str,
+) -> FinancialStatementResult:
+    periods = [
+        period.model_copy(
+            update={
+                "fields": [
+                    field for field in period.fields if field.field_id != field_id
+                ]
+            }
+        )
+        for period in result.periods
+    ]
+    return result.model_copy(update={"periods": periods})
+
+
+def replace_field_metadata(
+    result: FinancialStatementResult,
+    field_id: str,
+    *,
+    section: str | None = None,
+    calculation_role: str | None = None,
+) -> FinancialStatementResult:
+    periods: list[StatementPeriod] = []
+    for period in result.periods:
+        fields: list[AmountField] = []
+        for field in period.fields:
+            if field.field_id != field_id:
+                fields.append(field)
+                continue
+            update: dict[str, object] = {}
+            if section is not None:
+                update["section"] = section
+            if calculation_role is not None:
+                update["calculation_role"] = calculation_role
+            fields.append(field.model_copy(update=update))
+        periods.append(period.model_copy(update={"fields": fields}))
+    return result.model_copy(update={"periods": periods})
 
 
 def values_by_period(result: FinancialStatementResult) -> list[list[Decimal | None]]:
@@ -188,7 +321,13 @@ def values_by_period(result: FinancialStatementResult) -> list[list[Decimal | No
 
 def check_by_name(result: FinancialStatementResult, name: str) -> ValidationCheck:
     assert result.validation is not None
-    return next(check for check in result.validation.checks if check.name == name)
+    matches = [
+        check
+        for check in result.validation.checks
+        if check.name == name or check.name.endswith(f":{name}")
+    ]
+    assert len(matches) == 1
+    return matches[0]
 
 
 def test_balance_sheet_runs_eight_checks(
@@ -201,6 +340,57 @@ def test_balance_sheet_runs_eight_checks(
     assert len(validated.validation.checks) == 8
     assert validated.status == "success"
     assert validated.error_message == balanced_balance_sheet_result.error_message
+
+
+def test_balance_sheet_fixture_contains_every_fixed_component(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    field_ids = {
+        field.field_id for field in balanced_balance_sheet_result.periods[0].fields
+    }
+
+    assert {field_id for field_id, _, _ in BALANCE_FIXED_COMPONENTS} <= field_ids
+
+
+def test_balance_fixed_component_contract_matches_skill_table() -> None:
+    expected_by_section = {
+        section: {
+            field_id
+            for field_id, component_section, _ in BALANCE_FIXED_COMPONENTS
+            if component_section == section
+        }
+        for section in (
+            "current_assets",
+            "noncurrent_assets",
+            "current_liabilities",
+            "noncurrent_liabilities",
+            "equity",
+        )
+    }
+    actual_by_section = {
+        "current_assets": {
+            *fetch_validators.CURRENT_ASSET_COMPONENT_IDS,
+            fetch_validators.INVENTORY_NET_COMPONENT_ID,
+            *fetch_validators.INVENTORY_GROSS_COMPONENT_IDS,
+        },
+        "noncurrent_assets": {
+            *fetch_validators.NONCURRENT_ASSET_COMPONENT_IDS,
+            fetch_validators.FIXED_ASSET_NET_COMPONENT_ID,
+            *fetch_validators.FIXED_ASSET_GROSS_COMPONENT_IDS,
+        },
+        "current_liabilities": set(
+            fetch_validators.CURRENT_LIABILITY_COMPONENT_IDS
+        ),
+        "noncurrent_liabilities": set(
+            fetch_validators.NONCURRENT_LIABILITY_COMPONENT_IDS
+        ),
+        "equity": set(fetch_validators.EQUITY_COMPONENT_IDS),
+    }
+
+    assert actual_by_section == expected_by_section
+    assert frozenset(
+        field_id for field_id, _, _ in BALANCE_FIXED_COMPONENTS
+    ) == fetch_validators.BALANCE_FIXED_COMPONENT_IDS
 
 
 @pytest.mark.parametrize(
@@ -239,6 +429,43 @@ def test_each_balance_sheet_formula_can_fail(
     validated = validate_balance_sheet(broken)
 
     assert check_by_name(validated, check_name).status == "failed"
+
+
+def test_absent_right_side_total_remains_optional(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    without_right_total = delete_amount_field(
+        balanced_balance_sheet_result,
+        "Total_Liability_Equity",
+    )
+
+    validated = validate_balance_sheet(without_right_total)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "passed"
+    assert len(validated.validation.checks) == 8
+
+
+def test_existing_right_side_total_with_none_is_skipped(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    missing_right_total = remove_amount(
+        balanced_balance_sheet_result,
+        "Total_Liability_Equity",
+    )
+
+    validated = validate_balance_sheet(missing_right_total)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "partial"
+    assert validated.status == "validation_warning"
+    assert len(validated.validation.checks) == 8
+    check = check_by_name(
+        validated,
+        "balance.assets_equal_liabilities_and_equity",
+    )
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Total_Liability_Equity"]
 
 
 def test_ten_cents_difference_passes(
@@ -315,6 +542,20 @@ def test_inventory_gross_and_reserve_are_used_when_net_is_missing(
     assert check_by_name(validated, "balance.total_current_assets").status == "passed"
 
 
+def test_inventory_net_value_does_not_require_gross_or_reserve(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    without_gross = delete_amount_field(balanced_balance_sheet_result, "Inventory")
+    without_family = delete_amount_field(
+        without_gross,
+        "Inventory_Depreciation_Reserve",
+    )
+
+    validated = validate_balance_sheet(without_family)
+
+    assert check_by_name(validated, "balance.total_current_assets").status == "passed"
+
+
 def test_fixed_asset_net_value_is_not_double_counted(
     balanced_balance_sheet_result: FinancialStatementResult,
 ) -> None:
@@ -331,6 +572,145 @@ def test_fixed_asset_gross_and_depreciation_are_used_when_net_is_missing(
     validated = validate_balance_sheet(without_net)
 
     assert check_by_name(validated, "balance.total_noncurrent_assets").status == "passed"
+
+
+def test_fixed_asset_net_value_does_not_require_gross_or_depreciation(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    without_gross = delete_amount_field(
+        balanced_balance_sheet_result,
+        "Original_Fixed_Assets",
+    )
+    without_family = delete_amount_field(
+        without_gross,
+        "Accumulated_Depreciation",
+    )
+
+    validated = validate_balance_sheet(without_family)
+
+    assert check_by_name(validated, "balance.total_noncurrent_assets").status == "passed"
+
+
+@pytest.mark.parametrize(
+    ("net_id", "fallback_id", "check_name", "missing_mode"),
+    [
+        (
+            "Net_Inventory",
+            "Inventory",
+            "balance.total_current_assets",
+            "deleted",
+        ),
+        (
+            "Net_Inventory",
+            "Inventory",
+            "balance.total_current_assets",
+            "none",
+        ),
+        (
+            "Net_Inventory",
+            "Inventory_Depreciation_Reserve",
+            "balance.total_current_assets",
+            "deleted",
+        ),
+        (
+            "Net_Inventory",
+            "Inventory_Depreciation_Reserve",
+            "balance.total_current_assets",
+            "none",
+        ),
+        (
+            "Net_Fixed_Assets",
+            "Original_Fixed_Assets",
+            "balance.total_noncurrent_assets",
+            "deleted",
+        ),
+        (
+            "Net_Fixed_Assets",
+            "Original_Fixed_Assets",
+            "balance.total_noncurrent_assets",
+            "none",
+        ),
+        (
+            "Net_Fixed_Assets",
+            "Accumulated_Depreciation",
+            "balance.total_noncurrent_assets",
+            "deleted",
+        ),
+        (
+            "Net_Fixed_Assets",
+            "Accumulated_Depreciation",
+            "balance.total_noncurrent_assets",
+            "none",
+        ),
+    ],
+)
+def test_balance_net_fallback_requires_each_gross_component(
+    balanced_balance_sheet_result: FinancialStatementResult,
+    net_id: str,
+    fallback_id: str,
+    check_name: str,
+    missing_mode: str,
+) -> None:
+    without_net = remove_amount(balanced_balance_sheet_result, net_id)
+    if missing_mode == "deleted":
+        broken = delete_amount_field(without_net, fallback_id)
+    else:
+        broken = remove_amount(without_net, fallback_id)
+
+    validated = validate_balance_sheet(broken)
+
+    check = check_by_name(validated, check_name)
+    assert check.status == "skipped"
+    assert fallback_id in check.missing_fields
+
+
+def test_deleted_fixed_component_cannot_be_hidden_by_adjusting_subtotals(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    broken = delete_amount_field(balanced_balance_sheet_result, "Monetary_Funds")
+    for field_id, value in (
+        ("Total_Current_Assets", "10"),
+        ("Total_Assets", "60"),
+        ("Undistributed_Profit", "-25"),
+        ("Total_Equity", "10"),
+        ("Total_Liability_Equity", "60"),
+    ):
+        broken = replace_amount(broken, field_id, value)
+
+    validated = validate_balance_sheet(broken)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "partial"
+    assert not any(check.status == "failed" for check in validated.validation.checks)
+    check = check_by_name(validated, "balance.total_current_assets")
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Monetary_Funds"]
+
+
+@pytest.mark.parametrize(
+    ("field_id", "metadata"),
+    [
+        ("Trading_Financial_Assets", {"calculation_role": "memo"}),
+        ("Notes_Receivable", {"section": "other"}),
+    ],
+)
+def test_fixed_component_with_wrong_metadata_is_skipped(
+    balanced_balance_sheet_result: FinancialStatementResult,
+    field_id: str,
+    metadata: dict[str, str],
+) -> None:
+    broken = replace_field_metadata(
+        balanced_balance_sheet_result,
+        field_id,
+        section=metadata.get("section"),
+        calculation_role=metadata.get("calculation_role"),
+    )
+
+    validated = validate_balance_sheet(broken)
+
+    check = check_by_name(validated, "balance.total_current_assets")
+    assert check.status == "skipped"
+    assert field_id in check.missing_fields
 
 
 def test_new_standard_component_participates_by_section(
@@ -878,6 +1258,78 @@ def test_income_expenses_preserve_existing_negative_sign(
     assert validated.validation.status == "passed"
 
 
+def test_balance_sheet_two_periods_have_unique_locatable_check_names() -> None:
+    result = financial_result(MaterialType.BALANCE_SHEET, balance_sheet_fields())
+    two_periods = duplicate_period(result)
+    broken_second_period = replace_amount_in_period(
+        two_periods,
+        1,
+        "Total_Assets",
+        "100.11",
+    )
+
+    validated = validate_balance_sheet(broken_second_period)
+
+    assert validated.validation is not None
+    checks = validated.validation.checks
+    names = [check.name for check in checks]
+    assert len(checks) == 16
+    assert len(names) == len(set(names))
+    by_name = {check.name: check for check in checks}
+    assert (
+        by_name["period[0]:2024:balance.total_assets_from_sections"].status
+        == "passed"
+    )
+    assert (
+        by_name["period[1]:2024:balance.total_assets_from_sections"].status
+        == "failed"
+    )
+
+
+def test_cash_flow_two_periods_have_unique_locatable_check_names() -> None:
+    result = financial_result(MaterialType.CASH_FLOW_STATEMENT, cash_flow_fields())
+    two_periods = duplicate_period(result)
+    broken_second_period = replace_amount_in_period(
+        two_periods,
+        1,
+        "Total_Operating_Inflow",
+        "130.11",
+    )
+
+    validated = fetch_validators.validate_cash_flow_statement(broken_second_period)
+
+    assert validated.validation is not None
+    checks = validated.validation.checks
+    names = [check.name for check in checks]
+    assert len(checks) == 20
+    assert len(names) == len(set(names))
+    by_name = {check.name: check for check in checks}
+    assert by_name["period[0]:2024:cash.total_operating_inflow"].status == "passed"
+    assert by_name["period[1]:2024:cash.total_operating_inflow"].status == "failed"
+
+
+def test_income_statement_two_periods_have_unique_locatable_check_names() -> None:
+    result = financial_result(MaterialType.INCOME_STATEMENT, income_statement_fields())
+    two_periods = duplicate_period(result)
+    broken_second_period = replace_amount_in_period(
+        two_periods,
+        1,
+        "Main_Business_Profit",
+        "100.11",
+    )
+
+    validated = fetch_validators.validate_income_statement(broken_second_period)
+
+    assert validated.validation is not None
+    checks = validated.validation.checks
+    names = [check.name for check in checks]
+    assert len(checks) == 8
+    assert len(names) == len(set(names))
+    by_name = {check.name: check for check in checks}
+    assert by_name["period[0]:2024:income.main_business_profit"].status == "passed"
+    assert by_name["period[1]:2024:income.main_business_profit"].status == "failed"
+
+
 def source_field(name: str, value: str | None) -> SourceField:
     return SourceField(name=name, value=value, confidence=99)
 
@@ -1108,3 +1560,45 @@ def test_other_material_rejects_negative_page_indexes_without_rewriting_sections
 
     assert other_check_by_name(validated, "other.page_indexes_nonnegative").status == "failed"
     assert validated.sections == broken.sections
+
+
+def test_all_validators_only_change_status_and_validation() -> None:
+    balance = financial_result(MaterialType.BALANCE_SHEET, balance_sheet_fields())
+    balance_before = balance.model_dump()
+    validated_balance = validate_balance_sheet(balance)
+    assert balance.model_dump() == balance_before
+    assert validated_balance.model_dump(exclude={"status", "validation"}) == (
+        balance.model_dump(exclude={"status", "validation"})
+    )
+
+    cash_flow = financial_result(MaterialType.CASH_FLOW_STATEMENT, cash_flow_fields())
+    cash_flow_before = cash_flow.model_dump()
+    validated_cash_flow = fetch_validators.validate_cash_flow_statement(cash_flow)
+    assert cash_flow.model_dump() == cash_flow_before
+    assert validated_cash_flow.model_dump(exclude={"status", "validation"}) == (
+        cash_flow.model_dump(exclude={"status", "validation"})
+    )
+
+    income = financial_result(MaterialType.INCOME_STATEMENT, income_statement_fields())
+    income_before = income.model_dump()
+    validated_income = fetch_validators.validate_income_statement(income)
+    assert income.model_dump() == income_before
+    assert validated_income.model_dump(exclude={"status", "validation"}) == (
+        income.model_dump(exclude={"status", "validation"})
+    )
+
+    account = account_statement_result()
+    account_before = account.model_dump()
+    validated_account = fetch_validators.validate_account_statement(account)
+    assert account.model_dump() == account_before
+    assert validated_account.model_dump(exclude={"status", "validation"}) == (
+        account.model_dump(exclude={"status", "validation"})
+    )
+
+    other = other_material_result()
+    other_before = other.model_dump()
+    validated_other = fetch_validators.validate_other_material(other, list(other.tags))
+    assert other.model_dump() == other_before
+    assert validated_other.model_dump(exclude={"status", "validation"}) == (
+        other.model_dump(exclude={"status", "validation"})
+    )

@@ -16,6 +16,95 @@ TOLERANCE = Decimal("0.10")
 
 FieldIndex = dict[str, AmountField]
 
+CURRENT_ASSET_COMPONENT_IDS = (
+    "Monetary_Funds",
+    "Trading_Financial_Assets",
+    "Notes_Receivable",
+    "Accounts_Receivable",
+    "Prepayments",
+    "Interest_Receivable",
+    "Dividends_Receivable",
+    "Other_Receivables",
+    "Unsettled_Current_Asset_Loss_Profit",
+    "Current_Matured_Noncurrent_Assets",
+    "Other_Current_Assets",
+    "Short_Term_Investment",
+)
+INVENTORY_NET_COMPONENT_ID = "Net_Inventory"
+INVENTORY_GROSS_COMPONENT_IDS = (
+    "Inventory",
+    "Inventory_Depreciation_Reserve",
+)
+
+NONCURRENT_ASSET_COMPONENT_IDS = (
+    "Available_Sale_Financial_Assets",
+    "Long_Term_Investment",
+    "Held_Maturity_Investment",
+    "Long_Receivables",
+    "Investment_Real_Estate",
+    "Construction_In_Progress",
+    "Engineering_Materials",
+    "Fixed_Assets_Cleanup",
+    "Unsettled_Noncurrent_Asset_Loss_Profit",
+    "Intangible_Assets",
+    "Development_Expenditure",
+    "Goodwill",
+    "Long_Deferred_Expenses",
+    "Deferred_Assets",
+    "Other_Noncurrent_Assets",
+)
+FIXED_ASSET_NET_COMPONENT_ID = "Net_Fixed_Assets"
+FIXED_ASSET_GROSS_COMPONENT_IDS = (
+    "Original_Fixed_Assets",
+    "Accumulated_Depreciation",
+)
+
+CURRENT_LIABILITY_COMPONENT_IDS = (
+    "Short_Term_Loans",
+    "Trading_Financial_Liabilities",
+    "Notes_Payable",
+    "Accounts_Payable",
+    "Advance_Receipts",
+    "Employee_Payable",
+    "Taxes_Payable",
+    "Interest_Payable",
+    "Dividends_Payable",
+    "Other_Payables",
+    "Current_Matured_Long_Liabilities",
+    "Other_Current_Liabilities",
+)
+NONCURRENT_LIABILITY_COMPONENT_IDS = (
+    "Long_Term_Loans",
+    "Bonds_Payable",
+    "Long_Payables",
+    "Special_Payable",
+    "Estimated_Liabilities",
+    "Deferred_Income_Tax_Liability",
+    "Other_Noncurrent_Liabilities",
+)
+EQUITY_COMPONENT_IDS = (
+    "Share_Capital",
+    "Capital_Reserve",
+    "Treasury_Stock",
+    "Surplus_Reserve",
+    "Undistributed_Profit",
+    "Minority_Equity",
+)
+
+BALANCE_FIXED_COMPONENT_IDS = frozenset(
+    (
+        *CURRENT_ASSET_COMPONENT_IDS,
+        INVENTORY_NET_COMPONENT_ID,
+        *INVENTORY_GROSS_COMPONENT_IDS,
+        *NONCURRENT_ASSET_COMPONENT_IDS,
+        FIXED_ASSET_NET_COMPONENT_ID,
+        *FIXED_ASSET_GROSS_COMPONENT_IDS,
+        *CURRENT_LIABILITY_COMPONENT_IDS,
+        *NONCURRENT_LIABILITY_COMPONENT_IDS,
+        *EQUITY_COMPONENT_IDS,
+    )
+)
+
 
 def _unique(items: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(items))
@@ -54,8 +143,11 @@ def _calculation_check(
     operand_ids: list[str],
     calculate_expected: Callable[[list[Decimal]], Decimal] = _sum_decimals,
     normalize_actual: Callable[[Decimal], Decimal] | None = None,
+    additional_missing_fields: Iterable[str] = (),
 ) -> ValidationCheck:
-    missing_operands = _missing(index, operand_ids)
+    missing_operands = _unique(
+        [*additional_missing_fields, *_missing(index, operand_ids)]
+    )
     target = index.get(target_id)
     actual = None if target is None else target.value
     if actual is not None and normalize_actual is not None:
@@ -98,23 +190,36 @@ def _section_component_check(
     index: FieldIndex,
     target_id: str,
     section: str,
-    excluded_ids: set[str] | None = None,
+    required_component_ids: tuple[str, ...],
 ) -> ValidationCheck:
-    excluded = excluded_ids or set()
-    operands = [
+    additional_components = [
         field
         for field in index.values()
         if field.section == section
         and field.calculation_role == "component"
-        and field.field_id not in excluded
+        and field.field_id not in BALANCE_FIXED_COMPONENT_IDS
     ]
-    operand_ids = [field.field_id for field in operands]
+    operand_ids = _unique(
+        [
+            *required_component_ids,
+            *(field.field_id for field in additional_components),
+        ]
+    )
+    operands = [index[field_id] for field_id in operand_ids if field_id in index]
+    invalid_required_components = [
+        field_id
+        for field_id in required_component_ids
+        if (field := index.get(field_id)) is not None
+        and field.value is not None
+        and (field.section != section or field.calculation_role != "component")
+    ]
 
     return _calculation_check(
         name=name,
         index=index,
         target_id=target_id,
         operand_ids=operand_ids,
+        additional_missing_fields=invalid_required_components,
         calculate_expected=lambda _: sum(
             (
                 signed
@@ -124,6 +229,17 @@ def _section_component_check(
             Decimal(0),
         ),
     )
+
+
+def _net_or_gross_component_ids(
+    index: FieldIndex,
+    net_component_id: str,
+    gross_component_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    net_component = index.get(net_component_id)
+    if net_component is not None and net_component.value is not None:
+        return (net_component_id,)
+    return gross_component_ids
 
 
 def apply_validation[
@@ -153,14 +269,22 @@ def apply_validation[
 
 def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationCheck]:
     index = _field_index(period)
-
-    inventory_exclusions = {"Inventory", "Inventory_Depreciation_Reserve"}
-    if index.get("Net_Inventory") is None or index["Net_Inventory"].value is None:
-        inventory_exclusions = {"Net_Inventory"}
-
-    fixed_asset_exclusions = {"Original_Fixed_Assets", "Accumulated_Depreciation"}
-    if index.get("Net_Fixed_Assets") is None or index["Net_Fixed_Assets"].value is None:
-        fixed_asset_exclusions = {"Net_Fixed_Assets"}
+    current_asset_components = (
+        *CURRENT_ASSET_COMPONENT_IDS,
+        *_net_or_gross_component_ids(
+            index,
+            INVENTORY_NET_COMPONENT_ID,
+            INVENTORY_GROSS_COMPONENT_IDS,
+        ),
+    )
+    noncurrent_asset_components = (
+        *NONCURRENT_ASSET_COMPONENT_IDS,
+        *_net_or_gross_component_ids(
+            index,
+            FIXED_ASSET_NET_COMPONENT_ID,
+            FIXED_ASSET_GROSS_COMPONENT_IDS,
+        ),
+    )
 
     checks = [
         _section_component_check(
@@ -168,14 +292,14 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
             index=index,
             target_id="Total_Current_Assets",
             section="current_assets",
-            excluded_ids=inventory_exclusions,
+            required_component_ids=current_asset_components,
         ),
         _section_component_check(
             name="balance.total_noncurrent_assets",
             index=index,
             target_id="Total_Noncurrent_Assets",
             section="noncurrent_assets",
-            excluded_ids=fixed_asset_exclusions,
+            required_component_ids=noncurrent_asset_components,
         ),
         _calculation_check(
             name="balance.total_assets_from_sections",
@@ -188,12 +312,14 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
             index=index,
             target_id="Total_Current_Liabilities",
             section="current_liabilities",
+            required_component_ids=CURRENT_LIABILITY_COMPONENT_IDS,
         ),
         _section_component_check(
             name="balance.total_noncurrent_liabilities",
             index=index,
             target_id="Total_Noncurrent_Liabilities",
             section="noncurrent_liabilities",
+            required_component_ids=NONCURRENT_LIABILITY_COMPONENT_IDS,
         ),
         _calculation_check(
             name="balance.total_liabilities",
@@ -209,6 +335,7 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
             index=index,
             target_id="Total_Equity",
             section="equity",
+            required_component_ids=EQUITY_COMPONENT_IDS,
         ),
         _balance_reconciliation_check(index),
     ]
@@ -229,7 +356,19 @@ def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
         if liabilities is not None and equity is not None:
             expected = liabilities + equity
 
-    missing_fields = _unique([*_missing(index, [target_id]), *missing_operands])
+    right_side_total = index.get("Total_Liability_Equity")
+    missing_right_side_total = (
+        ["Total_Liability_Equity"]
+        if right_side_total is not None and right_side_total.value is None
+        else []
+    )
+    missing_fields = _unique(
+        [
+            *_missing(index, [target_id]),
+            *missing_operands,
+            *missing_right_side_total,
+        ]
+    )
     if missing_fields:
         return ValidationCheck(
             name=name,
@@ -243,7 +382,6 @@ def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
     if expected is None or actual is None:
         raise AssertionError("complete balance reconciliation unexpectedly lacks values")
     differences = [abs(actual - expected)]
-    right_side_total = index.get("Total_Liability_Equity")
     if right_side_total is not None and right_side_total.value is not None:
         differences.append(abs(right_side_total.value - expected))
     difference = max(differences)
@@ -256,13 +394,28 @@ def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
     )
 
 
+def _with_period_context(
+    period_index: int,
+    period: StatementPeriod,
+    checks: list[ValidationCheck],
+) -> list[ValidationCheck]:
+    prefix = f"period[{period_index}]:{period.report_year}:"
+    return [
+        check.model_copy(update={"name": f"{prefix}{check.name}"}) for check in checks
+    ]
+
+
 def validate_balance_sheet(
     result: FinancialStatementResult,
 ) -> FinancialStatementResult:
     checks = [
         check
-        for period in result.periods
-        for check in _balance_sheet_period_checks(period)
+        for period_index, period in enumerate(result.periods)
+        for check in _with_period_context(
+            period_index,
+            period,
+            _balance_sheet_period_checks(period),
+        )
     ]
     return apply_validation(result, checks)
 
@@ -410,7 +563,13 @@ def validate_cash_flow_statement(
     result: FinancialStatementResult,
 ) -> FinancialStatementResult:
     checks = [
-        check for period in result.periods for check in _cash_flow_period_checks(period)
+        check
+        for period_index, period in enumerate(result.periods)
+        for check in _with_period_context(
+            period_index,
+            period,
+            _cash_flow_period_checks(period),
+        )
     ]
     return apply_validation(result, checks)
 
@@ -489,8 +648,12 @@ def validate_income_statement(
 ) -> FinancialStatementResult:
     checks = [
         check
-        for period in result.periods
-        for check in _income_statement_period_checks(period)
+        for period_index, period in enumerate(result.periods)
+        for check in _with_period_context(
+            period_index,
+            period,
+            _income_statement_period_checks(period),
+        )
     ]
     return apply_validation(result, checks)
 
