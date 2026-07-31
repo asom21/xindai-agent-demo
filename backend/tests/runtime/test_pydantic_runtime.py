@@ -36,10 +36,11 @@ from app.agents.fetch.models import (
 )
 from app.agents.fetch.router import FetchRoute, FetchRouteTable
 from app.runtime.events import RunEvent, UsageSnapshot
-from app.runtime.pydantic_runtime import PydanticFetchRuntime
+from app.runtime.pydantic_runtime import CapabilityLoadError, PydanticFetchRuntime
 from app.runtime.skills import SkillRegistry
 
 THINKING_SECRET = "THINKING_CONTENT_MUST_NEVER_LEAK"
+THINKING_SIGNATURE_SECRET = "THINKING_SIGNATURE_MUST_NEVER_LEAK"
 SKILL_BODY_SECRET = "SKILL_BODY_MUST_NEVER_LEAK"
 PROMPT_SECRET = "PROMPT_MUST_NEVER_LEAK"
 OUTPUT_SECRET = "MODEL_OUTPUT_MUST_NEVER_LEAK"
@@ -164,8 +165,12 @@ def _function_model(
         else:
             capability_id = _catalog_capability_id(info.instructions)
 
-        yield {0: DeltaThinkingPart(content="thinking-start")}
-        yield {0: DeltaThinkingPart(content=THINKING_SECRET)}
+        yield {
+            0: DeltaThinkingPart(
+                content=THINKING_SECRET,
+                signature=THINKING_SIGNATURE_SECRET,
+            )
+        }
         if not loaded:
             load_tools = [tool for tool in info.function_tools if tool.name == "load_capability"]
             assert len(load_tools) == 1
@@ -190,6 +195,43 @@ def _function_model(
     return FunctionModel(
         stream_function=stream_function,
         model_name="task8-function-model",
+        profile=ModelProfile(
+            supports_json_schema_output=True,
+            supports_json_object_output=True,
+            supports_thinking=True,
+        ),
+    )
+
+
+def _skipping_function_model(model_request_count: list[int]) -> FunctionModel:
+    async def stream_function(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> AsyncIterator[DeltaThinkingCalls | DeltaToolCalls]:
+        del messages
+        model_request_count[0] += 1
+        capability_id = _catalog_capability_id(info.instructions)
+        yield {
+            0: DeltaThinkingPart(
+                content=THINKING_SECRET,
+                signature=THINKING_SIGNATURE_SECRET,
+            )
+        }
+        assert len(info.output_tools) == 1
+        payload = _output_payload(capability_id)
+        if capability_id == "balance-sheet-extraction":
+            payload["error_message"] = OUTPUT_SECRET
+        yield {
+            1: DeltaToolCall(
+                name=info.output_tools[0].name,
+                json_args=json.dumps(payload, ensure_ascii=False),
+                tool_call_id=f"output-without-capability-{model_request_count[0]}",
+            )
+        }
+
+    return FunctionModel(
+        stream_function=stream_function,
+        model_name="task8-skipping-function-model",
         profile=ModelProfile(
             supports_json_schema_output=True,
             supports_json_object_output=True,
@@ -236,6 +278,7 @@ async def test_intent_run_loads_only_intent_skill(
 
     assert result.output.document_type is MaterialType.BALANCE_SHEET
     assert result.loaded_capabilities == {"document-type-routing"}
+    assert result.model_request_count == 2
 
 
 async def test_business_run_loads_only_selected_skill(
@@ -254,6 +297,81 @@ async def test_business_run_loads_only_selected_skill(
 
     assert isinstance(result.output, FinancialStatementResult)
     assert result.loaded_capabilities == {"balance-sheet-extraction"}
+    assert result.model_request_count == 2
+
+
+async def test_intent_rejects_valid_output_when_capability_was_not_loaded(
+    runtime_with_function_model: RuntimeFixture,
+) -> None:
+    usage = RunUsage()
+    collector = EventCollector()
+    model_request_count = [0]
+    runtime = PydanticFetchRuntime(
+        model=_skipping_function_model(model_request_count),
+        skill_registry=runtime_with_function_model.registry,
+        route_table=runtime_with_function_model.route_table,
+    )
+
+    with pytest.raises(CapabilityLoadError) as error:
+        await runtime.run_intent(
+            prompt=PROMPT_SECRET,
+            thinking_level=ThinkingLevel.HIGH,
+            usage=usage,
+            usage_limits=UsageLimits(request_limit=8),
+            emit=collector,
+        )
+
+    assert str(error.value) == (
+        "required capability was not loaded: document-type-routing"
+    )
+    assert usage.requests == 1
+    assert model_request_count == [1]
+    assert [event.event_type for event in collector.events].count(
+        "model.request.completed"
+    ) == 1
+    public_dump = json.dumps(
+        [event.model_dump(mode="json", exclude_none=True) for event in collector.events],
+        ensure_ascii=False,
+    )
+    for secret in (
+        THINKING_SECRET,
+        THINKING_SIGNATURE_SECRET,
+        SKILL_BODY_SECRET,
+        PROMPT_SECRET,
+        OUTPUT_SECRET,
+    ):
+        assert secret not in public_dump
+        assert secret not in str(error.value)
+
+
+async def test_extraction_rejects_valid_output_when_capability_was_not_loaded(
+    runtime_with_function_model: RuntimeFixture,
+) -> None:
+    usage = RunUsage()
+    model_request_count = [0]
+    runtime = PydanticFetchRuntime(
+        model=_skipping_function_model(model_request_count),
+        skill_registry=runtime_with_function_model.registry,
+        route_table=runtime_with_function_model.route_table,
+    )
+
+    with pytest.raises(CapabilityLoadError) as error:
+        await runtime.run_extraction(
+            route=runtime_with_function_model.route_table.select(
+                MaterialType.BALANCE_SHEET
+            ),
+            prompt=PROMPT_SECRET,
+            thinking_level=ThinkingLevel.LOW,
+            usage=usage,
+            usage_limits=UsageLimits(request_limit=8),
+            emit=EventCollector(),
+        )
+
+    assert str(error.value) == (
+        "required capability was not loaded: balance-sheet-extraction"
+    )
+    assert usage.requests == 1
+    assert model_request_count == [1]
 
 
 async def test_same_thinking_level_reaches_both_runs(
@@ -467,7 +585,13 @@ async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
         [event.model_dump(mode="json", exclude_none=True) for event in collector.events],
         ensure_ascii=False,
     )
-    for secret in (THINKING_SECRET, SKILL_BODY_SECRET, PROMPT_SECRET, OUTPUT_SECRET):
+    for secret in (
+        THINKING_SECRET,
+        THINKING_SIGNATURE_SECRET,
+        SKILL_BODY_SECRET,
+        PROMPT_SECRET,
+        OUTPUT_SECRET,
+    ):
         assert secret not in public_dump
     assert "instructions" not in public_dump.lower()
 

@@ -11,7 +11,9 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
+    PartStartEvent,
     RunContext,
+    ThinkingPart,
     ThinkingPartDelta,
 )
 from pydantic_ai.messages import LoadCapabilityCallPart, LoadCapabilityReturnPart
@@ -66,6 +68,13 @@ type BusinessRuntimeRunResult = (
 )
 
 
+class CapabilityLoadError(RuntimeError):
+    def __init__(self, expected_capability_id: str) -> None:
+        super().__init__(
+            f"required capability was not loaded: {expected_capability_id}"
+        )
+
+
 class _RunEventTranslator:
     def __init__(
         self,
@@ -115,10 +124,15 @@ class _RunEventTranslator:
                             data=PublicEventData(capability_id=capability_id),
                         )
                     )
-            elif (
-                isinstance(event, PartDeltaEvent)
-                and isinstance(event.delta, ThinkingPartDelta)
-                and not self._thinking_emitted
+            elif not self._thinking_emitted and (
+                (
+                    isinstance(event, PartStartEvent)
+                    and isinstance(event.part, ThinkingPart)
+                )
+                or (
+                    isinstance(event, PartDeltaEvent)
+                    and isinstance(event.delta, ThinkingPartDelta)
+                )
             ):
                 self._thinking_emitted = True
                 await self.emit(
@@ -155,6 +169,7 @@ class PydanticFetchRuntime:
         skill_registry: SkillRegistry,
         route_table: FetchRouteTable,
     ) -> None:
+        self._intent_skill_id = route_table.intent_skill
         self._intent_agent = self._create_agent(
             model=model,
             skill_registry=skill_registry,
@@ -248,6 +263,7 @@ class PydanticFetchRuntime:
             emit=emit,
             stage="intent",
             run_id=run_id,
+            expected_capability_id=self._intent_skill_id,
         )
 
     async def run_extraction(
@@ -277,6 +293,7 @@ class PydanticFetchRuntime:
                 emit=emit,
                 stage="extraction",
                 run_id=run_id,
+                expected_capability_id=route.skill_id,
             )
         if route.output_kind == OutputKind.ACCOUNT_STATEMENT:
             agent = self._account_agents.get(route.skill_id)
@@ -291,6 +308,7 @@ class PydanticFetchRuntime:
                 emit=emit,
                 stage="extraction",
                 run_id=run_id,
+                expected_capability_id=route.skill_id,
             )
         if route.output_kind == OutputKind.OTHER_MATERIAL:
             agent = self._other_agents.get(route.skill_id)
@@ -305,6 +323,7 @@ class PydanticFetchRuntime:
                 emit=emit,
                 stage="extraction",
                 run_id=run_id,
+                expected_capability_id=route.skill_id,
             )
         raise ValueError("registered route has an unsupported output kind")
 
@@ -319,6 +338,7 @@ class PydanticFetchRuntime:
         emit: EventEmitter,
         stage: StageName,
         run_id: UUID | None,
+        expected_capability_id: str,
     ) -> RuntimeRunResult[AgentOutputT]:
         resolved_run_id = run_id or uuid4()
         usage_before = UsageSnapshot.from_usage(usage)
@@ -337,6 +357,8 @@ class PydanticFetchRuntime:
             run_id=str(resolved_run_id),
         )
         usage_delta = UsageSnapshot.from_usage(usage).delta_from(usage_before)
+        if translator.loaded_capabilities != {expected_capability_id}:
+            raise CapabilityLoadError(expected_capability_id)
         return RuntimeRunResult(
             output=result.output,
             usage_delta=usage_delta,
