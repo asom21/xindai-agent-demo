@@ -8,9 +8,11 @@ from uuid import UUID, uuid4
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     RunContext,
     ThinkingPart,
@@ -88,9 +90,11 @@ class _RunEventTranslator:
         self.stage: StageName = stage
         self.emit = emit
         self.loaded_capabilities: set[str] = set()
+        self.capability_loaded_request_count: int | None = None
         self.model_request_count = 0
-        self._usage_snapshot = usage_before
+        self._settled_usage = usage_before
         self._capability_id_by_tool_call_id: dict[str, str] = {}
+        self._pending_model_request = False
         self._thinking_emitted = False
 
     async def __call__(
@@ -98,8 +102,13 @@ class _RunEventTranslator:
         ctx: RunContext[None],
         events: AsyncIterable[AgentStreamEvent],
     ) -> None:
-        before = self._usage_snapshot
+        saw_model_stream_event = False
         async for event in events:
+            if isinstance(
+                event,
+                PartStartEvent | PartDeltaEvent | PartEndEvent | FinalResultEvent,
+            ):
+                saw_model_stream_event = True
             if isinstance(event, FunctionToolCallEvent) and isinstance(
                 event.part,
                 LoadCapabilityCallPart,
@@ -114,13 +123,14 @@ class _RunEventTranslator:
                 capability_id = self._capability_id_by_tool_call_id.get(event.tool_call_id)
                 if capability_id is not None and capability_id not in self.loaded_capabilities:
                     self.loaded_capabilities.add(capability_id)
+                    self.capability_loaded_request_count = ctx.usage.requests
                     await self.emit(
                         RunEvent(
                             run_id=self.run_id,
                             event_type="capability.loaded",
                             stage=self.stage,
                             status="completed",
-                            message="能力已加载",
+                            message=f"已加载 {capability_id}",
                             data=PublicEventData(capability_id=capability_id),
                         )
                     )
@@ -145,21 +155,39 @@ class _RunEventTranslator:
                     )
                 )
 
-        self._usage_snapshot = UsageSnapshot.from_usage(ctx.usage)
-        request_usage = self._usage_snapshot.delta_from(before)
-        if request_usage.requests > 0:
-            self.model_request_count += request_usage.requests
-            await self.emit(
-                RunEvent(
-                    run_id=self.run_id,
-                    event_type="model.request.completed",
-                    stage=self.stage,
-                    status="completed",
-                    message="模型请求已完成",
-                    usage_delta=request_usage,
-                    data=PublicEventData(model_request_count=self.model_request_count),
-                )
+        if saw_model_stream_event:
+            self._pending_model_request = True
+        elif self._pending_model_request:
+            await self._settle_pending(UsageSnapshot.from_usage(ctx.usage))
+
+    async def finalize(self, final_usage: UsageSnapshot) -> None:
+        if self._pending_model_request:
+            await self._settle_pending(final_usage)
+
+    async def _settle_pending(self, current_usage: UsageSnapshot) -> None:
+        request_usage = current_usage.delta_from(self._settled_usage)
+        if request_usage.requests == 0:
+            return
+        if request_usage.requests != 1:
+            raise RuntimeError("model request usage attribution failed")
+
+        next_model_request_count = self.model_request_count + 1
+        await self.emit(
+            RunEvent(
+                run_id=self.run_id,
+                event_type="model.request.completed",
+                stage=self.stage,
+                status="completed",
+                message="模型请求已完成",
+                usage_delta=request_usage,
+                data=PublicEventData(
+                    model_request_count=next_model_request_count
+                ),
             )
+        )
+        self.model_request_count = next_model_request_count
+        self._settled_usage = current_usage
+        self._pending_model_request = False
 
 
 class PydanticFetchRuntime:
@@ -348,16 +376,25 @@ class PydanticFetchRuntime:
             emit=emit,
             usage_before=usage_before,
         )
-        result = await agent.run(
-            prompt,
-            model_settings=model_settings_for_thinking(thinking_level),
-            usage=usage,
-            usage_limits=usage_limits,
-            event_stream_handler=translator,
-            run_id=str(resolved_run_id),
-        )
+        try:
+            result = await agent.run(
+                prompt,
+                model_settings=model_settings_for_thinking(thinking_level),
+                usage=usage,
+                usage_limits=usage_limits,
+                event_stream_handler=translator,
+                run_id=str(resolved_run_id),
+            )
+        except Exception:
+            await translator.finalize(UsageSnapshot.from_usage(usage))
+            raise
+        await translator.finalize(UsageSnapshot.from_usage(usage))
         usage_delta = UsageSnapshot.from_usage(usage).delta_from(usage_before)
-        if translator.loaded_capabilities != {expected_capability_id}:
+        if (
+            translator.loaded_capabilities != {expected_capability_id}
+            or translator.capability_loaded_request_count is None
+            or usage.requests <= translator.capability_loaded_request_count
+        ):
             raise CapabilityLoadError(expected_capability_id)
         return RuntimeRunResult(
             output=result.output,

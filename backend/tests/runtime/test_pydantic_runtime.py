@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -74,6 +75,18 @@ class RuntimeFixture:
     registry: SkillRegistry
     captured_thinking: list[object]
     model_request_count: list[int]
+
+
+def _sum_usage_snapshots(snapshots: Sequence[UsageSnapshot]) -> UsageSnapshot:
+    return UsageSnapshot(
+        requests=sum(snapshot.requests for snapshot in snapshots),
+        tool_calls=sum(snapshot.tool_calls for snapshot in snapshots),
+        input_tokens=sum(snapshot.input_tokens for snapshot in snapshots),
+        output_tokens=sum(snapshot.output_tokens for snapshot in snapshots),
+        cache_read_tokens=sum(snapshot.cache_read_tokens for snapshot in snapshots),
+        cache_write_tokens=sum(snapshot.cache_write_tokens for snapshot in snapshots),
+        total_tokens=sum(snapshot.total_tokens for snapshot in snapshots),
+    )
 
 
 def _loaded_capabilities(messages: Sequence[ModelMessage]) -> set[str]:
@@ -240,6 +253,45 @@ def _skipping_function_model(model_request_count: list[int]) -> FunctionModel:
     )
 
 
+def _parallel_load_and_output_model(model_request_count: list[int]) -> FunctionModel:
+    async def stream_function(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> AsyncIterator[DeltaThinkingCalls | DeltaToolCalls]:
+        del messages
+        model_request_count[0] += 1
+        capability_id = _catalog_capability_id(info.instructions)
+        assert len(info.output_tools) == 1
+        yield {
+            0: DeltaThinkingPart(
+                content=THINKING_SECRET,
+                signature=THINKING_SIGNATURE_SECRET,
+            )
+        }
+        yield {
+            1: DeltaToolCall(
+                name="load_capability",
+                json_args=json.dumps({"id": capability_id}),
+                tool_call_id="parallel-load",
+            ),
+            2: DeltaToolCall(
+                name=info.output_tools[0].name,
+                json_args=json.dumps(_output_payload(capability_id), ensure_ascii=False),
+                tool_call_id="parallel-output",
+            ),
+        }
+
+    return FunctionModel(
+        stream_function=stream_function,
+        model_name="task8-parallel-function-model",
+        profile=ModelProfile(
+            supports_json_schema_output=True,
+            supports_json_object_output=True,
+            supports_thinking=True,
+        ),
+    )
+
+
 @pytest.fixture
 def runtime_with_function_model(tmp_path: Path) -> RuntimeFixture:
     skill_root = copytree(SKILL_ROOT, tmp_path / "fetch")
@@ -372,6 +424,52 @@ async def test_extraction_rejects_valid_output_when_capability_was_not_loaded(
     )
     assert usage.requests == 1
     assert model_request_count == [1]
+
+
+async def test_parallel_capability_load_and_output_requires_a_later_model_request(
+    runtime_with_function_model: RuntimeFixture,
+) -> None:
+    usage = RunUsage(requests=3, input_tokens=10, output_tokens=4)
+    collector = EventCollector()
+    model_request_count = [0]
+    runtime = PydanticFetchRuntime(
+        model=_parallel_load_and_output_model(model_request_count),
+        skill_registry=runtime_with_function_model.registry,
+        route_table=runtime_with_function_model.route_table,
+    )
+
+    with pytest.raises(CapabilityLoadError) as error:
+        await runtime.run_intent(
+            prompt=PROMPT_SECRET,
+            thinking_level=ThinkingLevel.HIGH,
+            usage=usage,
+            usage_limits=UsageLimits(request_limit=8),
+            emit=collector,
+        )
+
+    assert str(error.value) == (
+        "required capability was not loaded: document-type-routing"
+    )
+    assert model_request_count == [1]
+    assert usage.requests == 4
+    capability_events = [
+        event for event in collector.events if event.event_type == "capability.loaded"
+    ]
+    assert len(capability_events) == 1
+    assert capability_events[0].message == "已加载 document-type-routing"
+    public_dump = json.dumps(
+        [event.model_dump(mode="json", exclude_none=True) for event in collector.events],
+        ensure_ascii=False,
+    )
+    for secret in (
+        THINKING_SECRET,
+        THINKING_SIGNATURE_SECRET,
+        SKILL_BODY_SECRET,
+        PROMPT_SECRET,
+        OUTPUT_SECRET,
+    ):
+        assert secret not in public_dump
+        assert secret not in str(error.value)
 
 
 async def test_same_thinking_level_reaches_both_runs(
@@ -560,6 +658,7 @@ async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
     assert len(capability_events) == 1
     assert capability_events[0].data is not None
     assert capability_events[0].data.capability_id == "document-type-routing"
+    assert capability_events[0].message == "已加载 document-type-routing"
 
     request_events = [
         event for event in collector.events if event.event_type == "model.request.completed"
@@ -567,11 +666,15 @@ async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
     assert len(request_events) == 2
     assert [event.data.model_request_count for event in request_events if event.data] == [1, 2]
     assert all(event.usage_delta is not None for event in request_events)
-    assert sum(
-        event.usage_delta.requests
-        for event in request_events
-        if event.usage_delta is not None
-    ) == result.usage_delta.requests
+    request_usage = [
+        cast(UsageSnapshot, event.usage_delta) for event in request_events
+    ]
+    assert [snapshot.requests for snapshot in request_usage] == [1, 1]
+    assert request_usage[0].tool_calls == 1
+    assert request_usage[1].tool_calls == 0
+    assert request_usage[0].input_tokens > 0
+    assert request_usage[1].output_tokens > 0
+    assert _sum_usage_snapshots(request_usage) == result.usage_delta
 
     thinking_events = [
         event
@@ -594,6 +697,33 @@ async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
     ):
         assert secret not in public_dump
     assert "instructions" not in public_dump.lower()
+
+
+async def test_usage_limit_preserves_completed_request_usage_event(
+    runtime_with_function_model: RuntimeFixture,
+) -> None:
+    usage = RunUsage()
+    collector = EventCollector()
+
+    with pytest.raises(UsageLimitExceeded):
+        await runtime_with_function_model.runtime.run_intent(
+            prompt="classify",
+            thinking_level=ThinkingLevel.HIGH,
+            usage=usage,
+            usage_limits=UsageLimits(request_limit=1),
+            emit=collector,
+        )
+
+    request_events = [
+        event for event in collector.events if event.event_type == "model.request.completed"
+    ]
+    assert len(request_events) == 1
+    request_usage = cast(UsageSnapshot, request_events[0].usage_delta)
+    assert request_usage.requests == 1
+    assert request_usage.tool_calls == 1
+    assert request_usage.input_tokens > 0
+    assert request_usage.output_tokens > 0
+    assert request_usage == UsageSnapshot.from_usage(usage)
 
 
 async def test_extraction_thinking_feedback_is_deduplicated_per_run(
