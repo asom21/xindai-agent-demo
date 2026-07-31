@@ -1,17 +1,18 @@
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from math import isfinite
+from typing import Annotated, Literal, Self, cast
 from uuid import UUID
 
 from pydantic import (
     BaseModel,
     ConfigDict,
-    Discriminator,
     Field,
-    FiniteFloat,
+    JsonValue,
     PositiveInt,
     RootModel,
-    Tag,
+    field_validator,
     model_validator,
 )
 
@@ -48,34 +49,37 @@ class OtherTag(StrEnum):
     FINANCIAL_INFORMATION = "财务信息"
 
 
-def _json_type_name(value: object) -> str:
-    return type(value).__name__
+DocumentPayload = dict[str, JsonValue] | list[JsonValue]
 
 
-type FiniteJsonValue = Annotated[
-    Annotated[list[FiniteJsonValue], Tag("list")]
-    | Annotated[dict[str, FiniteJsonValue], Tag("dict")]
-    | Annotated[str, Tag("str")]
-    | Annotated[bool, Tag("bool")]
-    | Annotated[int, Tag("int")]
-    | Annotated[FiniteFloat, Tag("float")]
-    | Annotated[None, Tag("NoneType")],
-    Discriminator(
-        _json_type_name,
-        custom_error_type="invalid-json-value",
-        custom_error_message="input was not a valid finite JSON value",
-    ),
-]
-DocumentPayload = dict[str, FiniteJsonValue] | list[FiniteJsonValue]
+def _reject_non_finite_json_numbers(value: object) -> object:
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("JSON numbers must be finite")
+        return value
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[object, object], value)
+        for nested_value in mapping.values():
+            _reject_non_finite_json_numbers(nested_value)
+        return mapping
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        sequence = cast(Sequence[object], value)
+        for nested_value in sequence:
+            _reject_non_finite_json_numbers(nested_value)
+        return sequence
+    return value
 
 
 class FetchRunRequest(BaseModel):
-    model_config = ConfigDict(allow_inf_nan=False)
-
     conversation_id: UUID | None = None
     message: str = Field(min_length=1, max_length=4_000)
     document_payload: DocumentPayload
     thinking_level: ThinkingLevel = ThinkingLevel.MEDIUM
+
+    @field_validator("document_payload", mode="before")
+    @classmethod
+    def validate_finite_document_payload(cls, value: object) -> object:
+        return _reject_non_finite_json_numbers(value)
 
 
 class IntentResult(BaseModel):

@@ -1,5 +1,6 @@
 from collections import UserDict
 from decimal import Decimal
+from typing import cast
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -55,6 +56,29 @@ def _other_material_data() -> dict[str, object]:
         "summary": "材料摘要",
         "sections": [],
     }
+
+
+def _document_payload_value_schema() -> dict[str, object]:
+    schema = FetchRunRequest.model_json_schema()
+    properties = cast(dict[str, dict[str, object]], schema["properties"])
+    payload_schema = properties["document_payload"]
+    branches = cast(list[dict[str, object]], payload_schema["anyOf"])
+    assert {branch["type"] for branch in branches} == {"object", "array"}
+
+    value_refs = {
+        cast(
+            str,
+            cast(
+                dict[str, object],
+                branch.get("additionalProperties", branch.get("items")),
+            )["$ref"],
+        )
+        for branch in branches
+    }
+    assert len(value_refs) == 1
+    definition_name = value_refs.pop().rsplit("/", maxsplit=1)[-1]
+    definitions = cast(dict[str, dict[str, object]], schema["$defs"])
+    return definitions[definition_name]
 
 
 def test_intent_tags_are_only_allowed_for_other() -> None:
@@ -178,10 +202,46 @@ def test_fetch_request_rejects_non_finite_numbers_in_nested_json_payload(
 
 @pytest.mark.parametrize("value", [Decimal("1.2"), b"raw bytes", (1, 2)])
 def test_fetch_request_preserves_json_value_input_boundary(value: object) -> None:
-    with pytest.raises(ValidationError, match="valid finite JSON value"):
+    with pytest.raises(ValidationError, match="valid.*JSON value"):
         FetchRunRequest.model_validate(
             {"message": "提取", "document_payload": {"value": value}}
         )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_fetch_request_rejects_nested_non_finite_python_values(value: float) -> None:
+    with pytest.raises(ValidationError, match="finite"):
+        FetchRunRequest.model_validate(
+            {
+                "message": "提取",
+                "document_payload": {"nested": [{"value": value}]},
+            }
+        )
+
+
+def test_fetch_request_schema_has_no_overlapping_numeric_one_of() -> None:
+    value_schema = _document_payload_value_schema()
+    one_of = cast(list[dict[str, object]], value_schema.get("oneOf", []))
+    branch_types = {branch.get("type") for branch in one_of}
+
+    assert not {"integer", "number"}.issubset(branch_types)
+
+
+def test_fetch_request_schema_expresses_every_nested_json_value_kind() -> None:
+    assert _document_payload_value_schema() == {}
+
+    values: list[object] = [1, 1.5, True, "text", None, {}, []]
+    request = FetchRunRequest.model_validate(
+        {
+            "message": "提取",
+            "document_payload": {"values": values},
+        }
+    )
+
+    assert request.document_payload == {"values": values}
 
 
 def test_bounding_box_requires_ordered_coordinates() -> None:
