@@ -1,0 +1,46 @@
+from pydantic import AnyHttpUrl, Field, PositiveInt, SecretStr, TypeAdapter, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_CORS_ORIGINS_ADAPTER = TypeAdapter(list[str])
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
+
+    deepseek_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias="DEEPSEEK_API_KEY",
+    )
+    deepseek_base_url: AnyHttpUrl = Field(
+        default=AnyHttpUrl("https://api.deepseek.com"),
+        validation_alias="DEEPSEEK_BASE_URL",
+    )
+    deepseek_model: str = Field(
+        default="deepseek-v4-flash",
+        validation_alias="DEEPSEEK_MODEL",
+    )
+    logfire_token: SecretStr | None = Field(default=None, validation_alias="LOGFIRE_TOKEN")
+    logfire_trace_url_template: str | None = Field(
+        default=None,
+        validation_alias="LOGFIRE_TRACE_URL_TEMPLATE",
+    )
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173"],
+        validation_alias="CORS_ORIGINS",
+    )
+    run_request_limit: PositiveInt = Field(default=8, validation_alias="RUN_REQUEST_LIMIT")
+    run_total_token_limit: PositiveInt = Field(
+        default=120_000,
+        validation_alias="RUN_TOTAL_TOKEN_LIMIT",
+    )
+    run_output_token_limit: PositiveInt = Field(
+        default=30_000,
+        validation_alias="RUN_OUTPUT_TOKEN_LIMIT",
+    )
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return _CORS_ORIGINS_ADAPTER.validate_json(value)
+        return value
