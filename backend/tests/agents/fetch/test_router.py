@@ -255,6 +255,34 @@ def test_empty_intent_skill_is_rejected(tmp_path: Path, intent_skill: str) -> No
         _load_config(tmp_path, contents)
 
 
+def test_legal_but_wrong_intent_skill_is_rejected(tmp_path: Path) -> None:
+    contents = VALID_CONFIG.replace(
+        "intent_skill: document-type-routing",
+        "intent_skill: legal-but-wrong",
+    )
+    with pytest.raises(FetchRouteConfigError) as error:
+        _load_config(tmp_path, contents)
+
+    message = str(error.value)
+    assert "intent_skill" in message
+    assert "document-type-routing" in message
+
+
+def test_unhashable_yaml_mapping_key_is_wrapped_without_echoing_content(
+    tmp_path: Path,
+) -> None:
+    contents = "? [secret-marker, nested-key]\n: value\n"
+    with pytest.raises(FetchRouteConfigError) as error:
+        _load_config(tmp_path, contents)
+
+    message = str(error.value)
+    assert "invalid fetch route YAML" in message
+    assert "unhashable mapping key" in message
+    assert "type list" in message
+    assert "line 1, column 3" in message
+    assert "secret-marker" not in message
+
+
 def test_other_has_an_explicit_route_and_unsupported_never_falls_back(
     route_table: FetchRouteTable,
 ) -> None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -56,7 +56,7 @@ class FetchRoute(BaseModel):
 class _FetchRouteConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    intent_skill: str = Field(pattern=_STABLE_ID_PATTERN)
+    intent_skill: Literal["document-type-routing"]
     routes: dict[MaterialType, FetchRoute]
     unsupported_types: list[MaterialType]
 
@@ -135,7 +135,21 @@ def _construct_unique_mapping(
     object_constructor = cast(_ObjectConstructor, loader)
     for key_node, value_node in node.value:
         key = object_constructor.construct_object(key_node, deep)
-        if key in mapping:
+        try:
+            hash(key)
+            is_duplicate = key in mapping
+        except TypeError as exc:
+            key_type = type(key).__name__
+            line = key_node.start_mark.line + 1
+            column = key_node.start_mark.column + 1
+            raise ConstructorError(
+                "while constructing a mapping",
+                None,
+                f"found unhashable mapping key of type {key_type} "
+                f"at line {line}, column {column}",
+                None,
+            ) from exc
+        if is_duplicate:
             raise ConstructorError(
                 "while constructing a mapping",
                 node.start_mark,
