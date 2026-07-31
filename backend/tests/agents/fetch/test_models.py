@@ -1,4 +1,4 @@
-from collections import UserDict
+from collections import UserDict, deque
 from decimal import Decimal
 from typing import cast
 
@@ -186,6 +186,34 @@ def test_fetch_request_accepts_object_or_array_but_not_scalar() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ({"value": 1},),
+        {float("nan")},
+        deque([{"value": 1}]),
+        ({"nested": [float("inf")]} for _ in range(1)),
+    ],
+    ids=["tuple", "set-with-nan", "deque", "generator-with-inf"],
+)
+def test_fetch_request_rejects_non_object_or_array_python_payloads(
+    payload: object,
+) -> None:
+    with pytest.raises(ValidationError):
+        FetchRunRequest.model_validate(
+            {"message": "提取", "document_payload": payload}
+        )
+
+
+@pytest.mark.parametrize("payload", ["{}", "[]"], ids=["object", "array"])
+def test_fetch_request_accepts_json_object_or_array_payload(payload: str) -> None:
+    request = FetchRunRequest.model_validate_json(
+        f'{{"message":"提取","document_payload":{payload}}}'
+    )
+
+    assert request.document_payload in ({}, [])
+
+
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
 def test_fetch_request_rejects_non_finite_numbers_in_nested_json_payload(
     token: str,
@@ -200,7 +228,18 @@ def test_fetch_request_rejects_non_finite_numbers_in_nested_json_payload(
         FetchRunRequest.model_validate_json(payload)
 
 
-@pytest.mark.parametrize("value", [Decimal("1.2"), b"raw bytes", (1, 2)])
+@pytest.mark.parametrize(
+    "value",
+    [
+        Decimal("1.2"),
+        b"raw bytes",
+        (1, 2),
+        {1, 2},
+        deque([1, 2]),
+        (value for value in (1, 2)),
+    ],
+    ids=["decimal", "bytes", "tuple", "set", "deque", "generator"],
+)
 def test_fetch_request_preserves_json_value_input_boundary(value: object) -> None:
     with pytest.raises(ValidationError, match="valid.*JSON value"):
         FetchRunRequest.model_validate(

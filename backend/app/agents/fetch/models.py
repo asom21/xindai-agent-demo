@@ -1,4 +1,3 @@
-from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from enum import StrEnum
 from math import isfinite
@@ -49,7 +48,10 @@ class OtherTag(StrEnum):
     FINANCIAL_INFORMATION = "财务信息"
 
 
-DocumentPayload = dict[str, JsonValue] | list[JsonValue]
+DocumentPayload = Annotated[dict[str, JsonValue], Field(strict=True)] | Annotated[
+    list[JsonValue],
+    Field(strict=True),
+]
 
 
 def _reject_non_finite_json_numbers(value: object) -> object:
@@ -57,13 +59,13 @@ def _reject_non_finite_json_numbers(value: object) -> object:
         if not isfinite(value):
             raise ValueError("JSON numbers must be finite")
         return value
-    if isinstance(value, Mapping):
-        mapping = cast(Mapping[object, object], value)
+    if isinstance(value, dict):
+        mapping = cast(dict[object, object], value)
         for nested_value in mapping.values():
             _reject_non_finite_json_numbers(nested_value)
         return mapping
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        sequence = cast(Sequence[object], value)
+    if isinstance(value, list):
+        sequence = cast(list[object], value)
         for nested_value in sequence:
             _reject_non_finite_json_numbers(nested_value)
         return sequence
