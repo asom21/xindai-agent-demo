@@ -1,3 +1,4 @@
+from collections import UserDict
 from decimal import Decimal
 
 import pytest
@@ -22,6 +23,7 @@ from app.agents.fetch.models import (
 
 def _financial_statement_data() -> dict[str, object]:
     return {
+        "result_kind": "financial_statement",
         "document_type": MaterialType.BALANCE_SHEET,
         "report_info": [],
         "periods": [
@@ -37,6 +39,7 @@ def _financial_statement_data() -> dict[str, object]:
 
 def _account_statement_data() -> dict[str, object]:
     return {
+        "result_kind": "account_statement",
         "document_type": MaterialType.BANK_STATEMENT,
         "metadata": [],
         "columns": ["交易日期"],
@@ -47,6 +50,7 @@ def _account_statement_data() -> dict[str, object]:
 
 def _other_material_data() -> dict[str, object]:
     return {
+        "result_kind": "other_material",
         "tags": [OtherTag.FINANCIAL_INFORMATION],
         "summary": "材料摘要",
         "sections": [],
@@ -60,20 +64,68 @@ def test_intent_tags_are_only_allowed_for_other() -> None:
                 "document_type": MaterialType.BALANCE_SHEET,
                 "tags": ["财务信息"],
                 "confidence": 0.9,
+                "reason_summary": "材料属于资产负债表",
             }
         )
 
 
-def test_other_intent_accepts_typed_tags_and_public_reason_summary() -> None:
-    result = IntentResult(
-        document_type=MaterialType.OTHER,
-        tags=[OtherTag.FINANCIAL_INFORMATION],
-        confidence=0.9,
-        reason_summary="材料不属于已支持的标准报表或流水类型",
+def test_intent_tags_cannot_bypass_validation_with_mapping_input() -> None:
+    with pytest.raises(ValidationError, match="tags"):
+        IntentResult.model_validate(
+            UserDict(
+                {
+                    "document_type": MaterialType.BALANCE_SHEET,
+                    "tags": [OtherTag.FINANCIAL_INFORMATION],
+                    "confidence": 0.9,
+                    "reason_summary": "材料属于资产负债表",
+                }
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [OtherTag.FINANCIAL_INFORMATION, "财务信息"],
+)
+def test_raw_other_intent_accepts_typed_or_string_tag(tag: OtherTag | str) -> None:
+    result = IntentResult.model_validate(
+        {
+            "document_type": "other",
+            "tags": [tag],
+            "confidence": 0.9,
+            "reason_summary": "材料不属于已支持的标准报表或流水类型",
+        }
     )
 
     assert result.tags == [OtherTag.FINANCIAL_INFORMATION]
     assert result.reason_summary == "材料不属于已支持的标准报表或流水类型"
+
+
+def test_missing_intent_document_type_reports_document_type() -> None:
+    with pytest.raises(ValidationError) as error:
+        IntentResult.model_validate(
+            {
+                "tags": [OtherTag.FINANCIAL_INFORMATION],
+                "confidence": 0.9,
+                "reason_summary": "公开分类依据",
+            }
+        )
+
+    assert {item["loc"] for item in error.value.errors()} == {("document_type",)}
+
+
+def test_invalid_intent_document_type_reports_document_type() -> None:
+    with pytest.raises(ValidationError) as error:
+        IntentResult.model_validate(
+            {
+                "document_type": "Unsupported_Statement",
+                "tags": [OtherTag.FINANCIAL_INFORMATION],
+                "confidence": 0.9,
+                "reason_summary": "公开分类依据",
+            }
+        )
+
+    assert {item["loc"] for item in error.value.errors()} == {("document_type",)}
 
 
 def test_intent_reason_summary_remains_required() -> None:
@@ -110,11 +162,48 @@ def test_fetch_request_accepts_object_or_array_but_not_scalar() -> None:
         )
 
 
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_fetch_request_rejects_non_finite_numbers_in_nested_json_payload(
+    token: str,
+) -> None:
+    payload = (
+        '{"message":"提取","document_payload":{"nested":[{"value":'
+        f"{token}"
+        "}]}}"
+    )
+
+    with pytest.raises(ValidationError, match="finite"):
+        FetchRunRequest.model_validate_json(payload)
+
+
+@pytest.mark.parametrize("value", [Decimal("1.2"), b"raw bytes", (1, 2)])
+def test_fetch_request_preserves_json_value_input_boundary(value: object) -> None:
+    with pytest.raises(ValidationError, match="valid finite JSON value"):
+        FetchRunRequest.model_validate(
+            {"message": "提取", "document_payload": {"value": value}}
+        )
+
+
 def test_bounding_box_requires_ordered_coordinates() -> None:
     assert BoundingBox.model_validate([0, 1, 10, 20]).root == (0, 1, 10, 20)
 
     with pytest.raises(ValidationError, match="bbox coordinates must be ordered"):
         BoundingBox.model_validate([10, 1, 0, 20])
+
+
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        (float("nan"), 0, 1, 1),
+        (0, 0, float("inf"), 1),
+        (float("-inf"), 0, 0, 1),
+    ],
+)
+def test_bounding_box_rejects_non_finite_coordinates(
+    coordinates: tuple[float, float, float, float],
+) -> None:
+    with pytest.raises(ValidationError, match="finite"):
+        BoundingBox(coordinates)
 
 
 def test_business_results_have_no_platform_metadata() -> None:
@@ -190,8 +279,40 @@ def test_fetch_business_result_schema_is_a_discriminated_union() -> None:
         "AccountStatementResult",
         "OtherMaterialResult",
     }.issubset(schema["$defs"])
-    financial_data = {"result_kind": "financial_statement", **_financial_statement_data()}
-    assert isinstance(adapter.validate_python(financial_data), FinancialStatementResult)
+    for definition_name in (
+        "FinancialStatementResult",
+        "AccountStatementResult",
+        "OtherMaterialResult",
+    ):
+        assert "result_kind" in schema["$defs"][definition_name]["required"]
+
+
+def test_fetch_business_result_parses_all_tagged_branches() -> None:
+    adapter = TypeAdapter[FetchBusinessResult](FetchBusinessResult)
+
+    assert isinstance(
+        adapter.validate_python(_financial_statement_data()),
+        FinancialStatementResult,
+    )
+    assert isinstance(
+        adapter.validate_python(_account_statement_data()),
+        AccountStatementResult,
+    )
+    assert isinstance(
+        adapter.validate_python(_other_material_data()),
+        OtherMaterialResult,
+    )
+
+
+def test_fetch_business_result_rejects_missing_discriminator() -> None:
+    adapter = TypeAdapter[FetchBusinessResult](FetchBusinessResult)
+    data = _financial_statement_data()
+    data.pop("result_kind")
+
+    with pytest.raises(ValidationError) as error:
+        adapter.validate_python(data)
+
+    assert error.value.errors()[0]["type"] == "union_tag_not_found"
 
 
 def test_validation_summary_has_explicit_decimal_and_missing_field_contract() -> None:

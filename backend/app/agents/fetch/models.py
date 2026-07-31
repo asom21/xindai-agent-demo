@@ -1,14 +1,17 @@
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
+    Discriminator,
     Field,
-    JsonValue,
+    FiniteFloat,
     PositiveInt,
     RootModel,
+    Tag,
     model_validator,
 )
 
@@ -45,10 +48,30 @@ class OtherTag(StrEnum):
     FINANCIAL_INFORMATION = "财务信息"
 
 
-DocumentPayload = dict[str, JsonValue] | list[JsonValue]
+def _json_type_name(value: object) -> str:
+    return type(value).__name__
+
+
+type FiniteJsonValue = Annotated[
+    Annotated[list[FiniteJsonValue], Tag("list")]
+    | Annotated[dict[str, FiniteJsonValue], Tag("dict")]
+    | Annotated[str, Tag("str")]
+    | Annotated[bool, Tag("bool")]
+    | Annotated[int, Tag("int")]
+    | Annotated[FiniteFloat, Tag("float")]
+    | Annotated[None, Tag("NoneType")],
+    Discriminator(
+        _json_type_name,
+        custom_error_type="invalid-json-value",
+        custom_error_message="input was not a valid finite JSON value",
+    ),
+]
+DocumentPayload = dict[str, FiniteJsonValue] | list[FiniteJsonValue]
 
 
 class FetchRunRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     conversation_id: UUID | None = None
     message: str = Field(min_length=1, max_length=4_000)
     document_payload: DocumentPayload
@@ -61,19 +84,16 @@ class IntentResult(BaseModel):
     confidence: float = Field(ge=0, le=1)
     reason_summary: str = Field(min_length=1, max_length=300)
 
-    @model_validator(mode="before")
-    @classmethod
-    def validate_tags_only_for_other(cls, data: object) -> object:
-        if isinstance(data, dict):
-            values = cast(dict[str, object], data)
-            document_type = values.get("document_type")
-            if document_type != MaterialType.OTHER and values.get("tags"):
-                raise ValueError("tags must be empty unless document_type is other")
-            return values
-        return data
+    @model_validator(mode="after")
+    def validate_tags_only_for_other(self) -> Self:
+        if self.document_type != MaterialType.OTHER and self.tags:
+            raise ValueError("tags must be empty unless document_type is other")
+        return self
 
 
 class BoundingBox(RootModel[tuple[float, float, float, float]]):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     @model_validator(mode="after")
     def validate_order(self) -> Self:
         x1, y1, x2, y2 = self.root
@@ -143,7 +163,7 @@ class ValidationSummary(BaseModel):
 
 
 class FinancialStatementResult(BaseModel):
-    result_kind: Literal["financial_statement"] = "financial_statement"
+    result_kind: Literal["financial_statement"]
     status: Literal["success", "validation_warning"] = "success"
     document_type: Literal[
         MaterialType.BALANCE_SHEET,
@@ -163,7 +183,7 @@ class TransactionRow(BaseModel):
 
 
 class AccountStatementResult(BaseModel):
-    result_kind: Literal["account_statement"] = "account_statement"
+    result_kind: Literal["account_statement"]
     status: Literal["success", "validation_warning"] = "success"
     document_type: Literal[
         MaterialType.BANK_STATEMENT,
@@ -186,7 +206,7 @@ class ExtractedSection(BaseModel):
 
 
 class OtherMaterialResult(BaseModel):
-    result_kind: Literal["other_material"] = "other_material"
+    result_kind: Literal["other_material"]
     status: Literal["success", "validation_warning"] = "success"
     document_type: Literal[MaterialType.OTHER] = MaterialType.OTHER
     tags: list[OtherTag]
