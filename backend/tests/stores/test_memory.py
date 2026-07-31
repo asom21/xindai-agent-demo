@@ -13,11 +13,26 @@ from app.stores.memory import (
 
 STORE_PRIVATE_KEYS = (
     "apiKey",
+    "apikey",
+    "APIKEY",
     "documentPayload",
+    "documentpayload",
+    "DOCUMENTPAYLOAD",
     "systemPrompt",
+    "systemprompt",
+    "SYSTEMPROMPT",
     "skillInstructions",
+    "skillcontent",
+    "SKILLCONTENT",
+    "SKILLINSTRUCTIONS",
     "chainOfThought",
+    "chainofthought",
+    "CHAINOFTHOUGHT",
+    "reasoningcontent",
+    "REASONINGTEXT",
     "thinkingContent",
+    "thinkingcontent",
+    "THINKINGCONTENT",
 )
 
 

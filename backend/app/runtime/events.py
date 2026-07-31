@@ -67,9 +67,19 @@ _PRIVATE_TOKEN_SEQUENCES: Final[tuple[tuple[str, ...], ...]] = (
     ("chain", "thought"),
     ("raw", "model", "output"),
 )
-_PRIVATE_CONTENT_OWNERS: Final[frozenset[str]] = frozenset({"skill", "thinking"})
+_PRIVATE_CONTENT_OWNERS: Final[frozenset[str]] = frozenset(
+    {"reasoning", "skill", "thinking"}
+)
 _PRIVATE_CONTENT_TOKENS: Final[frozenset[str]] = frozenset(
     {"body", "content", "instruction", "instructions", "text"}
+)
+_PRIVATE_COMPACT_SEQUENCES: Final[frozenset[str]] = frozenset(
+    "".join(sequence) for sequence in _PRIVATE_TOKEN_SEQUENCES
+)
+_PRIVATE_COMPACT_CONTENT_PAIRS: Final[frozenset[str]] = frozenset(
+    owner + content
+    for owner in _PRIVATE_CONTENT_OWNERS
+    for content in _PRIVATE_CONTENT_TOKENS
 )
 
 
@@ -107,6 +117,7 @@ def _contains_token_sequence(
 def _is_private_event_key(key: str) -> bool:
     tokens = _event_key_tokens(key)
     token_set = frozenset(tokens)
+    compact = "".join(tokens)
     return (
         bool(token_set & _PRIVATE_SINGLE_TOKENS)
         or any(
@@ -117,6 +128,15 @@ def _is_private_event_key(key: str) -> bool:
             bool(token_set & _PRIVATE_CONTENT_OWNERS)
             and bool(token_set & _PRIVATE_CONTENT_TOKENS)
         )
+        or any(
+            compact.endswith(sequence)
+            for sequence in _PRIVATE_COMPACT_SEQUENCES
+        )
+        or any(
+            compact == token or compact.endswith(token)
+            for token in _PRIVATE_SINGLE_TOKENS
+        )
+        or any(pair in compact for pair in _PRIVATE_COMPACT_CONTENT_PAIRS)
     )
 
 
