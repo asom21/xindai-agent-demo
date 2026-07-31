@@ -33,6 +33,21 @@ def test_settings_parse_cors_and_limits(monkeypatch: MonkeyPatch) -> None:
     assert settings.run_output_token_limit == 2000
 
 
+def test_settings_accept_validation_aliases_in_direct_construction() -> None:
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        CORS_ORIGINS='["http://localhost:5173"]',  # pyright: ignore[reportCallIssue]
+        RUN_REQUEST_LIMIT=6,  # pyright: ignore[reportCallIssue]
+        RUN_TOTAL_TOKEN_LIMIT=9000,  # pyright: ignore[reportCallIssue]
+        RUN_OUTPUT_TOKEN_LIMIT=2000,  # pyright: ignore[reportCallIssue]
+    )
+
+    assert settings.cors_origins == ["http://localhost:5173"]
+    assert settings.run_request_limit == 6
+    assert settings.run_total_token_limit == 9000
+    assert settings.run_output_token_limit == 2000
+
+
 def test_settings_hide_model_key_from_repr() -> None:
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
