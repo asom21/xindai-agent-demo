@@ -1,7 +1,8 @@
-# pyright: reportCallIssue=false
+from pathlib import Path
 
 from pydantic import SecretStr
 from pydantic_ai.settings import ModelSettings
+from pytest import MonkeyPatch, mark
 
 from app.agents.fetch.models import ThinkingLevel
 from app.core.config import Settings
@@ -12,17 +13,41 @@ from app.runtime.model import (
 )
 
 
-def test_model_runtime_is_optional_without_key() -> None:
-    assert create_model_runtime(Settings(_env_file=None)) is None
+def _clear_deepseek_environment(monkeypatch: MonkeyPatch) -> None:
+    for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_model_runtime_is_optional_without_key(monkeypatch: MonkeyPatch) -> None:
+    _clear_deepseek_environment(monkeypatch)
+    settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+
+    assert create_model_runtime(settings) is None
+
+
+@mark.parametrize("env_value", ["", "   "])
+def test_model_runtime_is_optional_for_blank_key_from_env_file(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    env_value: str,
+) -> None:
+    _clear_deepseek_environment(monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"DEEPSEEK_API_KEY={env_value}\n", encoding="utf-8")
+
+    settings = Settings(_env_file=env_file)  # pyright: ignore[reportCallIssue]
+
+    assert settings.deepseek_api_key is None
+    assert create_model_runtime(settings) is None
 
 
 def test_model_runtime_uses_one_configured_deepseek_model() -> None:
     runtime = create_model_runtime(
         Settings(
-            _env_file=None,
-            DEEPSEEK_API_KEY=SecretStr("test-key"),
-            DEEPSEEK_BASE_URL="https://example.invalid",
-            DEEPSEEK_MODEL="deepseek-v4-flash",
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            deepseek_api_key=SecretStr("test-key"),
+            deepseek_base_url="https://example.invalid",
+            deepseek_model="deepseek-v4-flash",
         )
     )
 
@@ -50,7 +75,10 @@ def test_effective_thinking_reports_provider_behavior() -> None:
 
 def test_model_runtime_reports_effective_thinking() -> None:
     runtime = create_model_runtime(
-        Settings(_env_file=None, DEEPSEEK_API_KEY=SecretStr("test-key"))
+        Settings(
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            deepseek_api_key=SecretStr("test-key"),
+        )
     )
 
     assert runtime is not None
@@ -59,7 +87,10 @@ def test_model_runtime_reports_effective_thinking() -> None:
 
 async def test_model_runtime_closes_client() -> None:
     runtime = create_model_runtime(
-        Settings(_env_file=None, DEEPSEEK_API_KEY=SecretStr("test-key"))
+        Settings(
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            deepseek_api_key=SecretStr("test-key"),
+        )
     )
 
     assert runtime is not None

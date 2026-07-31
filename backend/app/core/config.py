@@ -5,7 +5,13 @@ _CORS_ORIGINS_ADAPTER = TypeAdapter(list[str])
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_ignore_empty=True,
+        extra="ignore",
+        case_sensitive=False,
+        validate_by_name=True,
+    )
 
     deepseek_api_key: SecretStr | None = Field(
         default=None,
@@ -43,4 +49,13 @@ class Settings(BaseSettings):
     def parse_cors_origins(cls, value: object) -> object:
         if isinstance(value, str):
             return _CORS_ORIGINS_ADAPTER.validate_json(value)
+        return value
+
+    @field_validator("deepseek_api_key", "logfire_token", mode="before")
+    @classmethod
+    def normalize_blank_secret(cls, value: object) -> object:
+        if isinstance(value, SecretStr):
+            return value if value.get_secret_value().strip() else None
+        if isinstance(value, str):
+            return value if value.strip() else None
         return value
