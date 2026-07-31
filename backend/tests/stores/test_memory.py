@@ -168,6 +168,49 @@ async def test_run_store_copies_updated_records(
     assert len(loaded.events) == 1
 
 
+async def test_run_store_create_normalizes_copied_string_run_id_before_indexing(
+    run_store: InMemoryRunStore,
+    sample_run_record: RunRecord,
+) -> None:
+    logical_run_id = sample_run_record.run_id
+    copied_record = sample_run_record.model_copy(
+        deep=True,
+        update={"run_id": str(logical_run_id)},
+    )
+
+    await run_store.create(copied_record)
+
+    loaded = await run_store.get(logical_run_id)
+    assert loaded is not None
+    assert loaded.run_id == logical_run_id
+    with pytest.raises(ValueError, match="run already exists"):
+        await run_store.create(sample_run_record)
+
+
+async def test_run_store_update_normalizes_copied_string_run_id_before_lookup(
+    run_store: InMemoryRunStore,
+    sample_run_record: RunRecord,
+) -> None:
+    logical_run_id = sample_run_record.run_id
+    expected_event_ids = [event.event_id for event in sample_run_record.events]
+    await run_store.create(sample_run_record)
+    copied_update = sample_run_record.model_copy(
+        deep=True,
+        update={
+            "run_id": str(logical_run_id),
+            "status": "completed",
+            "events": [],
+        },
+    )
+
+    await run_store.update(copied_update)
+
+    loaded = await run_store.get(logical_run_id)
+    assert loaded is not None
+    assert loaded.status == "completed"
+    assert [event.event_id for event in loaded.events] == expected_event_ids
+
+
 async def test_run_store_update_preserves_events_appended_after_snapshot(
     run_store: InMemoryRunStore,
     sample_run_record: RunRecord,
@@ -279,7 +322,11 @@ async def test_run_store_unknown_run_behavior_is_explicit(
     with pytest.raises(KeyError, match=str(missing)):
         await run_store.append_event(missing, _event(missing))
     with pytest.raises(KeyError, match=str(missing)):
-        await run_store.update(sample_run_record.model_copy(update={"run_id": missing}))
+        await run_store.update(
+            sample_run_record.model_copy(
+                update={"run_id": missing, "events": []}
+            )
+        )
 
 
 async def test_conversation_store_groups_turns_without_persisting(

@@ -108,13 +108,16 @@ class InMemoryRunStore:
         self._lock = asyncio.Lock()
 
     async def create(self, record: RunRecord) -> None:
+        record_copy = record.model_copy(deep=True)
+        validated_record = RunRecord.model_validate(
+            record_copy.model_dump(mode="python", warnings="none")
+        )
         async with self._lock:
-            if record.run_id in self._runs:
-                raise ValueError(f"run already exists: {record.run_id}")
-            record_copy = record.model_copy(deep=True)
-            self._runs[record.run_id] = RunRecord.model_validate(
-                record_copy.model_dump(mode="python", warnings="none")
-            )
+            if validated_record.run_id in self._runs:
+                raise ValueError(
+                    f"run already exists: {validated_record.run_id}"
+                )
+            self._runs[validated_record.run_id] = validated_record
 
     async def append_event(self, run_id: UUID, event: RunEvent) -> None:
         async with self._lock:
@@ -131,14 +134,14 @@ class InMemoryRunStore:
             )
 
     async def update(self, record: RunRecord) -> None:
+        record_copy = record.model_copy(deep=True)
+        validated_record = RunRecord.model_validate(
+            record_copy.model_dump(mode="python", warnings="none")
+        )
         async with self._lock:
-            current = self._runs.get(record.run_id)
+            current = self._runs.get(validated_record.run_id)
             if current is None:
-                raise KeyError(f"run not found: {record.run_id}")
-            record_copy = record.model_copy(deep=True)
-            validated_record = RunRecord.model_validate(
-                record_copy.model_dump(mode="python", warnings="none")
-            )
+                raise KeyError(f"run not found: {validated_record.run_id}")
             current_events = [
                 event.model_copy(deep=True) for event in current.events
             ]
@@ -146,7 +149,7 @@ class InMemoryRunStore:
                 deep=True,
                 update={"events": current_events},
             )
-            self._runs[record.run_id] = RunRecord.model_validate(
+            self._runs[validated_record.run_id] = RunRecord.model_validate(
                 replacement.model_dump(mode="python", warnings="none")
             )
 
