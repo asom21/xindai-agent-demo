@@ -11,6 +11,15 @@ from app.stores.memory import (
     InMemoryRunStore,
 )
 
+STORE_PRIVATE_KEYS = (
+    "apiKey",
+    "documentPayload",
+    "systemPrompt",
+    "skillInstructions",
+    "chainOfThought",
+    "thinkingContent",
+)
+
 
 def _event(run_id: UUID, index: int = 0) -> RunEvent:
     return RunEvent(
@@ -93,26 +102,54 @@ async def test_run_store_copies_appended_events(
     assert [item.message for item in loaded.events] == [original_message]
 
 
-async def test_run_store_revalidates_private_event_data_at_write_boundaries(
+@pytest.mark.parametrize("private_key", STORE_PRIVATE_KEYS)
+@pytest.mark.parametrize("boundary", ("create", "append", "update"))
+async def test_run_store_revalidates_nested_private_data_at_every_write_boundary(
+    boundary: str,
+    private_key: str,
     sample_run_record: RunRecord,
 ) -> None:
-    event = sample_run_record.events[0]
+    run_store = InMemoryRunStore()
+
+    if boundary == "create":
+        record = sample_run_record.model_copy(deep=True)
+        event = record.events[0]
+        assert event.data is not None
+        event.data["nested"] = [{"details": {private_key: "placeholder"}}]
+
+        with pytest.raises(ValueError, match="private field"):
+            await run_store.create(record)
+
+        assert await run_store.get(record.run_id) is None
+        return
+
+    if boundary == "append":
+        empty_record = sample_run_record.model_copy(update={"events": []})
+        event = _event(empty_record.run_id)
+        assert event.data is not None
+        event.data["nested"] = [{"details": {private_key: "placeholder"}}]
+        await run_store.create(empty_record)
+
+        with pytest.raises(ValueError, match="private field"):
+            await run_store.append_event(empty_record.run_id, event)
+
+        loaded = await run_store.get(empty_record.run_id)
+        assert loaded is not None
+        assert loaded.events == []
+        return
+
+    await run_store.create(sample_run_record)
+    updated = sample_run_record.model_copy(deep=True)
+    event = updated.events[0]
     assert event.data is not None
-    event.data["document_payload"] = []
+    event.data["nested"] = [{"details": {private_key: "placeholder"}}]
 
-    create_store = InMemoryRunStore()
     with pytest.raises(ValueError, match="private field"):
-        await create_store.create(sample_run_record)
+        await run_store.update(updated)
 
-    append_store = InMemoryRunStore()
-    empty_record = sample_run_record.model_copy(update={"events": []})
-    await append_store.create(empty_record)
-    with pytest.raises(ValueError, match="private field"):
-        await append_store.append_event(empty_record.run_id, event)
-
-    loaded = await append_store.get(empty_record.run_id)
+    loaded = await run_store.get(updated.run_id)
     assert loaded is not None
-    assert loaded.events == []
+    assert loaded.events[0].data == {"index": 0}
 
 
 async def test_run_store_copies_updated_records(

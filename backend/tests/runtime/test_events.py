@@ -37,6 +37,53 @@ EXPECTED_EVENT_TYPES = (
     "run.failed",
 )
 
+PRIVATE_EVENT_KEY_VARIANTS = (
+    "api_key",
+    "apiKey",
+    "ApiKey",
+    "APIKey",
+    "API-Key",
+    "api key",
+    "document_payload",
+    "documentPayload",
+    "DocumentPayload",
+    "document-payload",
+    "document payload",
+    "prompt",
+    "system_prompt",
+    "systemPrompt",
+    "SystemPrompt",
+    "system-prompt",
+    "system prompt",
+    "skill_content",
+    "skillContent",
+    "SkillContent",
+    "skill-instructions",
+    "skill instructions",
+    "chain_of_thought",
+    "chainOfThought",
+    "ChainOfThought",
+    "chain-of-thought",
+    "chain of thought",
+    "reasoning",
+    "thinking_content",
+    "thinkingContent",
+    "ThinkingContent",
+    "thinking-content",
+    "thinking content",
+    "rawModelOutput",
+)
+
+PUBLIC_METADATA_KEYS = (
+    "thinking_level",
+    "requestedThinking",
+    "effective-thinking",
+    "message",
+    "stage_message",
+    "skill_id",
+    "selectedSkillId",
+)
+
 
 @pytest.fixture
 def sample_stage_event() -> RunEvent:
@@ -93,6 +140,8 @@ def test_sse_frame_is_single_line_json_with_a_blank_line_terminator(
 
     frame = encode_sse(event)
 
+    assert frame.startswith(f"id: {event.event_id}\n")
+    assert f"event: {event.event_type}\n" in frame
     assert frame.endswith("\n\n")
     assert "\r" not in frame
     data_lines = [line for line in frame.splitlines() if line.startswith("data: ")]
@@ -101,26 +150,51 @@ def test_sse_frame_is_single_line_json_with_a_blank_line_terminator(
     assert payload == event.model_dump(mode="json", exclude_none=True)
 
 
-def test_sse_frame_never_contains_private_payload(sample_stage_event: RunEvent) -> None:
-    frame = encode_sse(sample_stage_event)
-
-    assert frame.startswith("id:")
-    assert "event: stage.started" in frame
-    assert "api_key" not in frame.lower()
-    assert "document_payload" not in frame
-
-
-def test_sse_encoder_revalidates_mutated_event_data(
+@pytest.mark.parametrize("private_key", PRIVATE_EVENT_KEY_VARIANTS)
+def test_sse_frame_never_contains_private_payload(
     sample_stage_event: RunEvent,
+    private_key: str,
 ) -> None:
     assert sample_stage_event.data is not None
-    sample_stage_event.data["document_payload"] = []
+    sample_stage_event.data["nested"] = [
+        {"details": {private_key: "placeholder"}}
+    ]
 
     with pytest.raises(ValidationError, match="private field"):
         encode_sse(sample_stage_event)
 
 
-def test_run_event_rejects_private_keys_and_non_json_objects() -> None:
+@pytest.mark.parametrize("private_key", PRIVATE_EVENT_KEY_VARIANTS)
+def test_run_event_rejects_nested_private_key_variants(private_key: str) -> None:
+    with pytest.raises(ValidationError, match="private field"):
+        RunEvent(
+            run_id=uuid4(),
+            event_type="run.completed",
+            stage="run",
+            status="completed",
+            message="运行完成",
+            data={"outer": [{"inner": {private_key: "placeholder"}}]},
+        )
+
+
+@pytest.mark.parametrize("public_key", PUBLIC_METADATA_KEYS)
+def test_run_event_allows_public_metadata_keys(public_key: str) -> None:
+    event = RunEvent(
+        run_id=uuid4(),
+        event_type="stage.completed",
+        stage="intent",
+        status="completed",
+        message="阶段完成",
+        data={"metadata": {public_key: "placeholder"}},
+    )
+
+    assert event.data is not None
+    metadata = event.data["metadata"]
+    assert isinstance(metadata, dict)
+    assert public_key in metadata
+
+
+def test_run_event_rejects_non_json_objects() -> None:
     common = {
         "run_id": uuid4(),
         "event_type": "run.completed",
@@ -128,9 +202,6 @@ def test_run_event_rejects_private_keys_and_non_json_objects() -> None:
         "status": "completed",
         "message": "运行完成",
     }
-
-    with pytest.raises(ValidationError, match="private field"):
-        RunEvent(**common, data={"nested": {"document_payload": []}})  # pyright: ignore[reportArgumentType]
 
     with pytest.raises(ValidationError, match="valid JSON value"):
         RunEvent(**common, data={"token": SecretStr("placeholder")})  # pyright: ignore[reportArgumentType]

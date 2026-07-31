@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime
 from typing import Final, Literal, Self, cast
 from uuid import UUID, uuid4
@@ -55,19 +56,20 @@ RunEventStatus = Literal[
 StageName = Literal["intent", "extraction"]
 StageStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
 
-_PRIVATE_EVENT_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "api_key",
-        "chain_of_thought",
-        "document_payload",
-        "prompt",
-        "raw_model_output",
-        "reasoning",
-        "skill_body",
-        "skill_content",
-        "system_prompt",
-        "thinking_content",
-    }
+_ACRONYM_BOUNDARY: Final[re.Pattern[str]] = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY: Final[re.Pattern[str]] = re.compile(r"([a-z0-9])([A-Z])")
+_NON_ALPHANUMERIC: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9]+")
+_PRIVATE_SINGLE_TOKENS: Final[frozenset[str]] = frozenset({"prompt", "reasoning"})
+_PRIVATE_TOKEN_SEQUENCES: Final[tuple[tuple[str, ...], ...]] = (
+    ("api", "key"),
+    ("document", "payload"),
+    ("chain", "of", "thought"),
+    ("chain", "thought"),
+    ("raw", "model", "output"),
+)
+_PRIVATE_CONTENT_OWNERS: Final[frozenset[str]] = frozenset({"skill", "thinking"})
+_PRIVATE_CONTENT_TOKENS: Final[frozenset[str]] = frozenset(
+    {"body", "content", "instruction", "instructions", "text"}
 )
 
 
@@ -81,13 +83,40 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _event_key_tokens(key: str) -> tuple[str, ...]:
+    separated = _ACRONYM_BOUNDARY.sub(r"\1 \2", key)
+    separated = _CAMEL_BOUNDARY.sub(r"\1 \2", separated)
+    return tuple(
+        token.casefold()
+        for token in _NON_ALPHANUMERIC.split(separated)
+        if token
+    )
+
+
+def _contains_token_sequence(
+    tokens: tuple[str, ...],
+    sequence: tuple[str, ...],
+) -> bool:
+    width = len(sequence)
+    return any(
+        tokens[index : index + width] == sequence
+        for index in range(len(tokens) - width + 1)
+    )
+
+
 def _is_private_event_key(key: str) -> bool:
-    normalized = key.casefold().replace("-", "_")
+    tokens = _event_key_tokens(key)
+    token_set = frozenset(tokens)
     return (
-        normalized in _PRIVATE_EVENT_KEYS
-        or normalized.endswith("_api_key")
-        or normalized.endswith("_prompt")
-        or normalized.endswith("_reasoning")
+        bool(token_set & _PRIVATE_SINGLE_TOKENS)
+        or any(
+            _contains_token_sequence(tokens, sequence)
+            for sequence in _PRIVATE_TOKEN_SEQUENCES
+        )
+        or (
+            bool(token_set & _PRIVATE_CONTENT_OWNERS)
+            and bool(token_set & _PRIVATE_CONTENT_TOKENS)
+        )
     )
 
 
