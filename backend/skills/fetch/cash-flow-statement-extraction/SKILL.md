@@ -1,0 +1,89 @@
+---
+name: cash-flow-statement-extraction
+description: 从结构化财务报表区块中完整提取现金流量表多年度科目，并保留三类活动、固定行次、方向与勾稽公式。
+---
+
+# 现金流量表提取
+
+## 输入与完整性
+
+输入为包含全部文本、表格行列、单元格 bbox 和页面上下文的结构化财务报表 block。
+每个年度必须完整提取下列 36 个会计科目，不能截断。科目先精确匹配原文，再用同义词
+归一到唯一 `field_id`。基础信息固定包含 `report_name`、`prepare_company`、
+`report_begin_date`、`report_end_date`、`amount_unit`。
+
+## 全量固定科目表
+
+`section` 表示经营、投资、筹资或期末结转层级；`calculation_role` 表示标题、明细、小计、
+净额或总净额；`sign` 声明流入、流出或按原表列示。输出 value 保留原表数值及其负号，
+Python 校验根据 sign 只归一一次，不能重复反转流出金额。
+
+| 固定行次 | 标准中文科目名 | 唯一英文Key | 全量同义词 | section | calculation_role | sign |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0001 | 一、经营活动产生的现金流量： | Operating_Cash_Flow_Header | 经营现金流大类、经营活动现金流表头 | operating | header | none |
+| 0002 | 销售商品、提供劳务收到的现金 | Cash_From_Sales_Goods | 销售回款现金、经营销售收款 | operating.inflow | detail | inflow |
+| 0003 | 收到的税费返还 | Tax_Refund_Cash | 税费返还、退税收到现金 | operating.inflow | detail | inflow |
+| 0004 | 收到其他与经营活动有关的现金 | Other_Operating_Inflow_Cash | 其他经营收款、经营其他现金流入 | operating.inflow | detail | inflow |
+| 0005 | 经营活动现金流入小计 | Total_Operating_Inflow | 经营现金总流入、经营流入合计 | operating.inflow | subtotal | inflow |
+| 0006 | 购买商品、接受劳务支付的现金 | Cash_Paid_For_Purchase | 采购付款现金、购货支付现金 | operating.outflow | detail | outflow |
+| 0007 | 支付给职工以及为职工支付的现金 | Cash_Paid_For_Employees | 职工薪酬支付现金、人员薪酬现金支出 | operating.outflow | detail | outflow |
+| 0008 | 支付的各项税费 | Taxes_Paid_Cash | 缴纳税费现金、各项税金支付 | operating.outflow | detail | outflow |
+| 0009 | 支付其他与经营活动有关的现金 | Other_Operating_Outflow_Cash | 其他经营付款、经营其他现金流出 | operating.outflow | detail | outflow |
+| 0010 | 经营活动现金流出小计 | Total_Operating_Outflow | 经营现金总流出、经营流出合计 | operating.outflow | subtotal | outflow |
+| 0011 | 经营活动产生的现金流量净额 | Net_Operating_Cash_Flow | 经营现金流净额、经营净现金流 | operating | net | as_reported |
+| 0012 | 二、投资活动产生的现金流量： | Investment_Cash_Flow_Header | 投资现金流大类、投资活动现金流表头 | investment | header | none |
+| 0013 | 收回投资收到的现金 | Cash_From_Investment_Recovery | 投资收回本金现金、投资回款 | investment.inflow | detail | inflow |
+| 0014 | 取得投资收益收到的现金 | Cash_From_Investment_Income | 投资分红收款、投资收益现金流入 | investment.inflow | detail | inflow |
+| 0015 | 处置固定资产、无形资产和其他长期资产收回的现金净额 | Cash_From_Noncurrent_Asset_Disposal | 长期资产处置收款、固资处置现金净额 | investment.inflow | detail | inflow |
+| 0016 | 处置子公司及其他营业单位收到的现金净额 | Cash_From_Subsidiary_Disposal | 子公司处置收款、营业单位处置现金 | investment.inflow | detail | inflow |
+| 0017 | 收到其他与投资活动有关的现金 | Other_Investment_Inflow_Cash | 其他投资收款、投资其他现金流入 | investment.inflow | detail | inflow |
+| 0018 | 投资活动现金流入小计 | Total_Investment_Inflow | 投资现金总流入、投资流入合计 | investment.inflow | subtotal | inflow |
+| 0019 | 购建固定资产、无形资产和其他长期资产支付的现金 | Cash_Paid_For_Noncurrent_Asset | 长期资产购置付款、固资购建现金支出 | investment.outflow | detail | outflow |
+| 0020 | 投资支付的现金 | Cash_Paid_For_Investment | 对外投资付款、投资本金支付现金 | investment.outflow | detail | outflow |
+| 0021 | 取得子公司及其他营业单位支付的现金净额 | Cash_Paid_For_Subsidiary_Acquisition | 并购子公司付款、企业收购现金支出 | investment.outflow | detail | outflow |
+| 0022 | 支付其他与投资活动有关的现金 | Other_Investment_Outflow_Cash | 其他投资付款、投资其他现金流出 | investment.outflow | detail | outflow |
+| 0023 | 投资活动现金流出小计 | Total_Investment_Outflow | 投资现金总流出、投资流出合计 | investment.outflow | subtotal | outflow |
+| 0024 | 投资活动产生的现金流量净额 | Net_Investment_Cash_Flow | 投资现金流净额、投资净现金流 | investment | net | as_reported |
+| 0025 | 三、筹资活动产生的现金流量： | Financing_Cash_Flow_Header | 筹资现金流大类、筹资活动现金流表头 | financing | header | none |
+| 0026 | 吸收投资收到的现金 | Cash_From_Capital_Injection | 股东增资收款、股权融资现金流入 | financing.inflow | detail | inflow |
+| 0027 | 取得借款收到的现金 | Cash_From_Loan_Borrowing | 银行借款收款、债务融资现金流入 | financing.inflow | detail | inflow |
+| 0028 | 收到其他与筹资活动有关的现金 | Other_Financing_Inflow_Cash | 其他筹资收款、筹资其他现金流入 | financing.inflow | detail | inflow |
+| 0029 | 筹资活动现金流入小计 | Total_Financing_Inflow | 筹资现金总流入、筹资流入合计 | financing.inflow | subtotal | inflow |
+| 0030 | 偿还债务支付的现金 | Cash_Paid_For_Debt_Repayment | 归还借款付款、债务偿还现金支出 | financing.outflow | detail | outflow |
+| 0031 | 分配股利、利润或偿付利息支付的现金 | Cash_Paid_For_Dividend_Interest | 分红付息付款、股利利息现金支出 | financing.outflow | detail | outflow |
+| 0032 | 支付其他与筹资活动有关的现金 | Other_Financing_Outflow_Cash | 其他筹资付款、筹资其他现金流出 | financing.outflow | detail | outflow |
+| 0033 | 筹资活动现金流出小计 | Total_Financing_Outflow | 筹资现金总流出、筹资流出合计 | financing.outflow | subtotal | outflow |
+| 0034 | 筹资活动产生的现金流量净额 | Net_Financing_Cash_Flow | 筹资现金流净额、筹资净现金流 | financing | net | as_reported |
+| 0035 | 四、汇率变动对现金及现金等价物的影响 | Exchange_Rate_Effect | 汇率变动影响、汇兑损益现金流影响 | reconciliation | detail | as_reported |
+| 0036 | 五、现金及现金等价物净增加额 | Net_Increase_Cash_Equivalent | 现金净增加额、期末现金净变动额 | reconciliation | total | as_reported |
+
+## FinancialStatementResult 输出
+
+返回 `FinancialStatementResult`，结构为 `document_type`、`report_info`、
+`periods[].fields[]`、`confidence_score`、`validation`、`error_message`。
+每个 field 固定包含 `field_id`、`label`、`row_no`、`section`、
+`calculation_role`、`sign`、`value`、`confidence`、`bbox`。
+
+金额 value 是数值或 null，不是逗号字符串。空白金额使用 null，标题 value=null，不虚构 0。
+字段置信度使用 `0..1`。`validation` 留空，由 Python 覆盖，模型不能写“校验通过”。多年度
+报表按真实列标题分别进入 periods，每期保持完整 36 行和原始 bbox。`report_year` 取真实列标题
+或报告日期年份，不加一年。
+
+若原表出现新准则新增科目，可按原顺序追加新增科目，分配新的唯一 field_id，归入正确
+section，并声明 calculation_role 与 sign；不能删除固定科目，也不能把新行塞入错误活动。
+
+## 三大活动全层级勾稽规则
+
+1. 经营活动现金流入小计 = 各项经营现金流入项目加总
+2. 经营活动现金流出小计 = 各项经营现金流出项目加总
+3. 经营活动现金流量净额 = 经营活动现金流入小计 - 经营活动现金流出小计
+4. 投资活动现金流入小计 = 各项投资现金流入项目加总
+5. 投资活动现金流出小计 = 各项投资现金流出项目加总
+6. 投资活动现金流量净额 = 投资活动现金流入小计 - 投资活动现金流出小计
+7. 筹资活动现金流入小计 = 各项筹资现金流入项目加总
+8. 筹资活动现金流出小计 = 各项筹资现金流出项目加总
+9. 筹资活动现金流量净额 = 筹资活动现金流入小计 - 筹资活动现金流出小计
+10. 现金及现金等价物净增加额 = 经营活动现金流净额 + 投资活动现金流净额 + 筹资活动现金流净额 + 汇率变动对现金的影响
+
+若原表将流出额显示为正数，公式按流入减流出；若原表已经显示负号，Python 根据 sign
+只标准化一次，不能再次取反。校验尾差阈值为 0.1元；提取阶段不得改数凑平。
