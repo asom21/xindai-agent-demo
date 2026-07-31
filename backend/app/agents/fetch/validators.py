@@ -111,20 +111,6 @@ EQUITY_COMPONENT_IDS = (
     "Minority_Equity",
 )
 
-BALANCE_FIXED_COMPONENT_IDS = frozenset(
-    (
-        *CURRENT_ASSET_COMPONENT_IDS,
-        INVENTORY_NET_COMPONENT_ID,
-        *INVENTORY_GROSS_COMPONENT_IDS,
-        *NONCURRENT_ASSET_COMPONENT_IDS,
-        FIXED_ASSET_NET_COMPONENT_ID,
-        *FIXED_ASSET_GROSS_COMPONENT_IDS,
-        *CURRENT_LIABILITY_COMPONENT_IDS,
-        *NONCURRENT_LIABILITY_COMPONENT_IDS,
-        *EQUITY_COMPONENT_IDS,
-    )
-)
-
 BALANCE_FIELD_CONTRACT = _canonical_contract(
     (
         "current_assets",
@@ -195,6 +181,41 @@ BALANCE_FIELD_CONTRACT = _canonical_contract(
         1,
         ("Total_Assets", "Total_Liabilities", "Total_Liability_Equity"),
     ),
+)
+
+BALANCE_FIXED_FIELD_CONTRACT = MappingProxyType(
+    {
+        **BALANCE_FIELD_CONTRACT,
+        **_canonical_contract(
+            ("current_assets", "header", 1, ("Current_Assets_Header",)),
+            (
+                "noncurrent_assets",
+                "header",
+                1,
+                ("Noncurrent_Assets_Header",),
+            ),
+            (
+                "current_liabilities",
+                "header",
+                1,
+                ("Current_Liabilities_Header",),
+            ),
+            (
+                "noncurrent_liabilities",
+                "header",
+                1,
+                ("Noncurrent_Liabilities_Header",),
+            ),
+            ("equity", "header", 1, ("Equity_Header",)),
+            (
+                "noncurrent_liabilities",
+                "subtotal",
+                1,
+                ("Total_Long_Liabilities",),
+            ),
+            ("other", "memo", 1, ("Unsettled_Guarantee_Balance",)),
+        ),
+    }
 )
 
 CASH_FIELD_CONTRACT = _canonical_contract(
@@ -335,7 +356,7 @@ def _contract_violations(
         if contract is None:
             continue
         field = index.get(field_id)
-        if field is None or field.value is None:
+        if field is None:
             continue
         if (
             field.section != contract.section
@@ -426,7 +447,7 @@ def _section_component_check(
         for field in index.values()
         if field.section == section
         and field.calculation_role == "component"
-        and field.field_id not in BALANCE_FIELD_CONTRACT
+        and field.field_id not in BALANCE_FIXED_FIELD_CONTRACT
     ]
     operand_ids = _unique(
         [
@@ -497,6 +518,15 @@ def apply_validation[
 
 def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationCheck]:
     index = _field_index(period)
+    non_arithmetic_contract_violations = _contract_violations(
+        index,
+        (
+            field_id
+            for field_id in BALANCE_FIXED_FIELD_CONTRACT
+            if field_id not in BALANCE_FIELD_CONTRACT
+        ),
+        BALANCE_FIXED_FIELD_CONTRACT,
+    )
     current_asset_components = (
         *CURRENT_ASSET_COMPONENT_IDS,
         *_net_or_gross_component_ids(
@@ -567,12 +597,19 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
             section="equity",
             required_component_ids=EQUITY_COMPONENT_IDS,
         ),
-        _balance_reconciliation_check(index),
+        _balance_reconciliation_check(
+            index,
+            additional_missing_fields=non_arithmetic_contract_violations,
+        ),
     ]
     return checks
 
 
-def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
+def _balance_reconciliation_check(
+    index: FieldIndex,
+    *,
+    additional_missing_fields: Iterable[str] = (),
+) -> ValidationCheck:
     name = "balance.assets_equal_liabilities_and_equity"
     required_ids = [
         "Total_Assets",
@@ -582,6 +619,7 @@ def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
     ]
     missing_fields = _unique(
         [
+            *additional_missing_fields,
             *_missing(index, required_ids),
             *_contract_violations(index, required_ids, BALANCE_FIELD_CONTRACT),
         ]

@@ -372,6 +372,13 @@ def test_balance_sheet_fixture_contains_every_fixed_component(
 
 def test_balance_canonical_contract_matches_real_skill() -> None:
     skill_contract = read_skill_field_contract("balance-sheet-extraction")
+    fixed_contract = getattr(
+        fetch_validators,
+        "BALANCE_FIXED_FIELD_CONTRACT",
+        None,
+    )
+    assert fixed_contract is not None
+
     formula_total_ids = {
         "Total_Current_Assets",
         "Total_Noncurrent_Assets",
@@ -391,12 +398,94 @@ def test_balance_canonical_contract_matches_real_skill() -> None:
         field_id: (contract.section, contract.calculation_role, contract.sign)
         for field_id, contract in fetch_validators.BALANCE_FIELD_CONTRACT.items()
     }
+    fixed_actual = {
+        field_id: (contract.section, contract.calculation_role, contract.sign)
+        for field_id, contract in fixed_contract.items()
+    }
 
     assert len(skill_contract) == 73
     assert sum(contract[1] == "component" for contract in skill_contract.values()) == 58
     assert "Total_Long_Liabilities" not in expected
     assert len(expected) == 66
     assert actual == expected
+    assert fixed_actual == skill_contract
+
+
+@pytest.mark.parametrize(
+    (
+        "field_id",
+        "canonical_section",
+        "canonical_role",
+        "broken_section",
+        "broken_sign",
+    ),
+    [
+        (
+            "Total_Long_Liabilities",
+            "noncurrent_liabilities",
+            "subtotal",
+            "noncurrent_liabilities",
+            1,
+        ),
+        (
+            "Current_Assets_Header",
+            "current_assets",
+            "header",
+            "current_assets",
+            -1,
+        ),
+        (
+            "Unsettled_Guarantee_Balance",
+            "other",
+            "memo",
+            "current_assets",
+            1,
+        ),
+    ],
+)
+def test_fixed_non_arithmetic_field_cannot_masquerade_as_dynamic_component(
+    balanced_balance_sheet_result: FinancialStatementResult,
+    field_id: str,
+    canonical_section: str,
+    canonical_role: str,
+    broken_section: str,
+    broken_sign: int,
+) -> None:
+    result = balanced_balance_sheet_result
+    period = result.periods[0]
+    if field_id not in {field.field_id for field in period.fields}:
+        fixed_field = amount_field(
+            field_id,
+            None,
+            section=canonical_section,
+            calculation_role=canonical_role,
+        )
+        result = result.model_copy(
+            update={
+                "periods": [
+                    period.model_copy(update={"fields": [*period.fields, fixed_field]})
+                ]
+            }
+        )
+
+    broken = replace_amount(result, field_id, "0")
+    broken = replace_field_metadata(
+        broken,
+        field_id,
+        section=broken_section,
+        calculation_role="component",
+        sign=broken_sign,
+    )
+
+    validated = validate_balance_sheet(broken)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "partial"
+    assert not any(check.status == "failed" for check in validated.validation.checks)
+    assert any(
+        check.status == "skipped" and field_id in check.missing_fields
+        for check in validated.validation.checks
+    )
 
 
 def test_cash_canonical_contract_matches_real_skill() -> None:
