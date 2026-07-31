@@ -1,13 +1,18 @@
 import re
 import warnings
+from collections.abc import Collection, Sequence
 from hashlib import sha256
 from pathlib import Path
+from shutil import copytree
 from typing import cast
 
 import pytest
 import yaml
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai_harness.skills import Skills
+from pytest import MonkeyPatch
 
+from app.runtime import skills as skills_module
 from app.runtime.skills import SkillRegistry
 
 EXPECTED_SKILLS = {
@@ -280,6 +285,28 @@ TABLE_ROW_PATTERN = re.compile(
     re.MULTILINE,
 )
 
+SEMANTIC_ROW_PATTERN = re.compile(
+    r"^\|\s*(\d{4})\s*\|\s*(.*?)\s*\|\s*`?([A-Za-z][A-Za-z0-9_]*)`?\s*\|"
+    r"\s*(.*?)\s*\|\s*([a-z_]+)\s*\|\s*([a-z_]+)\s*\|\s*(-?1)\s*\|",
+    re.MULTILINE,
+)
+
+ALLOWED_SECTIONS = {
+    "current_assets",
+    "noncurrent_assets",
+    "current_liabilities",
+    "noncurrent_liabilities",
+    "equity",
+    "balance_sheet_reconciliation",
+    "operating_cash_flow",
+    "investing_cash_flow",
+    "financing_cash_flow",
+    "cash_reconciliation",
+    "income_statement",
+    "other",
+}
+ALLOWED_CALCULATION_ROLES = {"header", "component", "subtotal", "total", "memo"}
+
 
 @pytest.fixture
 def skill_root() -> Path:
@@ -306,6 +333,39 @@ def _financial_rows(content: str) -> tuple[tuple[str, str, str, str], ...]:
     )
 
 
+def _semantic_rows(content: str) -> dict[str, tuple[str, str, int]]:
+    rows = SEMANTIC_ROW_PATTERN.findall(content)
+    return {
+        row_no: (section, calculation_role, int(sign))
+        for row_no, _, _, _, section, calculation_role, sign in rows
+    }
+
+
+def _assert_roles(
+    rows: dict[str, tuple[str, str, int]],
+    *,
+    headers: set[str],
+    subtotals: set[str],
+    totals: set[str],
+    memos: set[str],
+) -> None:
+    expected_roles = {
+        row_no: (
+            "header"
+            if row_no in headers
+            else "subtotal"
+            if row_no in subtotals
+            else "total"
+            if row_no in totals
+            else "memo"
+            if row_no in memos
+            else "component"
+        )
+        for row_no in rows
+    }
+    assert {row_no: role for row_no, (_, role, _) in rows.items()} == expected_roles
+
+
 def test_harness_scans_all_standard_skills(skill_root: Path) -> None:
     registry = SkillRegistry(skill_root)
     metadata = registry.list_metadata()
@@ -326,6 +386,59 @@ def test_registry_returns_single_skill_capability(skill_root: Path) -> None:
 
     assert isinstance(capability, Skills)
     assert capability.include == frozenset({"balance-sheet-extraction"})
+
+
+def test_registry_rejects_skill_changes_during_snapshot_build(
+    skill_root: Path, tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    copied_root = copytree(skill_root, tmp_path / "fetch")
+    changed_file = copied_root / "balance-sheet-extraction" / "SKILL.md"
+    construction_count = 0
+
+    class MutatingSkills(Skills[object]):
+        def __init__(
+            self,
+            directories: str | Path | Sequence[str | Path],
+            *,
+            include: Collection[str] | None = None,
+            exclude: Collection[str] | None = None,
+        ) -> None:
+            nonlocal construction_count
+            if include is not None:
+                assert exclude is None
+                super().__init__(directories, include=include)
+            elif exclude is not None:
+                super().__init__(directories, exclude=exclude)
+            else:
+                super().__init__(directories)
+            construction_count += 1
+            if construction_count == 2:
+                changed_file.write_text(
+                    changed_file.read_text(encoding="utf-8") + "\nchanged during init\n",
+                    encoding="utf-8",
+                )
+
+    monkeypatch.setattr(skills_module, "Skills", MutatingSkills)
+
+    with pytest.raises(RuntimeError, match="balance-sheet-extraction"):
+        SkillRegistry(copied_root)
+
+
+def test_registry_metadata_matches_each_run_snapshot(skill_root: Path) -> None:
+    registry = SkillRegistry(skill_root)
+
+    for metadata in registry.list_metadata():
+        leaves: list[object] = []
+        registry.for_run(metadata.id).apply(leaves.append)
+
+        assert len(leaves) == 1
+        leaf = leaves[0]
+        assert isinstance(leaf, AbstractCapability)
+        assert leaf.id == metadata.id
+        assert leaf.description == metadata.description
+        assert metadata.content_hash == sha256(
+            (skill_root / metadata.id / "SKILL.md").read_bytes()
+        ).hexdigest()
 
 
 def test_unknown_skill_is_rejected(skill_root: Path) -> None:
@@ -371,6 +484,41 @@ def test_document_type_routing_preserves_intent_contract(skill_root: Path) -> No
     assert "未定义类型" in content
 
 
+def test_document_type_routing_preserves_ticket_classification_evidence(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "document-type-routing")
+
+    for required_text in (
+        "增值税专用发票",
+        "增值税普通发票",
+        "购买方",
+        "销售方",
+        "税额",
+        "价税合计",
+        "通用机打发票",
+        "行业发票",
+        "付款方",
+        "收款方",
+        "项目名称",
+        "固定面额",
+        "小长方形",
+        "壹圆",
+        "伍圆",
+        "拾圆",
+        "出租汽车专用发票",
+        "车号",
+        "里程",
+        "中国铁路",
+        "出发站",
+        "到达站",
+        "车次",
+        "座位号",
+        "票价",
+    ):
+        assert required_text in content
+
+    assert "综合材料" in content and "附件" in content and "主分类" in content
+
+
 @pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
 def test_financial_skills_preserve_all_fixed_rows_and_synonyms(
     skill_root: Path, skill_id: str
@@ -381,6 +529,127 @@ def test_financial_skills_preserve_all_fixed_rows_and_synonyms(
     assert tuple(row[:3] for row in rows) == FINANCIAL_ROW_CONTRACTS[skill_id]
     canonical = "\n".join("\t".join(row) for row in rows).encode("utf-8")
     assert sha256(canonical).hexdigest() == FINANCIAL_ROW_CANONICAL_HASHES[skill_id]
+
+
+@pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
+def test_financial_semantic_columns_use_amount_field_enums(
+    skill_root: Path, skill_id: str
+) -> None:
+    rows = _semantic_rows(_read_skill(skill_root, skill_id))
+
+    assert set(rows) == {row_no for row_no, _, _ in FINANCIAL_ROW_CONTRACTS[skill_id]}
+    assert {section for section, _, _ in rows.values()} <= ALLOWED_SECTIONS
+    assert {role for _, role, _ in rows.values()} <= ALLOWED_CALCULATION_ROLES
+    assert {sign for _, _, sign in rows.values()} <= {-1, 1}
+
+
+def test_balance_sheet_semantic_mapping_matches_amount_field(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "balance-sheet-extraction")
+    rows = _semantic_rows(content)
+    expected_sections = {
+        **{f"{row_no:04d}": "current_assets" for row_no in range(1, 18)},
+        **{f"{row_no:04d}": "noncurrent_assets" for row_no in range(18, 38)},
+        "0038": "balance_sheet_reconciliation",
+        **{f"{row_no:04d}": "current_liabilities" for row_no in range(39, 53)},
+        **{f"{row_no:04d}": "noncurrent_liabilities" for row_no in range(53, 63)},
+        "0063": "balance_sheet_reconciliation",
+        **{f"{row_no:04d}": "equity" for row_no in range(64, 72)},
+        "0072": "balance_sheet_reconciliation",
+        "0073": "other",
+    }
+
+    assert {row_no: section for row_no, (section, _, _) in rows.items()} == expected_sections
+    _assert_roles(
+        rows,
+        headers={"0001", "0018", "0039", "0053", "0064"},
+        subtotals={"0017", "0037", "0052", "0056", "0062", "0071"},
+        totals={"0038", "0063", "0072"},
+        memos={"0073"},
+    )
+    assert {row_no for row_no, (_, _, sign) in rows.items() if sign == -1} == {
+        "0011",
+        "0025",
+        "0067",
+    }
+    assert rows["0012"][1] == "component"
+    assert rows["0026"][1] == "component"
+    assert rows["0056"][1] == "subtotal"
+    assert "优先净额" in content and "不能与原值和减值准备重复" in content
+    assert "不与 0054、0055" in content and "重复" in content
+
+
+def test_cash_flow_semantic_mapping_matches_amount_field(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "cash-flow-statement-extraction")
+    rows = _semantic_rows(content)
+    expected_sections = {
+        **{f"{row_no:04d}": "operating_cash_flow" for row_no in range(1, 12)},
+        **{f"{row_no:04d}": "investing_cash_flow" for row_no in range(12, 25)},
+        **{f"{row_no:04d}": "financing_cash_flow" for row_no in range(25, 35)},
+        **{f"{row_no:04d}": "cash_reconciliation" for row_no in range(35, 37)},
+    }
+
+    assert {row_no: section for row_no, (section, _, _) in rows.items()} == expected_sections
+    _assert_roles(
+        rows,
+        headers={"0001", "0012", "0025"},
+        subtotals={"0005", "0010", "0018", "0023", "0029", "0033"},
+        totals={"0011", "0024", "0034", "0036"},
+        memos=set(),
+    )
+    assert {row_no for row_no, (_, _, sign) in rows.items() if sign == -1} == {
+        "0010",
+        "0023",
+        "0033",
+    }
+    assert "流出明细" in content and "小计内正向相加" in content
+    assert "流出小计" in content and "-1" in content and "净额公式" in content
+    assert "value 保留原表数值符号" in content and "不能重复取反" in content
+
+
+def test_income_statement_semantic_mapping_matches_amount_field(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "income-statement-extraction")
+    rows = _semantic_rows(content)
+
+    assert {section for section, _, _ in rows.values()} == {"income_statement"}
+    _assert_roles(
+        rows,
+        headers={"0022"},
+        subtotals={"0004"},
+        totals={"0015", "0019", "0021"},
+        memos={"0008", "0009", "0010", "0014", "0018", "0023", "0024"},
+    )
+    assert {row_no for row_no, (_, _, sign) in rows.items() if sign == -1} == {
+        "0002",
+        "0003",
+        "0005",
+        "0006",
+        "0007",
+        "0011",
+        "0017",
+        "0020",
+    }
+    assert "sign 是公式角色" in content
+    assert "value 保留原表符号" in content
+    assert "负收益" in content and "不能重复反转" in content
+
+
+@pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
+def test_financial_skills_normalize_amounts_to_yuan(skill_root: Path, skill_id: str) -> None:
+    content = _read_skill(skill_root, skill_id)
+
+    assert "value" in content and "统一换算为元" in content
+    assert "report_info" in content and "amount_unit" in content and "原始" in content
+    assert "不得四舍五入" in content and "经济含义" in content
+    assert "0.10 元" in content and "始终按元" in content
+
+
+def test_income_statement_keeps_per_share_units_unscaled(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "income-statement-extraction")
+
+    assert "0023" in content and "0024" in content
+    assert "元/股" in content
+    assert "万元/千元" in content
+    assert "不随" in content and "乘算" in content
 
 
 @pytest.mark.parametrize("skill_id", FINANCIAL_CONFIDENCE_CONTRACTS)
@@ -448,7 +717,7 @@ def test_financial_skills_preserve_full_hierarchical_validation(
     content = _read_skill(skill_root, skill_id)
 
     assert all(formula in content for formula in FINANCIAL_FORMULAS[skill_id])
-    assert "0.1元" in content
+    assert "0.10 元" in content
     assert "section" in content and "calculation_role" in content and "sign" in content
     assert "新增科目" in content and "原顺序" in content
 
