@@ -245,6 +245,55 @@ def test_duplicate_key_inside_merge_sequence_source_is_rejected(tmp_path: Path) 
     assert "account_statement" not in message
 
 
+def test_two_explicit_merge_keys_in_one_mapping_are_rejected(tmp_path: Path) -> None:
+    cash_flow_route = """\
+  Cash_Flow_Statement:
+    skill_id: cash-flow-statement-extraction
+    output_kind: financial_statement
+    validator: cash_flow_statement
+"""
+    duplicate_merge_route = """\
+  Cash_Flow_Statement:
+    <<: *financial-route
+    <<: {skill_id: cash-flow-statement-extraction, validator: cash_flow_statement}
+"""
+    contents = VALID_CONFIG.replace(
+        "  Balance_Sheet:\n",
+        "  Balance_Sheet: &financial-route\n",
+    ).replace(cash_flow_route, duplicate_merge_route)
+
+    message = _load_error(tmp_path, contents)
+    assert "duplicate mapping key" in message
+    assert "financial-route" not in message
+    assert "cash-flow-statement-extraction" not in message
+
+
+def test_single_merge_sequence_with_two_sources_is_supported(tmp_path: Path) -> None:
+    cash_flow_route = """\
+  Cash_Flow_Statement:
+    skill_id: cash-flow-statement-extraction
+    output_kind: financial_statement
+    validator: cash_flow_statement
+"""
+    sequence_merge_route = """\
+  Cash_Flow_Statement:
+    <<:
+      - {skill_id: cash-flow-statement-extraction, validator: cash_flow_statement}
+      - *financial-route
+"""
+    contents = VALID_CONFIG.replace(
+        "  Balance_Sheet:\n",
+        "  Balance_Sheet: &financial-route\n",
+    ).replace(cash_flow_route, sequence_merge_route)
+
+    route = _load_config(tmp_path, contents).select(MaterialType.CASH_FLOW_STATEMENT)
+    assert route.model_dump(mode="json") == {
+        "skill_id": "cash-flow-statement-extraction",
+        "output_kind": "financial_statement",
+        "validator": "cash_flow_statement",
+    }
+
+
 @pytest.mark.parametrize(
     "material_type",
     ["Bank_Statement", "Alipay_Statement", "WeChatPay_Statement"],

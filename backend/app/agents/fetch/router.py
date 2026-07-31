@@ -167,8 +167,17 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         seen_keys: set[object] = set()
         object_constructor = cast(_ObjectConstructor, self)
         merge_value_nodes: list[Node] = []
+        merge_key_seen = False
         for key_node, value_node in node.value:
             if key_node.tag == _YAML_MERGE_TAG:
+                if merge_key_seen:
+                    raise ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "duplicate mapping key",
+                        key_node.start_mark,
+                    )
+                merge_key_seen = True
                 merge_value_nodes.append(value_node)
                 continue
             key = object_constructor.construct_object(key_node, deep)
