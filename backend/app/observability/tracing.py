@@ -42,7 +42,7 @@ def configure_observability(settings: Settings) -> bool:
             service_name="xindai-agent-demo",
         )
         Agent.instrument_all(InstrumentationSettings(include_content=False))
-    except Exception as error:
+    except BaseException as error:
         _warn_failure("initialization", error)
         return False
     return True
@@ -58,7 +58,7 @@ class TraceManager:
         *,
         enabled: bool | None = None,
     ) -> None:
-        self._enabled = _token_is_present(token) and (enabled if enabled is not None else True)
+        self._enabled = _token_is_present(token) and enabled is True
         self._url_template = _validate_url_template(url_template)
 
     def __repr__(self) -> str:
@@ -81,7 +81,7 @@ class TraceManager:
         span_manager = None
         try:
             span_manager = logfire.span("fetch_agent_run", run_id=str(run_id))
-        except Exception as error:
+        except BaseException as error:
             _warn_failure("span creation", error)
 
         if span_manager is None:
@@ -92,7 +92,7 @@ class TraceManager:
         try:
             span_manager.__enter__()
             entered = True
-        except Exception as error:
+        except BaseException as error:
             _warn_failure("span entry", error)
 
         if not entered:
@@ -102,7 +102,7 @@ class TraceManager:
         handle = _EMPTY_TRACE_HANDLE
         try:
             handle = self._current_trace_handle()
-        except Exception as error:
+        except BaseException as error:
             _warn_failure("trace metadata", error)
 
         try:
@@ -213,7 +213,7 @@ def _scan_template_fields(url_template: str) -> set[str]:
 
 
 def _warn_failure(stage: str, error: BaseException) -> None:
-    with suppress(Exception):
+    with suppress(BaseException):
         _LOGGER.warning(
             "Optional observability %s failed (%s); continuing without trace linkage",
             stage,
