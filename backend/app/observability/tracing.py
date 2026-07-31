@@ -58,7 +58,7 @@ class TraceManager:
         *,
         enabled: bool | None = None,
     ) -> None:
-        self._enabled = _token_is_present(token) if enabled is None else enabled
+        self._enabled = _token_is_present(token) and (enabled if enabled is not None else True)
         self._url_template = _validate_url_template(url_template)
 
     def __repr__(self) -> str:

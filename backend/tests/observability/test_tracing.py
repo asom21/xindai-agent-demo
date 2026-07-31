@@ -246,19 +246,21 @@ async def test_disabled_run_span_yields_empty_handle_without_logfire(
         assert handle == TraceHandle(trace_id=None, span_id=None, logfire_url=None)
 
 
-async def test_enabled_override_can_activate_span_without_storing_token(
+async def test_enabled_override_cannot_activate_span_without_token(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    span_manager = _SpanManager()
-    _install_active_span(
-        monkeypatch,
-        span_manager,
-        current_span=_CurrentSpan(_valid_context()),
+    def fail_span(*args: object, **kwargs: object) -> Never:
+        pytest.fail(f"unexpected Logfire call: {args}, {kwargs}")
+
+    monkeypatch.setattr(logfire, "span", fail_span)
+    monkeypatch.setattr(
+        "app.observability.tracing.otel_trace.get_current_span",
+        lambda: pytest.fail("unexpected OpenTelemetry call"),
     )
     manager = TraceManager(token=None, url_template=None, enabled=True)
 
     async with manager.run_span("run-1") as handle:
-        assert handle.trace_id == "abcdef0123456789abcdef0123456789"
+        assert handle == TraceHandle(trace_id=None, span_id=None, logfire_url=None)
 
 
 async def test_valid_otel_span_context_generates_strict_lowercase_ids_and_url(
