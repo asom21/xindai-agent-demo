@@ -762,6 +762,31 @@ class CancelFailedTerminalUpdateOnceStore(InMemoryRunStore):
         await super().update(record)
 
 
+class CancelCancelledTerminalUpdateOnceStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled_update_attempts = 0
+
+    async def update(self, record: RunRecord) -> None:
+        if record.status == "cancelled":
+            self.cancelled_update_attempts += 1
+            if self.cancelled_update_attempts == 1:
+                raise asyncio.CancelledError("store cleanup interrupted")
+        await super().update(record)
+
+
+class AlwaysCancelCancelledTerminalUpdateStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled_update_attempts = 0
+
+    async def update(self, record: RunRecord) -> None:
+        if record.status == "cancelled":
+            self.cancelled_update_attempts += 1
+            raise asyncio.CancelledError("SECRET persistent cleanup cancellation")
+        await super().update(record)
+
+
 class FailFailedTerminalUpdateOnceStore(InMemoryRunStore):
     def __init__(self) -> None:
         super().__init__()
@@ -883,10 +908,13 @@ async def test_persistent_completed_update_failure_is_internal_and_not_emitted(
     assert run_store.completed_update_attempts == 2
     record = await run_store.get(emitted[0].run_id)
     assert record is not None
+    assert record.status == "failed"
+    assert record.error is not None
+    assert record.error.code == "internal_error"
     terminal_events = [
         event for event in record.events if event.event_type in {"run.completed", "run.failed"}
     ]
-    assert [event.event_type for event in terminal_events] == ["run.completed"]
+    assert [event.event_type for event in terminal_events] == ["run.failed"]
     assert all(event.event_type != "run.completed" for event in emitted)
 
 
@@ -922,6 +950,89 @@ async def test_cancellation_during_failure_persistence_wins_and_is_recorded(
     assert record.error is not None
     assert record.error.code == "client_disconnected"
     assert record.events[-1].status == "cancelled"
+
+
+async def test_cancelled_terminal_update_cancellation_is_retried(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    original_cancellation = asyncio.CancelledError("original business cancellation")
+    fake_runtime.intent_error = original_cancellation
+    run_store = CancelCancelledTerminalUpdateOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(asyncio.CancelledError) as error_info:
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value is original_cancellation
+    assert run_store.cancelled_update_attempts == 2
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "cancelled"
+    assert record.error is not None
+    assert record.error.code == "client_disconnected"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "cancelled"
+
+
+async def test_persistent_cancelled_store_failure_is_safe_and_never_completed(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    original_cancellation = asyncio.CancelledError("original cancellation")
+    fake_runtime.intent_error = original_cancellation
+    run_store = AlwaysCancelCancelledTerminalUpdateStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.agents.fetch.runner"),
+        pytest.raises(asyncio.CancelledError) as error_info,
+    ):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value is original_cancellation
+    assert run_store.cancelled_update_attempts == 2
+    assert "CancelledError" in caplog.text
+    assert "SECRET" not in caplog.text
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "running"
+    assert record.error is None
+    assert all(event.event_type not in {"run.completed", "run.failed"} for event in record.events)
 
 
 @pytest.mark.parametrize(
@@ -1010,6 +1121,37 @@ async def test_runtime_callback_emit_failure_is_not_model_failure(
     assert record.error is not None
     assert record.error.code == "internal_error"
     assert record.error.code != "intent_run_failed"
+
+
+async def test_failed_terminal_emit_cancellation_preserves_failed_fact(
+    fetch_runner: FetchAgentRunner,
+    fake_runtime: FakeRuntime,
+    sample_request: FetchRunRequest,
+    run_store: InMemoryRunStore,
+) -> None:
+    fake_runtime.intent_error = RuntimeError("intent failed")
+    emitted: list[RunEvent] = []
+
+    def cancel_failed_event(event: RunEvent) -> None:
+        emitted.append(event)
+        if event.event_type == "run.failed":
+            raise asyncio.CancelledError()
+
+    with pytest.raises(IntentRunFailedError) as error_info:
+        await fetch_runner.run(sample_request, emit=cancel_failed_event)
+
+    assert error_info.value.code == "intent_run_failed"
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "failed"
+    assert record.error is not None
+    assert record.error.code == "intent_run_failed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "failed"
+    assert [event.event_type for event in emitted].count("run.failed") == 1
 
 
 async def test_completed_emit_failure_preserves_completed_store_terminal(

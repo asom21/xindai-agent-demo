@@ -384,9 +384,9 @@ class FetchAgentRunner:
                         result=business_result,
                     ),
                 )
+                await self._update_completed_record(record)
                 await self._append_event(completed)
                 completion_persisted = True
-                await self._update_completed_record(record)
                 await self._emit_external(emit, completed)
                 return business_result
         except asyncio.CancelledError as cancellation:
@@ -681,6 +681,12 @@ class FetchAgentRunner:
         except _RunStoreFailure:
             await self._update_record(record)
 
+    async def _update_cancelled_record(self, record: RunRecord) -> None:
+        try:
+            await self._update_record(record)
+        except asyncio.CancelledError:
+            await self._update_record(record)
+
     async def _emit(self, event: RunEvent, emit: ExternalEmitter) -> None:
         await self._append_event(event)
         await self._emit_external(emit, event)
@@ -727,13 +733,19 @@ class FetchAgentRunner:
             ),
         )
 
-        await self._update_record(record)
+        if status == "cancelled":
+            await self._update_cancelled_record(record)
+        else:
+            await self._update_record(record)
         await self._append_event(failure_event)
 
         if emit is not None:
             try:
                 await self._emit_external(emit, failure_event)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancellation:
+                if status == "failed":
+                    self._log_error_type("terminal external emit", cancellation)
+                    return
                 raise
             except _ExternalEmitFailure:
                 return
