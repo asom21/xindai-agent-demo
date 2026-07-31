@@ -1,5 +1,7 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
+from types import MappingProxyType
+from typing import NamedTuple
 
 from app.agents.fetch.models import (
     AccountStatementResult,
@@ -15,6 +17,24 @@ from app.agents.fetch.models import (
 TOLERANCE = Decimal("0.10")
 
 FieldIndex = dict[str, AmountField]
+
+
+class FieldContract(NamedTuple):
+    section: str
+    calculation_role: str
+    sign: int
+
+
+def _canonical_contract(
+    *groups: tuple[str, str, int, tuple[str, ...]],
+) -> Mapping[str, FieldContract]:
+    contracts: dict[str, FieldContract] = {}
+    for section, calculation_role, sign, field_ids in groups:
+        for field_id in field_ids:
+            if field_id in contracts:
+                raise ValueError(f"duplicate canonical field contract: {field_id}")
+            contracts[field_id] = FieldContract(section, calculation_role, sign)
+    return MappingProxyType(contracts)
 
 CURRENT_ASSET_COMPONENT_IDS = (
     "Monetary_Funds",
@@ -105,18 +125,191 @@ BALANCE_FIXED_COMPONENT_IDS = frozenset(
     )
 )
 
+BALANCE_FIELD_CONTRACT = _canonical_contract(
+    (
+        "current_assets",
+        "component",
+        1,
+        (*CURRENT_ASSET_COMPONENT_IDS, "Inventory", INVENTORY_NET_COMPONENT_ID),
+    ),
+    (
+        "current_assets",
+        "component",
+        -1,
+        ("Inventory_Depreciation_Reserve",),
+    ),
+    (
+        "noncurrent_assets",
+        "component",
+        1,
+        (
+            *NONCURRENT_ASSET_COMPONENT_IDS,
+            "Original_Fixed_Assets",
+            FIXED_ASSET_NET_COMPONENT_ID,
+        ),
+    ),
+    (
+        "noncurrent_assets",
+        "component",
+        -1,
+        ("Accumulated_Depreciation",),
+    ),
+    ("current_liabilities", "component", 1, CURRENT_LIABILITY_COMPONENT_IDS),
+    (
+        "noncurrent_liabilities",
+        "component",
+        1,
+        NONCURRENT_LIABILITY_COMPONENT_IDS,
+    ),
+    (
+        "equity",
+        "component",
+        1,
+        (
+            "Share_Capital",
+            "Capital_Reserve",
+            "Surplus_Reserve",
+            "Undistributed_Profit",
+            "Minority_Equity",
+        ),
+    ),
+    ("equity", "component", -1, ("Treasury_Stock",)),
+    ("current_assets", "subtotal", 1, ("Total_Current_Assets",)),
+    ("noncurrent_assets", "subtotal", 1, ("Total_Noncurrent_Assets",)),
+    (
+        "current_liabilities",
+        "subtotal",
+        1,
+        ("Total_Current_Liabilities",),
+    ),
+    (
+        "noncurrent_liabilities",
+        "subtotal",
+        1,
+        ("Total_Noncurrent_Liabilities",),
+    ),
+    ("equity", "subtotal", 1, ("Total_Equity",)),
+    (
+        "balance_sheet_reconciliation",
+        "total",
+        1,
+        ("Total_Assets", "Total_Liabilities", "Total_Liability_Equity"),
+    ),
+)
+
+CASH_FIELD_CONTRACT = _canonical_contract(
+    (
+        "operating_cash_flow",
+        "component",
+        1,
+        (
+            "Cash_From_Sales_Goods",
+            "Tax_Refund_Cash",
+            "Other_Operating_Inflow_Cash",
+            "Cash_Paid_For_Purchase",
+            "Cash_Paid_For_Employees",
+            "Taxes_Paid_Cash",
+            "Other_Operating_Outflow_Cash",
+        ),
+    ),
+    ("operating_cash_flow", "subtotal", 1, ("Total_Operating_Inflow",)),
+    ("operating_cash_flow", "subtotal", -1, ("Total_Operating_Outflow",)),
+    ("operating_cash_flow", "total", 1, ("Net_Operating_Cash_Flow",)),
+    (
+        "investing_cash_flow",
+        "component",
+        1,
+        (
+            "Cash_From_Investment_Recovery",
+            "Cash_From_Investment_Income",
+            "Cash_From_Noncurrent_Asset_Disposal",
+            "Cash_From_Subsidiary_Disposal",
+            "Other_Investment_Inflow_Cash",
+            "Cash_Paid_For_Noncurrent_Asset",
+            "Cash_Paid_For_Investment",
+            "Cash_Paid_For_Subsidiary_Acquisition",
+            "Other_Investment_Outflow_Cash",
+        ),
+    ),
+    ("investing_cash_flow", "subtotal", 1, ("Total_Investment_Inflow",)),
+    ("investing_cash_flow", "subtotal", -1, ("Total_Investment_Outflow",)),
+    ("investing_cash_flow", "total", 1, ("Net_Investment_Cash_Flow",)),
+    (
+        "financing_cash_flow",
+        "component",
+        1,
+        (
+            "Cash_From_Capital_Injection",
+            "Cash_From_Loan_Borrowing",
+            "Other_Financing_Inflow_Cash",
+            "Cash_Paid_For_Debt_Repayment",
+            "Cash_Paid_For_Dividend_Interest",
+            "Other_Financing_Outflow_Cash",
+        ),
+    ),
+    ("financing_cash_flow", "subtotal", 1, ("Total_Financing_Inflow",)),
+    ("financing_cash_flow", "subtotal", -1, ("Total_Financing_Outflow",)),
+    ("financing_cash_flow", "total", 1, ("Net_Financing_Cash_Flow",)),
+    ("cash_reconciliation", "component", 1, ("Exchange_Rate_Effect",)),
+    ("cash_reconciliation", "total", 1, ("Net_Increase_Cash_Equivalent",)),
+)
+
+INCOME_FIELD_CONTRACT = _canonical_contract(
+    (
+        "income_statement",
+        "component",
+        1,
+        (
+            "Operating_Revenue",
+            "Fair_Value_Change_Income",
+            "Investment_Income",
+            "Non_Operating_Income",
+        ),
+    ),
+    (
+        "income_statement",
+        "component",
+        -1,
+        (
+            "Operating_Cost",
+            "Business_Tax_Surcharges",
+            "Selling_Expenses",
+            "Administrative_Expenses",
+            "Financial_Expenses",
+            "Asset_Impairment_Loss",
+            "Non_Operating_Expense",
+            "Income_Tax_Expense",
+        ),
+    ),
+    ("income_statement", "subtotal", 1, ("Main_Business_Profit",)),
+    (
+        "income_statement",
+        "total",
+        1,
+        ("Operating_Profit", "Total_Profit", "Net_Profit"),
+    ),
+)
+
 
 def _unique(items: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
 
-def _signed_amount(field: AmountField) -> Decimal | None:
-    value = field.value
+def _signed_value(value: Decimal | None, sign: int) -> Decimal | None:
     if value is None:
         return None
-    if field.sign == -1 and value > 0:
+    if sign == -1 and value > 0:
         return -value
     return value
+
+
+def _canonical_signed_amount(
+    field: AmountField,
+    canonical_contract: Mapping[str, FieldContract],
+) -> Decimal | None:
+    contract = canonical_contract.get(field.field_id)
+    sign = field.sign if contract is None else contract.sign
+    return _signed_value(field.value, sign)
 
 
 def _field_index(period: StatementPeriod) -> FieldIndex:
@@ -129,6 +322,28 @@ def _missing(index: FieldIndex, field_ids: Iterable[str]) -> list[str]:
         for field_id in field_ids
         if field_id not in index or index[field_id].value is None
     ]
+
+
+def _contract_violations(
+    index: FieldIndex,
+    field_ids: Iterable[str],
+    canonical_contract: Mapping[str, FieldContract],
+) -> list[str]:
+    violations: list[str] = []
+    for field_id in field_ids:
+        contract = canonical_contract.get(field_id)
+        if contract is None:
+            continue
+        field = index.get(field_id)
+        if field is None or field.value is None:
+            continue
+        if (
+            field.section != contract.section
+            or field.calculation_role != contract.calculation_role
+            or field.sign != contract.sign
+        ):
+            violations.append(field_id)
+    return violations
 
 
 def _sum_decimals(values: list[Decimal]) -> Decimal:
@@ -144,9 +359,23 @@ def _calculation_check(
     calculate_expected: Callable[[list[Decimal]], Decimal] = _sum_decimals,
     normalize_actual: Callable[[Decimal], Decimal] | None = None,
     additional_missing_fields: Iterable[str] = (),
+    canonical_contract: Mapping[str, FieldContract] | None = None,
 ) -> ValidationCheck:
+    contract_violations = (
+        []
+        if canonical_contract is None
+        else _contract_violations(
+            index,
+            [target_id, *operand_ids],
+            canonical_contract,
+        )
+    )
     missing_operands = _unique(
-        [*additional_missing_fields, *_missing(index, operand_ids)]
+        [
+            *additional_missing_fields,
+            *contract_violations,
+            *_missing(index, operand_ids),
+        ]
     )
     target = index.get(target_id)
     actual = None if target is None else target.value
@@ -197,7 +426,7 @@ def _section_component_check(
         for field in index.values()
         if field.section == section
         and field.calculation_role == "component"
-        and field.field_id not in BALANCE_FIXED_COMPONENT_IDS
+        and field.field_id not in BALANCE_FIELD_CONTRACT
     ]
     operand_ids = _unique(
         [
@@ -206,25 +435,24 @@ def _section_component_check(
         ]
     )
     operands = [index[field_id] for field_id in operand_ids if field_id in index]
-    invalid_required_components = [
-        field_id
-        for field_id in required_component_ids
-        if (field := index.get(field_id)) is not None
-        and field.value is not None
-        and (field.section != section or field.calculation_role != "component")
-    ]
 
     return _calculation_check(
         name=name,
         index=index,
         target_id=target_id,
         operand_ids=operand_ids,
-        additional_missing_fields=invalid_required_components,
+        canonical_contract=BALANCE_FIELD_CONTRACT,
         calculate_expected=lambda _: sum(
             (
                 signed
                 for field in operands
-                if (signed := _signed_amount(field)) is not None
+                if (
+                    signed := _canonical_signed_amount(
+                        field,
+                        BALANCE_FIELD_CONTRACT,
+                    )
+                )
+                is not None
             ),
             Decimal(0),
         ),
@@ -306,6 +534,7 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
             index=index,
             target_id="Total_Assets",
             operand_ids=["Total_Current_Assets", "Total_Noncurrent_Assets"],
+            canonical_contract=BALANCE_FIELD_CONTRACT,
         ),
         _section_component_check(
             name="balance.total_current_liabilities",
@@ -329,6 +558,7 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
                 "Total_Current_Liabilities",
                 "Total_Noncurrent_Liabilities",
             ],
+            canonical_contract=BALANCE_FIELD_CONTRACT,
         ),
         _section_component_check(
             name="balance.total_equity",
@@ -344,31 +574,32 @@ def _balance_sheet_period_checks(period: StatementPeriod) -> list[ValidationChec
 
 def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
     name = "balance.assets_equal_liabilities_and_equity"
-    target_id = "Total_Assets"
-    operand_ids = ["Total_Liabilities", "Total_Equity"]
-    missing_operands = _missing(index, operand_ids)
-    target = index.get(target_id)
-    actual = None if target is None else target.value
-    expected = None
-    if not missing_operands:
-        liabilities = index["Total_Liabilities"].value
-        equity = index["Total_Equity"].value
-        if liabilities is not None and equity is not None:
-            expected = liabilities + equity
-
-    right_side_total = index.get("Total_Liability_Equity")
-    missing_right_side_total = (
-        ["Total_Liability_Equity"]
-        if right_side_total is not None and right_side_total.value is None
-        else []
-    )
+    required_ids = [
+        "Total_Assets",
+        "Total_Liabilities",
+        "Total_Equity",
+        "Total_Liability_Equity",
+    ]
     missing_fields = _unique(
         [
-            *_missing(index, [target_id]),
-            *missing_operands,
-            *missing_right_side_total,
+            *_missing(index, required_ids),
+            *_contract_violations(index, required_ids, BALANCE_FIELD_CONTRACT),
         ]
     )
+    total_assets = index.get("Total_Assets")
+    right_side_total = index.get("Total_Liability_Equity")
+    actual = None if total_assets is None else total_assets.value
+    expected = None
+    liabilities = index.get("Total_Liabilities")
+    equity = index.get("Total_Equity")
+    if (
+        liabilities is not None
+        and liabilities.value is not None
+        and equity is not None
+        and equity.value is not None
+    ):
+        expected = liabilities.value + equity.value
+
     if missing_fields:
         return ValidationCheck(
             name=name,
@@ -379,12 +610,22 @@ def _balance_reconciliation_check(index: FieldIndex) -> ValidationCheck:
             missing_fields=missing_fields,
         )
 
-    if expected is None or actual is None:
+    if (
+        expected is None
+        or total_assets is None
+        or total_assets.value is None
+        or right_side_total is None
+        or right_side_total.value is None
+    ):
         raise AssertionError("complete balance reconciliation unexpectedly lacks values")
-    differences = [abs(actual - expected)]
-    if right_side_total is not None and right_side_total.value is not None:
-        differences.append(abs(right_side_total.value - expected))
-    difference = max(differences)
+    assets_difference = abs(total_assets.value - expected)
+    right_side_difference = abs(right_side_total.value - expected)
+    if right_side_difference > assets_difference:
+        actual = right_side_total.value
+        difference = right_side_difference
+    else:
+        actual = total_assets.value
+        difference = assets_difference
     return ValidationCheck(
         name=name,
         status="passed" if difference <= TOLERANCE else "failed",
@@ -432,6 +673,7 @@ def _cash_outflow_subtotal_check(
         index=index,
         target_id=target_id,
         operand_ids=operand_ids,
+        canonical_contract=CASH_FIELD_CONTRACT,
         calculate_expected=lambda values: sum(
             (abs(value) for value in values),
             Decimal(0),
@@ -453,6 +695,7 @@ def _cash_net_check(
         index=index,
         target_id=target_id,
         operand_ids=[inflow_id, outflow_id],
+        canonical_contract=CASH_FIELD_CONTRACT,
         calculate_expected=lambda values: values[0] - abs(values[1]),
     )
 
@@ -469,6 +712,7 @@ def _cash_flow_period_checks(period: StatementPeriod) -> list[ValidationCheck]:
                 "Tax_Refund_Cash",
                 "Other_Operating_Inflow_Cash",
             ],
+            canonical_contract=CASH_FIELD_CONTRACT,
         ),
         _cash_outflow_subtotal_check(
             name="cash.total_operating_outflow",
@@ -499,6 +743,7 @@ def _cash_flow_period_checks(period: StatementPeriod) -> list[ValidationCheck]:
                 "Cash_From_Subsidiary_Disposal",
                 "Other_Investment_Inflow_Cash",
             ],
+            canonical_contract=CASH_FIELD_CONTRACT,
         ),
         _cash_outflow_subtotal_check(
             name="cash.total_investment_outflow",
@@ -527,6 +772,7 @@ def _cash_flow_period_checks(period: StatementPeriod) -> list[ValidationCheck]:
                 "Cash_From_Loan_Borrowing",
                 "Other_Financing_Inflow_Cash",
             ],
+            canonical_contract=CASH_FIELD_CONTRACT,
         ),
         _cash_outflow_subtotal_check(
             name="cash.total_financing_outflow",
@@ -555,6 +801,7 @@ def _cash_flow_period_checks(period: StatementPeriod) -> list[ValidationCheck]:
                 "Net_Financing_Cash_Flow",
                 "Exchange_Rate_Effect",
             ],
+            canonical_contract=CASH_FIELD_CONTRACT,
         ),
     ]
 
@@ -575,7 +822,10 @@ def validate_cash_flow_statement(
 
 
 def _sum_signed_amounts(index: FieldIndex, field_ids: list[str]) -> Decimal:
-    values = [_signed_amount(index[field_id]) for field_id in field_ids]
+    values = [
+        _canonical_signed_amount(index[field_id], INCOME_FIELD_CONTRACT)
+        for field_id in field_ids
+    ]
     if any(value is None for value in values):
         raise AssertionError("complete signed calculation unexpectedly lacks values")
     return sum((value for value in values if value is not None), Decimal(0))
@@ -593,6 +843,7 @@ def _signed_formula_check(
         index=index,
         target_id=target_id,
         operand_ids=operand_ids,
+        canonical_contract=INCOME_FIELD_CONTRACT,
         calculate_expected=lambda _: _sum_signed_amounts(index, operand_ids),
     )
 

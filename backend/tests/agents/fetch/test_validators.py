@@ -1,4 +1,5 @@
 from decimal import Decimal
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -79,6 +80,20 @@ BALANCE_FIXED_COMPONENTS: tuple[tuple[str, str, int], ...] = (
     ("Undistributed_Profit", "equity", 1),
     ("Minority_Equity", "equity", 1),
 )
+
+SKILL_ROOT = Path(__file__).resolve().parents[3] / "skills" / "fetch"
+
+
+def read_skill_field_contract(skill_directory: str) -> dict[str, tuple[str, str, int]]:
+    skill_path = SKILL_ROOT / skill_directory / "SKILL.md"
+    contracts: dict[str, tuple[str, str, int]] = {}
+    for line in skill_path.read_text(encoding="utf-8").splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 7 or not cells[0].isdigit():
+            continue
+        field_id = cells[2]
+        contracts[field_id] = (cells[4], cells[5], int(cells[6]))
+    return contracts
 
 
 def amount_field(
@@ -297,6 +312,7 @@ def replace_field_metadata(
     *,
     section: str | None = None,
     calculation_role: str | None = None,
+    sign: int | None = None,
 ) -> FinancialStatementResult:
     periods: list[StatementPeriod] = []
     for period in result.periods:
@@ -310,6 +326,8 @@ def replace_field_metadata(
                 update["section"] = section
             if calculation_role is not None:
                 update["calculation_role"] = calculation_role
+            if sign is not None:
+                update["sign"] = sign
             fields.append(field.model_copy(update=update))
         periods.append(period.model_copy(update={"fields": fields}))
     return result.model_copy(update={"periods": periods})
@@ -352,45 +370,67 @@ def test_balance_sheet_fixture_contains_every_fixed_component(
     assert {field_id for field_id, _, _ in BALANCE_FIXED_COMPONENTS} <= field_ids
 
 
-def test_balance_fixed_component_contract_matches_skill_table() -> None:
-    expected_by_section = {
-        section: {
-            field_id
-            for field_id, component_section, _ in BALANCE_FIXED_COMPONENTS
-            if component_section == section
-        }
-        for section in (
-            "current_assets",
-            "noncurrent_assets",
-            "current_liabilities",
-            "noncurrent_liabilities",
-            "equity",
-        )
+def test_balance_canonical_contract_matches_real_skill() -> None:
+    skill_contract = read_skill_field_contract("balance-sheet-extraction")
+    formula_total_ids = {
+        "Total_Current_Assets",
+        "Total_Noncurrent_Assets",
+        "Total_Assets",
+        "Total_Current_Liabilities",
+        "Total_Noncurrent_Liabilities",
+        "Total_Liabilities",
+        "Total_Equity",
+        "Total_Liability_Equity",
     }
-    actual_by_section = {
-        "current_assets": {
-            *fetch_validators.CURRENT_ASSET_COMPONENT_IDS,
-            fetch_validators.INVENTORY_NET_COMPONENT_ID,
-            *fetch_validators.INVENTORY_GROSS_COMPONENT_IDS,
-        },
-        "noncurrent_assets": {
-            *fetch_validators.NONCURRENT_ASSET_COMPONENT_IDS,
-            fetch_validators.FIXED_ASSET_NET_COMPONENT_ID,
-            *fetch_validators.FIXED_ASSET_GROSS_COMPONENT_IDS,
-        },
-        "current_liabilities": set(
-            fetch_validators.CURRENT_LIABILITY_COMPONENT_IDS
-        ),
-        "noncurrent_liabilities": set(
-            fetch_validators.NONCURRENT_LIABILITY_COMPONENT_IDS
-        ),
-        "equity": set(fetch_validators.EQUITY_COMPONENT_IDS),
+    expected = {
+        field_id: contract
+        for field_id, contract in skill_contract.items()
+        if contract[1] == "component" or field_id in formula_total_ids
+    }
+    actual = {
+        field_id: (contract.section, contract.calculation_role, contract.sign)
+        for field_id, contract in fetch_validators.BALANCE_FIELD_CONTRACT.items()
     }
 
-    assert actual_by_section == expected_by_section
-    assert frozenset(
-        field_id for field_id, _, _ in BALANCE_FIXED_COMPONENTS
-    ) == fetch_validators.BALANCE_FIXED_COMPONENT_IDS
+    assert len(skill_contract) == 73
+    assert sum(contract[1] == "component" for contract in skill_contract.values()) == 58
+    assert "Total_Long_Liabilities" not in expected
+    assert len(expected) == 66
+    assert actual == expected
+
+
+def test_cash_canonical_contract_matches_real_skill() -> None:
+    skill_contract = read_skill_field_contract("cash-flow-statement-extraction")
+    expected = {
+        field_id: contract
+        for field_id, contract in skill_contract.items()
+        if contract[1] != "header"
+    }
+    actual = {
+        field_id: (contract.section, contract.calculation_role, contract.sign)
+        for field_id, contract in fetch_validators.CASH_FIELD_CONTRACT.items()
+    }
+
+    assert len(skill_contract) == 36
+    assert len(expected) == 33
+    assert actual == expected
+
+
+def test_income_canonical_contract_matches_real_skill() -> None:
+    skill_contract = read_skill_field_contract("income-statement-extraction")
+    expected = {
+        field_id: contract
+        for field_id, contract in skill_contract.items()
+        if contract[1] in {"component", "subtotal", "total"}
+    }
+    actual = {
+        field_id: (contract.section, contract.calculation_role, contract.sign)
+        for field_id, contract in fetch_validators.INCOME_FIELD_CONTRACT.items()
+    }
+
+    assert len(skill_contract) == 24
+    assert len(expected) == 16
+    assert actual == expected
 
 
 @pytest.mark.parametrize(
@@ -431,7 +471,7 @@ def test_each_balance_sheet_formula_can_fail(
     assert check_by_name(validated, check_name).status == "failed"
 
 
-def test_absent_right_side_total_remains_optional(
+def test_absent_right_side_total_is_skipped(
     balanced_balance_sheet_result: FinancialStatementResult,
 ) -> None:
     without_right_total = delete_amount_field(
@@ -442,8 +482,15 @@ def test_absent_right_side_total_remains_optional(
     validated = validate_balance_sheet(without_right_total)
 
     assert validated.validation is not None
-    assert validated.validation.status == "passed"
+    assert validated.validation.status == "partial"
+    assert validated.status == "validation_warning"
     assert len(validated.validation.checks) == 8
+    check = check_by_name(
+        validated,
+        "balance.assets_equal_liabilities_and_equity",
+    )
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Total_Liability_Equity"]
 
 
 def test_existing_right_side_total_with_none_is_skipped(
@@ -460,6 +507,58 @@ def test_existing_right_side_total_with_none_is_skipped(
     assert validated.validation.status == "partial"
     assert validated.status == "validation_warning"
     assert len(validated.validation.checks) == 8
+    check = check_by_name(
+        validated,
+        "balance.assets_equal_liabilities_and_equity",
+    )
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Total_Liability_Equity"]
+
+
+@pytest.mark.parametrize(
+    ("total_assets", "right_total", "expected_actual", "expected_difference"),
+    [
+        ("100.11", "100.20", "100.20", "0.20"),
+        ("100.20", "100.11", "100.20", "0.20"),
+        ("100.00", "100.11", "100.11", "0.11"),
+    ],
+)
+def test_balance_reconciliation_actual_matches_largest_difference_source(
+    balanced_balance_sheet_result: FinancialStatementResult,
+    total_assets: str,
+    right_total: str,
+    expected_actual: str,
+    expected_difference: str,
+) -> None:
+    broken = replace_amount(balanced_balance_sheet_result, "Total_Assets", total_assets)
+    broken = replace_amount(broken, "Total_Liability_Equity", right_total)
+
+    validated = validate_balance_sheet(broken)
+
+    check = check_by_name(
+        validated,
+        "balance.assets_equal_liabilities_and_equity",
+    )
+    assert check.status == "failed"
+    assert check.expected == Decimal("100.00")
+    assert check.actual == Decimal(expected_actual)
+    assert check.difference == Decimal(expected_difference)
+    assert check.actual is not None
+    assert check.expected is not None
+    assert abs(check.actual - check.expected) == check.difference
+
+
+def test_right_side_total_with_wrong_contract_is_skipped(
+    balanced_balance_sheet_result: FinancialStatementResult,
+) -> None:
+    broken = replace_field_metadata(
+        balanced_balance_sheet_result,
+        "Total_Liability_Equity",
+        sign=-1,
+    )
+
+    validated = validate_balance_sheet(broken)
+
     check = check_by_name(
         validated,
         "balance.assets_equal_liabilities_and_equity",
@@ -1253,6 +1352,189 @@ def test_income_expenses_preserve_existing_negative_sign(
         )
 
     validated = fetch_validators.validate_income_statement(negative_expenses)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "passed"
+
+
+def test_income_wrong_cost_sign_cannot_pass_with_self_consistent_wrong_targets() -> None:
+    result = financial_result(MaterialType.INCOME_STATEMENT, income_statement_fields())
+    broken = replace_field_metadata(result, "Operating_Cost", sign=1)
+    for field_id, value in (
+        ("Main_Business_Profit", "260"),
+        ("Operating_Profit", "230"),
+        ("Total_Profit", "235"),
+        ("Net_Profit", "220"),
+    ):
+        broken = replace_amount(broken, field_id, value)
+
+    validated = fetch_validators.validate_income_statement(broken)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "partial"
+    check = check_by_name(validated, "income.main_business_profit")
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Operating_Cost"]
+    assert not all(item.status == "passed" for item in validated.validation.checks)
+
+
+@pytest.mark.parametrize(
+    ("field_id", "metadata", "check_name"),
+    [
+        (
+            "Investment_Income",
+            {"section": "other"},
+            "income.operating_profit",
+        ),
+        (
+            "Selling_Expenses",
+            {"calculation_role": "memo"},
+            "income.operating_profit",
+        ),
+    ],
+)
+def test_income_fixed_operand_with_wrong_metadata_is_skipped(
+    field_id: str,
+    metadata: dict[str, str],
+    check_name: str,
+) -> None:
+    result = financial_result(MaterialType.INCOME_STATEMENT, income_statement_fields())
+    broken = replace_field_metadata(
+        result,
+        field_id,
+        section=metadata.get("section"),
+        calculation_role=metadata.get("calculation_role"),
+    )
+
+    validated = fetch_validators.validate_income_statement(broken)
+
+    check = check_by_name(validated, check_name)
+    assert check.status == "skipped"
+    assert field_id in check.missing_fields
+
+
+@pytest.mark.parametrize(
+    ("section", "calculation_role", "sign"),
+    [
+        ("other", None, None),
+        (None, "total", None),
+        (None, None, -1),
+    ],
+)
+def test_income_fixed_target_with_wrong_contract_is_skipped(
+    section: str | None,
+    calculation_role: str | None,
+    sign: int | None,
+) -> None:
+    result = financial_result(MaterialType.INCOME_STATEMENT, income_statement_fields())
+    broken = replace_field_metadata(
+        result,
+        "Main_Business_Profit",
+        section=section,
+        calculation_role=calculation_role,
+        sign=sign,
+    )
+
+    validated = fetch_validators.validate_income_statement(broken)
+
+    check = check_by_name(validated, "income.main_business_profit")
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Main_Business_Profit"]
+
+
+def test_treasury_stock_wrong_sign_cannot_pass_a_self_consistent_balance() -> None:
+    result = financial_result(MaterialType.BALANCE_SHEET, balance_sheet_fields())
+    period = result.periods[0]
+    contract_asset = amount_field("Contract_Assets", "10", section="current_assets")
+    broken = result.model_copy(
+        update={
+            "periods": [
+                period.model_copy(update={"fields": [*period.fields, contract_asset]})
+            ]
+        }
+    )
+    broken = replace_field_metadata(broken, "Treasury_Stock", sign=1)
+    for field_id, value in (
+        ("Total_Current_Assets", "60"),
+        ("Total_Assets", "110"),
+        ("Total_Equity", "60"),
+        ("Total_Liability_Equity", "110"),
+    ):
+        broken = replace_amount(broken, field_id, value)
+
+    validated = validate_balance_sheet(broken)
+
+    assert validated.validation is not None
+    assert validated.validation.status == "partial"
+    check = check_by_name(validated, "balance.total_equity")
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Treasury_Stock"]
+
+
+def test_balance_fixed_target_cannot_masquerade_as_new_component() -> None:
+    result = financial_result(MaterialType.BALANCE_SHEET, balance_sheet_fields())
+    broken = replace_field_metadata(
+        result,
+        "Total_Assets",
+        section="current_assets",
+        calculation_role="component",
+    )
+
+    validated = validate_balance_sheet(broken)
+
+    assert check_by_name(validated, "balance.total_current_assets").status == "passed"
+    target_check = check_by_name(validated, "balance.total_assets_from_sections")
+    assert target_check.status == "skipped"
+    assert target_check.missing_fields == ["Total_Assets"]
+    reconciliation = check_by_name(
+        validated,
+        "balance.assets_equal_liabilities_and_equity",
+    )
+    assert reconciliation.status == "skipped"
+    assert reconciliation.missing_fields == ["Total_Assets"]
+
+
+def test_cash_fixed_operand_with_wrong_contract_is_skipped() -> None:
+    result = financial_result(MaterialType.CASH_FLOW_STATEMENT, cash_flow_fields())
+    broken = replace_field_metadata(
+        result,
+        "Cash_Paid_For_Purchase",
+        section="other",
+        calculation_role="memo",
+        sign=-1,
+    )
+
+    validated = fetch_validators.validate_cash_flow_statement(broken)
+
+    check = check_by_name(validated, "cash.total_operating_outflow")
+    assert check.status == "skipped"
+    assert check.missing_fields == ["Cash_Paid_For_Purchase"]
+
+
+def test_new_balance_component_keeps_dynamic_sign_semantics() -> None:
+    result = financial_result(MaterialType.BALANCE_SHEET, balance_sheet_fields())
+    period = result.periods[0]
+    reserve = amount_field(
+        "Contract_Asset_Reserve",
+        "10",
+        section="current_assets",
+        sign=-1,
+    )
+    adjusted = result.model_copy(
+        update={
+            "periods": [period.model_copy(update={"fields": [*period.fields, reserve]})]
+        }
+    )
+    for field_id, value in (
+        ("Total_Current_Assets", "40"),
+        ("Total_Assets", "90"),
+        ("Undistributed_Profit", "5"),
+        ("Total_Equity", "40"),
+        ("Total_Liability_Equity", "90"),
+    ):
+        adjusted = replace_amount(adjusted, field_id, value)
+
+    validated = validate_balance_sheet(adjusted)
 
     assert validated.validation is not None
     assert validated.validation.status == "passed"
