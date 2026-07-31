@@ -1,5 +1,6 @@
 import re
 import warnings
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
@@ -211,6 +212,35 @@ FINANCIAL_ROW_CONTRACTS = {
     "income-statement-extraction": INCOME_STATEMENT_ROWS,
 }
 
+# Canonical rule: strip the four original table cells, join each row as
+# row_no<TAB>label<TAB>field_id<TAB>synonyms, then join rows with LF in source order.
+# These hashes are independent of the cleaned Skill Markdown around the original four columns.
+FINANCIAL_ROW_CANONICAL_HASHES = {
+    "balance-sheet-extraction": "3e5a17085b7f2c0399bd23cddd3883319f6bb740abcde1602767c38ec9bcfd7b",
+    "cash-flow-statement-extraction": (
+        "d0fa9324443c2c7a20db0bb81fc1fb110b97682207284bf72085f8bfa7c05655"
+    ),
+    "income-statement-extraction": (
+        "e6c63ff70718fe5bfdd3da82e52e4ca5a528e05acc7f6609735dd56453628952"
+    ),
+}
+
+FINANCIAL_CONFIDENCE_CONTRACTS = {
+    "balance-sheet-extraction": (
+        "核心合计类科目",
+        "资产合计、负债合计、所有者权益合计任一低于 70",
+    ),
+    "cash-flow-statement-extraction": (
+        "核心净额类科目",
+        "经营活动现金流量净额、投资活动现金流量净额、筹资活动现金流量净额、"
+        "现金及现金等价物净增加额任一低于 70",
+    ),
+    "income-statement-extraction": (
+        "核心利润合计类科目",
+        "营业利润、利润总额、净利润任一低于 70",
+    ),
+}
+
 FINANCIAL_FORMULAS = {
     "balance-sheet-extraction": (
         "流动资产合计 = 下属所有流动资产分项数值加总",
@@ -268,10 +298,12 @@ def _frontmatter(content: str) -> dict[str, object]:
     return parsed
 
 
-def _financial_rows(content: str) -> tuple[tuple[str, str, str], ...]:
+def _financial_rows(content: str) -> tuple[tuple[str, str, str, str], ...]:
     rows = TABLE_ROW_PATTERN.findall(content)
-    assert all(synonyms.strip() for _, _, _, synonyms in rows)
-    return tuple((row_no, label.strip(), field_id) for row_no, label, field_id, _ in rows)
+    return tuple(
+        (row_no, label.strip(), field_id, synonyms.strip())
+        for row_no, label, field_id, synonyms in rows
+    )
 
 
 def test_harness_scans_all_standard_skills(skill_root: Path) -> None:
@@ -281,6 +313,9 @@ def test_harness_scans_all_standard_skills(skill_root: Path) -> None:
     assert {item.id for item in metadata} == EXPECTED_SKILLS
     assert [item.id for item in metadata] == sorted(EXPECTED_SKILLS)
     assert all(len(item.content_hash) == 64 for item in metadata)
+    for item in metadata:
+        skill_file = skill_root / item.id / "SKILL.md"
+        assert item.content_hash == sha256(skill_file.read_bytes()).hexdigest()
     assert all(item.enabled is True for item in metadata)
     assert isinstance(metadata, tuple)
 
@@ -341,8 +376,33 @@ def test_financial_skills_preserve_all_fixed_rows_and_synonyms(
     skill_root: Path, skill_id: str
 ) -> None:
     content = _read_skill(skill_root, skill_id)
+    rows = _financial_rows(content)
 
-    assert _financial_rows(content) == FINANCIAL_ROW_CONTRACTS[skill_id]
+    assert tuple(row[:3] for row in rows) == FINANCIAL_ROW_CONTRACTS[skill_id]
+    canonical = "\n".join("\t".join(row) for row in rows).encode("utf-8")
+    assert sha256(canonical).hexdigest() == FINANCIAL_ROW_CANONICAL_HASHES[skill_id]
+
+
+@pytest.mark.parametrize("skill_id", FINANCIAL_CONFIDENCE_CONTRACTS)
+def test_financial_skills_preserve_confidence_and_anomaly_contracts(
+    skill_root: Path, skill_id: str
+) -> None:
+    content = _read_skill(skill_root, skill_id)
+    score_basis, top_level_threshold = FINANCIAL_CONFIDENCE_CONTRACTS[skill_id]
+
+    assert "field confidence" in content and "0 到 100" in content and "整数" in content
+    assert "confidence_score" in content and "0 到 100" in content
+    assert "90-100" in content and "直接核验入库" in content
+    assert "70-89" in content and "数值标准化" in content
+    assert "50-69" in content and "人工复核" in content
+    assert "0-49" in content and "识别失败" in content
+    assert score_basis in content and "加权算术平均" in content
+    assert "整体低于 60" in content
+    assert top_level_threshold in content
+    assert "error_message" in content and "识别异常" in content
+    assert "validation" in content and "留空" in content and "Python" in content
+    assert "validation_warning" not in content
+    assert "0..1" not in content
 
 
 @pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
@@ -430,7 +490,8 @@ def test_skills_do_not_contain_pseudo_json_pathologies(skill_root: Path, skill_i
     content = _read_skill(skill_root, skill_id)
 
     assert "|| null" not in content
-    assert "0-100" not in content
+    assert not re.search(r'["\']?confidence["\']?\s*:\s*0-100', content)
+    assert not re.search(r"`?confidence`?\s*=\s*0-100", content)
     assert not re.search(r"^\s*//", content, flags=re.MULTILINE)
     assert not re.search(r",\s*//", content)
     assert not re.search(r"[}\]]，", content)
