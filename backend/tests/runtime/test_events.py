@@ -8,14 +8,17 @@ from pydantic import SecretStr, ValidationError
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
+    FinancialStatementResult,
     IntentResult,
     MaterialType,
+    StatementPeriod,
     ThinkingLevel,
     ValidationSummary,
 )
 from app.runtime.events import (
     PUBLIC_EVENT_TYPES,
     PublicError,
+    PublicEventData,
     RunEvent,
     RunEventType,
     RunRecord,
@@ -37,79 +40,13 @@ EXPECTED_EVENT_TYPES = (
     "run.failed",
 )
 
-PRIVATE_EVENT_KEY_VARIANTS = (
-    "api_key",
-    "apiKey",
-    "ApiKey",
-    "APIKey",
-    "API-Key",
-    "api key",
-    "apikey",
-    "APIKEY",
-    "document_payload",
-    "documentPayload",
-    "DocumentPayload",
-    "document-payload",
-    "document payload",
-    "documentpayload",
-    "DOCUMENTPAYLOAD",
-    "prompt",
-    "system_prompt",
-    "systemPrompt",
-    "SystemPrompt",
-    "system-prompt",
-    "system prompt",
-    "systemprompt",
-    "SYSTEMPROMPT",
-    "skill_content",
-    "skillContent",
-    "SkillContent",
-    "skill-instructions",
-    "skill instructions",
-    "skillcontent",
-    "SKILLCONTENT",
-    "SKILLINSTRUCTIONS",
-    "chain_of_thought",
-    "chainOfThought",
-    "ChainOfThought",
-    "chain-of-thought",
-    "chain of thought",
-    "chainofthought",
-    "CHAINOFTHOUGHT",
-    "reasoning",
-    "reasoningcontent",
-    "REASONINGTEXT",
-    "thinking_content",
-    "thinkingContent",
-    "ThinkingContent",
-    "thinking-content",
-    "thinking content",
-    "thinkingcontent",
-    "THINKINGCONTENT",
-    "rawModelOutput",
-)
-
-PUBLIC_METADATA_KEYS = (
-    "thinking_level",
-    "requestedThinking",
-    "effective-thinking",
-    "message",
-    "stage_message",
-    "skill_id",
-    "selectedSkillId",
-    "input_tokens",
-    "output_tokens",
-    "total_tokens",
-    "model",
-    "skill_selected",
-    "inputtokens",
-    "outputtokens",
-    "totaltokens",
-    "thinkinglevel",
-    "requestedthinking",
-    "effectivethinking",
-    "selectedskillid",
-    "skillselected",
+INVALID_PUBLIC_EVENT_DATA = (
+    pytest.param({"model_response": "placeholder"}, id="model-response"),
+    pytest.param({b"api_key": "placeholder"}, id="bytes-key"),
+    pytest.param(
+        {"details": "SYSTEM PROMPT: placeholder"},
+        id="arbitrary-details",
+    ),
 )
 
 
@@ -122,7 +59,17 @@ def sample_stage_event() -> RunEvent:
         stage="intent",
         status="running",
         message="正在执行意图识别",
-        data={"phase": "intent"},
+        data=PublicEventData(model="deepseek-v4-flash"),
+    )
+
+
+def _financial_result() -> FinancialStatementResult:
+    return FinancialStatementResult(
+        result_kind="financial_statement",
+        document_type=MaterialType.BALANCE_SHEET,
+        report_info=[],
+        periods=[StatementPeriod(report_year="2025", fields=[])],
+        confidence_score=95,
     )
 
 
@@ -178,52 +125,96 @@ def test_sse_frame_is_single_line_json_with_a_blank_line_terminator(
     assert payload == event.model_dump(mode="json", exclude_none=True)
 
 
-@pytest.mark.parametrize("private_key", PRIVATE_EVENT_KEY_VARIANTS)
-def test_sse_frame_never_contains_private_payload(
+@pytest.mark.parametrize("invalid_data", INVALID_PUBLIC_EVENT_DATA)
+def test_sse_revalidation_rejects_untyped_event_data(
     sample_stage_event: RunEvent,
-    private_key: str,
+    invalid_data: object,
 ) -> None:
-    assert sample_stage_event.data is not None
-    sample_stage_event.data["nested"] = [
-        {"details": {private_key: "placeholder"}}
-    ]
+    event = sample_stage_event.model_copy(update={"data": invalid_data})
 
-    with pytest.raises(ValidationError, match="private field"):
-        encode_sse(sample_stage_event)
+    with pytest.raises(ValidationError):
+        encode_sse(event)
 
 
-@pytest.mark.parametrize("private_key", PRIVATE_EVENT_KEY_VARIANTS)
-def test_run_event_rejects_nested_private_key_variants(private_key: str) -> None:
-    with pytest.raises(ValidationError, match="private field"):
-        RunEvent(
-            run_id=uuid4(),
-            event_type="run.completed",
-            stage="run",
-            status="completed",
-            message="运行完成",
-            data={"outer": [{"inner": {private_key: "placeholder"}}]},
+@pytest.mark.parametrize("invalid_data", INVALID_PUBLIC_EVENT_DATA)
+def test_run_event_constructor_rejects_untyped_event_data(invalid_data: object) -> None:
+    with pytest.raises(ValidationError):
+        RunEvent.model_validate(
+            {
+                "run_id": uuid4(),
+                "event_type": "run.completed",
+                "stage": "run",
+                "status": "completed",
+                "message": "运行完成",
+                "data": invalid_data,
+            }
         )
 
 
-@pytest.mark.parametrize("public_key", PUBLIC_METADATA_KEYS)
-def test_run_event_allows_public_metadata_keys(public_key: str) -> None:
-    event = RunEvent(
-        run_id=uuid4(),
-        event_type="stage.completed",
-        stage="intent",
-        status="completed",
-        message="阶段完成",
-        data={"metadata": {public_key: "placeholder"}},
+def test_public_event_data_has_only_planned_typed_fields() -> None:
+    expected_fields = {
+        "conversation_id",
+        "model",
+        "requested_thinking",
+        "effective_thinking",
+        "intent",
+        "skill_id",
+        "capability_id",
+        "model_request_count",
+        "run_count",
+        "duration_ms",
+        "validation",
+        "result",
+    }
+    intent = IntentResult(
+        document_type=MaterialType.BALANCE_SHEET,
+        confidence=0.98,
+        reason_summary="材料属于资产负债表",
+    )
+    validation = ValidationSummary(status="passed", checks=[])
+    result = _financial_result()
+
+    data = PublicEventData(
+        conversation_id=uuid4(),
+        model="deepseek-v4-flash",
+        requested_thinking=ThinkingLevel.HIGH,
+        effective_thinking="high",
+        intent=intent,
+        skill_id="balance-sheet-extraction",
+        capability_id="balance-sheet-extraction",
+        model_request_count=2,
+        run_count=2,
+        duration_ms=12.5,
+        validation=validation,
+        result=result,
     )
 
-    assert event.data is not None
-    metadata = event.data["metadata"]
-    assert isinstance(metadata, dict)
-    assert public_key in metadata
+    assert set(PublicEventData.model_fields) == expected_fields
+    assert data.intent is intent
+    assert data.validation is validation
+    assert data.result is result
 
 
-def test_run_event_rejects_non_json_objects() -> None:
-    common = {
+@pytest.mark.parametrize(
+    "invalid_data",
+    (
+        {"model_request_count": -1},
+        {"run_count": -1},
+        {"duration_ms": -1},
+        {"duration_ms": float("nan")},
+        {"model": "model name with spaces"},
+        {"result": {"model_response": "placeholder"}},
+    ),
+)
+def test_public_event_data_rejects_invalid_public_fields(
+    invalid_data: object,
+) -> None:
+    with pytest.raises(ValidationError):
+        PublicEventData.model_validate(invalid_data)
+
+
+def test_run_event_rejects_non_typed_data_objects() -> None:
+    common: dict[str, object] = {
         "run_id": uuid4(),
         "event_type": "run.completed",
         "stage": "run",
@@ -231,11 +222,34 @@ def test_run_event_rejects_non_json_objects() -> None:
         "message": "运行完成",
     }
 
-    with pytest.raises(ValidationError, match="valid JSON value"):
-        RunEvent(**common, data={"token": SecretStr("placeholder")})  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValidationError):
+        RunEvent.model_validate(
+            {**common, "data": {"model": SecretStr("placeholder")}}
+        )
 
-    with pytest.raises(ValidationError, match="valid JSON value"):
-        RunEvent(**common, data={"value": object()})  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValidationError):
+        RunEvent.model_validate({**common, "data": object()})
+
+
+def test_run_record_rejects_events_from_another_run() -> None:
+    run_id = uuid4()
+    with pytest.raises(ValidationError, match="event run_id"):
+        RunRecord(
+            run_id=run_id,
+            conversation_id=uuid4(),
+            status="running",
+            requested_thinking=ThinkingLevel.MEDIUM,
+            model_name="deepseek-v4-flash",
+            events=[
+                RunEvent(
+                    run_id=uuid4(),
+                    event_type="run.started",
+                    stage="run",
+                    status="running",
+                    message="运行开始",
+                )
+            ],
+        )
 
 
 def test_usage_snapshot_uses_run_usage_total_without_adding_cache_twice() -> None:

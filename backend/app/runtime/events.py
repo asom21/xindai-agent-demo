@@ -1,7 +1,6 @@
 import json
-import re
 from datetime import UTC, datetime
-from typing import Final, Literal, Self, cast
+from typing import Literal, Self
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -9,12 +8,17 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
-    JsonValue,
     field_validator,
+    model_validator,
 )
 from pydantic_ai.usage import RunUsage
 
-from app.agents.fetch.models import IntentResult, ThinkingLevel, ValidationSummary
+from app.agents.fetch.models import (
+    FetchBusinessResult,
+    IntentResult,
+    ThinkingLevel,
+    ValidationSummary,
+)
 from app.runtime.model import EffectiveThinking
 
 RunEventType = Literal[
@@ -56,32 +60,6 @@ RunEventStatus = Literal[
 StageName = Literal["intent", "extraction"]
 StageStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
 
-_ACRONYM_BOUNDARY: Final[re.Pattern[str]] = re.compile(r"([A-Z]+)([A-Z][a-z])")
-_CAMEL_BOUNDARY: Final[re.Pattern[str]] = re.compile(r"([a-z0-9])([A-Z])")
-_NON_ALPHANUMERIC: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9]+")
-_PRIVATE_SINGLE_TOKENS: Final[frozenset[str]] = frozenset({"prompt", "reasoning"})
-_PRIVATE_TOKEN_SEQUENCES: Final[tuple[tuple[str, ...], ...]] = (
-    ("api", "key"),
-    ("document", "payload"),
-    ("chain", "of", "thought"),
-    ("chain", "thought"),
-    ("raw", "model", "output"),
-)
-_PRIVATE_CONTENT_OWNERS: Final[frozenset[str]] = frozenset(
-    {"reasoning", "skill", "thinking"}
-)
-_PRIVATE_CONTENT_TOKENS: Final[frozenset[str]] = frozenset(
-    {"body", "content", "instruction", "instructions", "text"}
-)
-_PRIVATE_COMPACT_SEQUENCES: Final[frozenset[str]] = frozenset(
-    "".join(sequence) for sequence in _PRIVATE_TOKEN_SEQUENCES
-)
-_PRIVATE_COMPACT_CONTENT_PAIRS: Final[frozenset[str]] = frozenset(
-    owner + content
-    for owner in _PRIVATE_CONTENT_OWNERS
-    for content in _PRIVATE_CONTENT_TOKENS
-)
-
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -91,65 +69,6 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must be timezone-aware")
     return value.astimezone(UTC)
-
-
-def _event_key_tokens(key: str) -> tuple[str, ...]:
-    separated = _ACRONYM_BOUNDARY.sub(r"\1 \2", key)
-    separated = _CAMEL_BOUNDARY.sub(r"\1 \2", separated)
-    return tuple(
-        token.casefold()
-        for token in _NON_ALPHANUMERIC.split(separated)
-        if token
-    )
-
-
-def _contains_token_sequence(
-    tokens: tuple[str, ...],
-    sequence: tuple[str, ...],
-) -> bool:
-    width = len(sequence)
-    return any(
-        tokens[index : index + width] == sequence
-        for index in range(len(tokens) - width + 1)
-    )
-
-
-def _is_private_event_key(key: str) -> bool:
-    tokens = _event_key_tokens(key)
-    token_set = frozenset(tokens)
-    compact = "".join(tokens)
-    return (
-        bool(token_set & _PRIVATE_SINGLE_TOKENS)
-        or any(
-            _contains_token_sequence(tokens, sequence)
-            for sequence in _PRIVATE_TOKEN_SEQUENCES
-        )
-        or (
-            bool(token_set & _PRIVATE_CONTENT_OWNERS)
-            and bool(token_set & _PRIVATE_CONTENT_TOKENS)
-        )
-        or any(
-            compact.endswith(sequence)
-            for sequence in _PRIVATE_COMPACT_SEQUENCES
-        )
-        or any(
-            compact == token or compact.endswith(token)
-            for token in _PRIVATE_SINGLE_TOKENS
-        )
-        or any(pair in compact for pair in _PRIVATE_COMPACT_CONTENT_PAIRS)
-    )
-
-
-def _reject_private_event_data(value: object) -> None:
-    if isinstance(value, dict):
-        mapping = cast(dict[object, object], value)
-        for key, nested_value in mapping.items():
-            if isinstance(key, str) and _is_private_event_key(key):
-                raise ValueError(f"private field is not allowed in event data: {key}")
-            _reject_private_event_data(nested_value)
-    elif isinstance(value, list):
-        for nested_value in cast(list[object], value):
-            _reject_private_event_data(nested_value)
 
 
 class UsageSnapshot(BaseModel):
@@ -210,6 +129,38 @@ class StageSnapshot(BaseModel):
     usage: UsageSnapshot = Field(default_factory=UsageSnapshot)
 
 
+class PublicEventData(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    conversation_id: UUID | None = None
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+    )
+    requested_thinking: ThinkingLevel | None = None
+    effective_thinking: EffectiveThinking | None = None
+    intent: IntentResult | None = None
+    skill_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
+    capability_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
+    model_request_count: int | None = Field(default=None, ge=0)
+    run_count: int | None = Field(default=None, ge=0)
+    duration_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    validation: ValidationSummary | None = None
+    result: FetchBusinessResult | None = None
+
+
 class RunEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -222,19 +173,12 @@ class RunEvent(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     usage_delta: UsageSnapshot | None = None
     error: PublicError | None = None
-    data: dict[str, JsonValue] | None = None
+    data: PublicEventData | None = None
 
     @field_validator("timestamp")
     @classmethod
     def normalize_timestamp(cls, value: datetime) -> datetime:
         return _as_utc(value)
-
-    @field_validator("data", mode="before")
-    @classmethod
-    def reject_private_data(cls, value: object) -> object:
-        _reject_private_event_data(value)
-        return value
-
 
 class RunRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -264,10 +208,18 @@ class RunRecord(BaseModel):
     def normalize_started_at(cls, value: datetime) -> datetime:
         return _as_utc(value)
 
+    @model_validator(mode="after")
+    def validate_event_run_ids(self) -> Self:
+        if any(event.run_id != self.run_id for event in self.events):
+            raise ValueError("event run_id must match RunRecord run_id")
+        return self
+
 
 def encode_sse(event: RunEvent) -> str:
     event_copy = event.model_copy(deep=True)
-    validated_event = RunEvent.model_validate(event_copy.model_dump(mode="python"))
+    validated_event = RunEvent.model_validate(
+        event_copy.model_dump(mode="python", warnings="none")
+    )
     payload = validated_event.model_dump(mode="json", exclude_none=True)
     data = json.dumps(
         payload,

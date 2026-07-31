@@ -4,35 +4,20 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.agents.fetch.models import ThinkingLevel
-from app.runtime.events import RunEvent, RunRecord
+from app.runtime.events import PublicEventData, RunEvent, RunRecord
 from app.stores.memory import (
     ConversationTurn,
     InMemoryConversationStore,
     InMemoryRunStore,
 )
 
-STORE_PRIVATE_KEYS = (
-    "apiKey",
-    "apikey",
-    "APIKEY",
-    "documentPayload",
-    "documentpayload",
-    "DOCUMENTPAYLOAD",
-    "systemPrompt",
-    "systemprompt",
-    "SYSTEMPROMPT",
-    "skillInstructions",
-    "skillcontent",
-    "SKILLCONTENT",
-    "SKILLINSTRUCTIONS",
-    "chainOfThought",
-    "chainofthought",
-    "CHAINOFTHOUGHT",
-    "reasoningcontent",
-    "REASONINGTEXT",
-    "thinkingContent",
-    "thinkingcontent",
-    "THINKINGCONTENT",
+INVALID_EVENT_DATA = (
+    pytest.param({"model_response": "placeholder"}, id="model-response"),
+    pytest.param({b"api_key": "placeholder"}, id="bytes-key"),
+    pytest.param(
+        {"details": "SYSTEM PROMPT: placeholder"},
+        id="arbitrary-details",
+    ),
 )
 
 
@@ -44,7 +29,7 @@ def _event(run_id: UUID, index: int = 0) -> RunEvent:
         stage="intent",
         status="running",
         message=f"事件 {index}",
-        data={"index": index},
+        data=PublicEventData(model_request_count=index),
     )
 
 
@@ -117,22 +102,22 @@ async def test_run_store_copies_appended_events(
     assert [item.message for item in loaded.events] == [original_message]
 
 
-@pytest.mark.parametrize("private_key", STORE_PRIVATE_KEYS)
+@pytest.mark.parametrize("invalid_data", INVALID_EVENT_DATA)
 @pytest.mark.parametrize("boundary", ("create", "append", "update"))
-async def test_run_store_revalidates_nested_private_data_at_every_write_boundary(
+async def test_run_store_revalidates_typed_event_data_at_every_write_boundary(
     boundary: str,
-    private_key: str,
+    invalid_data: object,
     sample_run_record: RunRecord,
 ) -> None:
     run_store = InMemoryRunStore()
 
     if boundary == "create":
         record = sample_run_record.model_copy(deep=True)
-        event = record.events[0]
-        assert event.data is not None
-        event.data["nested"] = [{"details": {private_key: "placeholder"}}]
+        record.events[0] = record.events[0].model_copy(
+            update={"data": invalid_data}
+        )
 
-        with pytest.raises(ValueError, match="private field"):
+        with pytest.raises(ValueError):
             await run_store.create(record)
 
         assert await run_store.get(record.run_id) is None
@@ -140,12 +125,12 @@ async def test_run_store_revalidates_nested_private_data_at_every_write_boundary
 
     if boundary == "append":
         empty_record = sample_run_record.model_copy(update={"events": []})
-        event = _event(empty_record.run_id)
-        assert event.data is not None
-        event.data["nested"] = [{"details": {private_key: "placeholder"}}]
+        event = _event(empty_record.run_id).model_copy(
+            update={"data": invalid_data}
+        )
         await run_store.create(empty_record)
 
-        with pytest.raises(ValueError, match="private field"):
+        with pytest.raises(ValueError):
             await run_store.append_event(empty_record.run_id, event)
 
         loaded = await run_store.get(empty_record.run_id)
@@ -155,16 +140,16 @@ async def test_run_store_revalidates_nested_private_data_at_every_write_boundary
 
     await run_store.create(sample_run_record)
     updated = sample_run_record.model_copy(deep=True)
-    event = updated.events[0]
-    assert event.data is not None
-    event.data["nested"] = [{"details": {private_key: "placeholder"}}]
+    updated.events[0] = updated.events[0].model_copy(
+        update={"data": invalid_data}
+    )
 
-    with pytest.raises(ValueError, match="private field"):
+    with pytest.raises(ValueError):
         await run_store.update(updated)
 
     loaded = await run_store.get(updated.run_id)
     assert loaded is not None
-    assert loaded.events[0].data == {"index": 0}
+    assert [event.message for event in loaded.events] == ["事件 0"]
 
 
 async def test_run_store_copies_updated_records(
@@ -181,6 +166,77 @@ async def test_run_store_copies_updated_records(
     assert loaded is not None
     assert loaded.status == "completed"
     assert len(loaded.events) == 1
+
+
+async def test_run_store_update_preserves_events_appended_after_snapshot(
+    run_store: InMemoryRunStore,
+    sample_run_record: RunRecord,
+) -> None:
+    record = sample_run_record.model_copy(update={"events": []})
+    await run_store.create(record)
+    stale = await run_store.get(record.run_id)
+    assert stale is not None
+    event = _event(record.run_id, 1)
+    await run_store.append_event(record.run_id, event)
+
+    await run_store.update(stale.model_copy(update={"status": "completed"}))
+    loaded = await run_store.get(record.run_id)
+
+    assert loaded is not None
+    assert loaded.status == "completed"
+    assert [item.event_id for item in loaded.events] == [event.event_id]
+
+
+@pytest.mark.parametrize("append_first", (True, False))
+async def test_run_store_concurrent_update_and_append_preserve_both_changes(
+    append_first: bool,
+    run_store: InMemoryRunStore,
+    sample_run_record: RunRecord,
+) -> None:
+    record = sample_run_record.model_copy(update={"events": []})
+    await run_store.create(record)
+    updated = record.model_copy(update={"status": "completed"})
+    event = _event(record.run_id, 2)
+    append = run_store.append_event(record.run_id, event)
+    update = run_store.update(updated)
+    operations = (append, update) if append_first else (update, append)
+
+    await asyncio.gather(*operations)
+    loaded = await run_store.get(record.run_id)
+
+    assert loaded is not None
+    assert loaded.status == "completed"
+    assert [item.event_id for item in loaded.events] == [event.event_id]
+
+
+@pytest.mark.parametrize("boundary", ("create", "append", "update"))
+async def test_run_store_rejects_cross_run_events_at_every_write_boundary(
+    boundary: str,
+    sample_run_record: RunRecord,
+) -> None:
+    run_store = InMemoryRunStore()
+    record = sample_run_record.model_copy(update={"events": []})
+    mismatched_event = _event(uuid4())
+
+    if boundary == "create":
+        invalid = record.model_copy(update={"events": [mismatched_event]})
+        with pytest.raises(ValueError, match="event run_id"):
+            await run_store.create(invalid)
+        assert await run_store.get(record.run_id) is None
+        return
+
+    await run_store.create(record)
+    if boundary == "append":
+        with pytest.raises(ValueError, match="event run_id"):
+            await run_store.append_event(record.run_id, mismatched_event)
+    else:
+        invalid = record.model_copy(update={"events": [mismatched_event]})
+        with pytest.raises(ValueError, match="event run_id"):
+            await run_store.update(invalid)
+
+    loaded = await run_store.get(record.run_id)
+    assert loaded is not None
+    assert loaded.events == []
 
 
 async def test_run_store_concurrent_appends_do_not_lose_events(

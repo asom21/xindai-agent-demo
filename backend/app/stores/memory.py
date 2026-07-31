@@ -113,7 +113,7 @@ class InMemoryRunStore:
                 raise ValueError(f"run already exists: {record.run_id}")
             record_copy = record.model_copy(deep=True)
             self._runs[record.run_id] = RunRecord.model_validate(
-                record_copy.model_dump(mode="python")
+                record_copy.model_dump(mode="python", warnings="none")
             )
 
     async def append_event(self, run_id: UUID, event: RunEvent) -> None:
@@ -121,18 +121,33 @@ class InMemoryRunStore:
             record = self._runs.get(run_id)
             if record is None:
                 raise KeyError(f"run not found: {run_id}")
+            if event.run_id != run_id:
+                raise ValueError("event run_id must match target run_id")
             event_copy = event.model_copy(deep=True)
             record.events.append(
-                RunEvent.model_validate(event_copy.model_dump(mode="python"))
+                RunEvent.model_validate(
+                    event_copy.model_dump(mode="python", warnings="none")
+                )
             )
 
     async def update(self, record: RunRecord) -> None:
         async with self._lock:
-            if record.run_id not in self._runs:
+            current = self._runs.get(record.run_id)
+            if current is None:
                 raise KeyError(f"run not found: {record.run_id}")
             record_copy = record.model_copy(deep=True)
+            validated_record = RunRecord.model_validate(
+                record_copy.model_dump(mode="python", warnings="none")
+            )
+            current_events = [
+                event.model_copy(deep=True) for event in current.events
+            ]
+            replacement = validated_record.model_copy(
+                deep=True,
+                update={"events": current_events},
+            )
             self._runs[record.run_id] = RunRecord.model_validate(
-                record_copy.model_dump(mode="python")
+                replacement.model_dump(mode="python", warnings="none")
             )
 
     async def get(self, run_id: UUID) -> RunRecord | None:
