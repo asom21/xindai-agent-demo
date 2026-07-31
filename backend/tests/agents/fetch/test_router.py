@@ -199,6 +199,52 @@ def test_explicit_duplicate_key_inside_merge_source_is_rejected(tmp_path: Path) 
     assert "output_kind" not in message
 
 
+def test_duplicate_key_inside_inline_merge_source_is_rejected(tmp_path: Path) -> None:
+    cash_flow_route = """\
+  Cash_Flow_Statement:
+    skill_id: cash-flow-statement-extraction
+    output_kind: financial_statement
+    validator: cash_flow_statement
+"""
+    inline_merge_route = (
+        "  Cash_Flow_Statement:\n"
+        "    <<: {skill_id: cash-flow-statement-extraction, "
+        "output_kind: account_statement, output_kind: financial_statement, "
+        "validator: cash_flow_statement}\n"
+    )
+    message = _load_error(
+        tmp_path,
+        VALID_CONFIG.replace(cash_flow_route, inline_merge_route),
+    )
+    assert "duplicate mapping key" in message
+    assert "output_kind" not in message
+    assert "account_statement" not in message
+
+
+def test_duplicate_key_inside_merge_sequence_source_is_rejected(tmp_path: Path) -> None:
+    cash_flow_route = """\
+  Cash_Flow_Statement:
+    skill_id: cash-flow-statement-extraction
+    output_kind: financial_statement
+    validator: cash_flow_statement
+"""
+    sequence_merge_route = (
+        "  Cash_Flow_Statement:\n"
+        "    <<:\n"
+        "      - {skill_id: cash-flow-statement-extraction, "
+        "output_kind: account_statement, output_kind: financial_statement, "
+        "validator: cash_flow_statement}\n"
+        "      - {output_kind: other_material}\n"
+    )
+    message = _load_error(
+        tmp_path,
+        VALID_CONFIG.replace(cash_flow_route, sequence_merge_route),
+    )
+    assert "duplicate mapping key" in message
+    assert "output_kind" not in message
+    assert "account_statement" not in message
+
+
 @pytest.mark.parametrize(
     "material_type",
     ["Bank_Statement", "Alipay_Statement", "WeChatPay_Statement"],

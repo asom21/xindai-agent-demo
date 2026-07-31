@@ -8,7 +8,7 @@ from typing import Any, Final, Literal, Protocol, cast
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from yaml.constructor import ConstructorError
-from yaml.nodes import MappingNode, Node
+from yaml.nodes import MappingNode, Node, SequenceNode
 
 from app.agents.fetch.models import MaterialType
 
@@ -132,19 +132,44 @@ _EXPECTED_ROUTE_DEFINITIONS: Final[
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate keys before Pydantic validation."""
 
+    _validated_mapping_node_ids: set[int]
+
     def construct_mapping(
         self,
         node: MappingNode,
         deep: bool = False,
     ) -> dict[Hashable, Any]:
-        self._reject_invalid_explicit_keys(node, deep)
+        self._reject_invalid_explicit_keys(
+            node,
+            deep,
+            self._validated_mapping_nodes(),
+        )
         return super().construct_mapping(node, deep=deep)
 
-    def _reject_invalid_explicit_keys(self, node: MappingNode, deep: bool) -> None:
+    def _validated_mapping_nodes(self) -> set[int]:
+        try:
+            return self._validated_mapping_node_ids
+        except AttributeError:
+            self._validated_mapping_node_ids = set()
+            return self._validated_mapping_node_ids
+
+    def _reject_invalid_explicit_keys(
+        self,
+        node: MappingNode,
+        deep: bool,
+        visited_node_ids: set[int],
+    ) -> None:
+        node_id = id(node)
+        if node_id in visited_node_ids:
+            return
+        visited_node_ids.add(node_id)
+
         seen_keys: set[object] = set()
         object_constructor = cast(_ObjectConstructor, self)
-        for key_node, _ in node.value:
+        merge_value_nodes: list[Node] = []
+        for key_node, value_node in node.value:
             if key_node.tag == _YAML_MERGE_TAG:
+                merge_value_nodes.append(value_node)
                 continue
             key = object_constructor.construct_object(key_node, deep)
             try:
@@ -165,6 +190,22 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                     "duplicate mapping key",
                     key_node.start_mark,
                 )
+
+        for merge_value_node in merge_value_nodes:
+            if isinstance(merge_value_node, MappingNode):
+                self._reject_invalid_explicit_keys(
+                    merge_value_node,
+                    deep,
+                    visited_node_ids,
+                )
+            elif isinstance(merge_value_node, SequenceNode):
+                for source_node in merge_value_node.value:
+                    if isinstance(source_node, MappingNode):
+                        self._reject_invalid_explicit_keys(
+                            source_node,
+                            deep,
+                            visited_node_ids,
+                        )
 
 
 class _ObjectConstructor(Protocol):
