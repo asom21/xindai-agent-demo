@@ -1,19 +1,30 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node
-from yaml.resolver import BaseResolver
 
 from app.agents.fetch.models import MaterialType
 
 _STABLE_ID_PATTERN: Final = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+_YAML_MERGE_TAG: Final = "tag:yaml.org,2002:merge"
+_ALLOWED_ERROR_PATH_SEGMENTS: Final = frozenset(
+    {
+        "intent_skill",
+        "routes",
+        "unsupported_types",
+        "skill_id",
+        "output_kind",
+        "validator",
+        *(material_type.value for material_type in MaterialType),
+    }
+)
 
 
 class FetchRouteConfigError(ValueError):
@@ -121,46 +132,96 @@ _EXPECTED_ROUTE_DEFINITIONS: Final[
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate keys before Pydantic validation."""
 
+    def construct_mapping(
+        self,
+        node: MappingNode,
+        deep: bool = False,
+    ) -> dict[Hashable, Any]:
+        self._reject_invalid_explicit_keys(node, deep)
+        return super().construct_mapping(node, deep=deep)
+
+    def _reject_invalid_explicit_keys(self, node: MappingNode, deep: bool) -> None:
+        seen_keys: set[object] = set()
+        object_constructor = cast(_ObjectConstructor, self)
+        for key_node, _ in node.value:
+            if key_node.tag == _YAML_MERGE_TAG:
+                continue
+            key = object_constructor.construct_object(key_node, deep)
+            try:
+                hash(key)
+                is_duplicate = key in seen_keys
+                seen_keys.add(key)
+            except TypeError as exc:
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"unhashable mapping key type {type(key).__name__}",
+                    key_node.start_mark,
+                ) from exc
+            if is_duplicate:
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "duplicate mapping key",
+                    key_node.start_mark,
+                )
+
 
 class _ObjectConstructor(Protocol):
     def construct_object(self, node: Node, deep: bool = False) -> object: ...
 
 
-def _construct_unique_mapping(
-    loader: _UniqueKeyLoader,
-    node: MappingNode,
-    deep: bool = False,
-) -> dict[object, object]:
-    mapping: dict[object, object] = {}
-    object_constructor = cast(_ObjectConstructor, loader)
-    for key_node, value_node in node.value:
-        key = object_constructor.construct_object(key_node, deep)
-        try:
-            hash(key)
-            is_duplicate = key in mapping
-        except TypeError as exc:
-            key_type = type(key).__name__
-            line = key_node.start_mark.line + 1
-            column = key_node.start_mark.column + 1
-            raise ConstructorError(
-                "while constructing a mapping",
-                None,
-                f"found unhashable mapping key of type {key_type} "
-                f"at line {line}, column {column}",
-                None,
-            ) from exc
-        if is_duplicate:
-            raise ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"found duplicate key {key!r}",
-                key_node.start_mark,
-            )
-        mapping[key] = object_constructor.construct_object(value_node, deep)
-    return mapping
+class _YamlMark(Protocol):
+    line: int
+    column: int
 
 
-_UniqueKeyLoader.add_constructor(BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
+def _safe_yaml_error_message(exc: yaml.YAMLError) -> str:
+    problem = cast(str | None, getattr(exc, "problem", None))
+    mark = cast(_YamlMark | None, getattr(exc, "problem_mark", None))
+    if problem == "duplicate mapping key":
+        category = problem
+    elif problem is not None and problem.startswith("unhashable mapping key type "):
+        key_type = problem.removeprefix("unhashable mapping key type ")
+        safe_key_type = key_type if key_type.isidentifier() else "unknown"
+        category = f"unhashable mapping key type {safe_key_type}"
+    elif type(exc).__name__ in {"ParserError", "ScannerError"}:
+        category = "syntax error"
+    else:
+        category = "structure error"
+
+    location = ""
+    if mark is not None:
+        location = f" at line {mark.line + 1}, column {mark.column + 1}"
+    return f"invalid fetch route YAML: {category}{location}"
+
+
+def _safe_validation_location(location: object) -> str:
+    if not isinstance(location, (list, tuple)):
+        return "<root>"
+    parts: list[str] = []
+    for segment in cast(list[object] | tuple[object, ...], location):
+        if isinstance(segment, int):
+            parts.append(str(segment))
+        elif isinstance(segment, str) and segment in _ALLOWED_ERROR_PATH_SEGMENTS:
+            parts.append(segment)
+        else:
+            parts.append("<invalid>")
+    return ".".join(parts) or "<root>"
+
+
+def _safe_validation_error_message(exc: ValidationError) -> str:
+    summaries: list[str] = []
+    for error in exc.errors(include_input=False, include_url=False):
+        error_type_value = error["type"]
+        error_type = (
+            error_type_value
+            if error_type_value.replace("_", "").isalnum()
+            else "validation_error"
+        )
+        location = _safe_validation_location(error.get("loc"))
+        summaries.append(f"{error_type} at {location}")
+    return "invalid fetch route configuration: " + "; ".join(summaries)
 
 
 def _require_material_type(value: object) -> MaterialType:
@@ -189,14 +250,24 @@ class FetchRouteTable:
     @classmethod
     def load(cls, path: Path) -> FetchRouteTable:
         try:
-            raw_config = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
-        except (OSError, UnicodeError, yaml.YAMLError) as exc:
-            raise FetchRouteConfigError(f"invalid fetch route YAML at {path}: {exc}") from exc
+            config_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise FetchRouteConfigError("unable to read fetch route configuration") from exc
+
+        try:
+            raw_config = yaml.load(config_text, Loader=_UniqueKeyLoader)
+        except yaml.YAMLError as exc:
+            raise FetchRouteConfigError(_safe_yaml_error_message(exc)) from exc
+
+        if not isinstance(raw_config, Mapping):
+            raise FetchRouteConfigError(
+                "invalid fetch route configuration: expected a mapping"
+            )
 
         try:
             config = _FetchRouteConfig.model_validate(raw_config)
         except ValidationError as exc:
-            raise FetchRouteConfigError(f"invalid fetch route configuration: {exc}") from exc
+            raise FetchRouteConfigError(_safe_validation_error_message(exc)) from exc
 
         cls._validate_coverage_and_metadata(config)
         return cls(config)
@@ -254,8 +325,7 @@ class FetchRouteTable:
             actual_definition = (route.skill_id, route.output_kind, route.validator)
             if actual_definition != expected_definition:
                 raise FetchRouteConfigError(
-                    f"route definition mismatch for {material_type.value}: "
-                    f"expected {expected_definition}, got {actual_definition}"
+                    f"route definition mismatch for {material_type.value}"
                 )
 
     def select(self, material_type: MaterialType) -> FetchRoute:

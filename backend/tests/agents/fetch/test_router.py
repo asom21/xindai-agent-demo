@@ -63,6 +63,33 @@ def _load_config(tmp_path: Path, contents: str) -> FetchRouteTable:
     return FetchRouteTable.load(config_path)
 
 
+def _load_error(tmp_path: Path, contents: str) -> str:
+    with pytest.raises(FetchRouteConfigError) as error:
+        _load_config(tmp_path, contents)
+    message = str(error.value)
+    assert "Traceback" not in message
+    return message
+
+
+def _config_with_financial_merge() -> str:
+    cash_flow_route = """\
+  Cash_Flow_Statement:
+    skill_id: cash-flow-statement-extraction
+    output_kind: financial_statement
+    validator: cash_flow_statement
+"""
+    merged_cash_flow_route = """\
+  Cash_Flow_Statement:
+    <<: *financial-route
+    skill_id: cash-flow-statement-extraction
+    validator: cash_flow_statement
+"""
+    return VALID_CONFIG.replace(
+        "  Balance_Sheet:\n",
+        "  Balance_Sheet: &financial-route\n",
+    ).replace(cash_flow_route, merged_cash_flow_route)
+
+
 def test_material_type_and_other_tag_values_are_frozen() -> None:
     assert {member.value for member in MaterialType} == {
         "Valueadded_invoice",
@@ -101,6 +128,77 @@ def test_three_account_types_share_one_skill(route_table: FetchRouteTable) -> No
     assert skill_ids == {"account-statement-extraction"}
 
 
+def test_standard_yaml_merge_key_and_explicit_overrides_are_supported(tmp_path: Path) -> None:
+    route_table = _load_config(tmp_path, _config_with_financial_merge())
+
+    route = route_table.select(MaterialType.CASH_FLOW_STATEMENT)
+    assert route.model_dump(mode="json") == {
+        "skill_id": "cash-flow-statement-extraction",
+        "output_kind": "financial_statement",
+        "validator": "cash_flow_statement",
+    }
+
+
+def test_mapping_and_value_aliases_preserve_valid_route_configuration(tmp_path: Path) -> None:
+    bank_route = """\
+  Bank_Statement:
+    skill_id: account-statement-extraction
+    output_kind: account_statement
+    validator: account_statement
+"""
+    anchored_bank_route = """\
+  Bank_Statement: &account-route
+    skill_id: &account-skill account-statement-extraction
+    output_kind: account_statement
+    validator: account_statement
+"""
+    alipay_route = """\
+  Alipay_Statement:
+    skill_id: account-statement-extraction
+    output_kind: account_statement
+    validator: account_statement
+"""
+    wechat_route = """\
+  WeChatPay_Statement:
+    skill_id: account-statement-extraction
+    output_kind: account_statement
+    validator: account_statement
+"""
+    aliased_wechat_route = """\
+  WeChatPay_Statement:
+    skill_id: *account-skill
+    output_kind: account_statement
+    validator: account_statement
+"""
+    contents = (
+        VALID_CONFIG.replace(bank_route, anchored_bank_route)
+        .replace(alipay_route, "  Alipay_Statement: *account-route\n")
+        .replace(wechat_route, aliased_wechat_route)
+    )
+
+    route_table = _load_config(tmp_path, contents)
+    assert {
+        route_table.select(material_type).skill_id
+        for material_type in (
+            MaterialType.BANK_STATEMENT,
+            MaterialType.ALIPAY_STATEMENT,
+            MaterialType.WECHAT_PAY_STATEMENT,
+        )
+    } == {"account-statement-extraction"}
+
+
+def test_explicit_duplicate_key_inside_merge_source_is_rejected(tmp_path: Path) -> None:
+    contents = _config_with_financial_merge().replace(
+        "    output_kind: financial_statement\n",
+        "    output_kind: financial_statement\n"
+        "    output_kind: financial_statement\n",
+        1,
+    )
+    message = _load_error(tmp_path, contents)
+    assert "duplicate mapping key" in message
+    assert "output_kind" not in message
+
+
 @pytest.mark.parametrize(
     "material_type",
     ["Bank_Statement", "Alipay_Statement", "WeChatPay_Statement"],
@@ -120,8 +218,10 @@ def test_account_route_skill_id_drift_is_rejected(
         "skill_id: alternate-statement-extraction",
     )
     contents = VALID_CONFIG.replace(original, mutated)
-    with pytest.raises(FetchRouteConfigError, match=rf"route definition.*{material_type}"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert message == f"route definition mismatch for {material_type}"
+    assert "alternate-statement-extraction" not in message
+    assert "account_statement" not in message
 
 
 def test_known_but_unconfigured_type_stops_after_intent(
@@ -176,14 +276,17 @@ def test_duplicate_yaml_keys_are_rejected_at_every_mapping_level(
     contents: str,
     duplicate_key: str,
 ) -> None:
-    with pytest.raises(FetchRouteConfigError, match=rf"duplicate key.*{duplicate_key}"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "duplicate mapping key" in message
+    assert duplicate_key not in message
 
 
 def test_unknown_material_type_is_rejected(tmp_path: Path) -> None:
     contents = VALID_CONFIG.replace("  Balance_Sheet:\n", "  Unknown_Statement:\n")
-    with pytest.raises(FetchRouteConfigError, match="Unknown_Statement"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "enum" in message
+    assert "routes" in message
+    assert "Unknown_Statement" not in message
 
 
 def test_route_and_unsupported_overlap_is_rejected(tmp_path: Path) -> None:
@@ -225,8 +328,10 @@ def test_unknown_output_kind_is_rejected(tmp_path: Path) -> None:
         "    output_kind: executable_path\n",
         1,
     )
-    with pytest.raises(FetchRouteConfigError, match="output_kind"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "string_pattern_mismatch" in message
+    assert "routes.Balance_Sheet.output_kind" in message
+    assert "executable_path" not in message
 
 
 def test_unknown_validator_is_rejected(tmp_path: Path) -> None:
@@ -235,14 +340,18 @@ def test_unknown_validator_is_rejected(tmp_path: Path) -> None:
         "    validator: dynamic_import\n",
         1,
     )
-    with pytest.raises(FetchRouteConfigError, match="validator"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "string_pattern_mismatch" in message
+    assert "routes.Balance_Sheet.validator" in message
+    assert "dynamic_import" not in message
 
 
 def test_duplicate_unsupported_type_is_rejected(tmp_path: Path) -> None:
     contents = VALID_CONFIG + "  - Valueadded_invoice\n"
-    with pytest.raises(FetchRouteConfigError, match="duplicate unsupported.*Valueadded_invoice"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "value_error" in message
+    assert "unsupported_types" in message
+    assert "Valueadded_invoice" not in message
 
 
 @pytest.mark.parametrize("intent_skill", ["''", "'   '"])
@@ -251,8 +360,9 @@ def test_empty_intent_skill_is_rejected(tmp_path: Path, intent_skill: str) -> No
         "intent_skill: document-type-routing",
         f"intent_skill: {intent_skill}",
     )
-    with pytest.raises(FetchRouteConfigError, match="intent_skill"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "literal_error" in message
+    assert "intent_skill" in message
 
 
 def test_legal_but_wrong_intent_skill_is_rejected(tmp_path: Path) -> None:
@@ -260,12 +370,10 @@ def test_legal_but_wrong_intent_skill_is_rejected(tmp_path: Path) -> None:
         "intent_skill: document-type-routing",
         "intent_skill: legal-but-wrong",
     )
-    with pytest.raises(FetchRouteConfigError) as error:
-        _load_config(tmp_path, contents)
-
-    message = str(error.value)
+    message = _load_error(tmp_path, contents)
     assert "intent_skill" in message
-    assert "document-type-routing" in message
+    assert "literal_error" in message
+    assert "legal-but-wrong" not in message
 
 
 def test_unhashable_yaml_mapping_key_is_wrapped_without_echoing_content(
@@ -281,6 +389,48 @@ def test_unhashable_yaml_mapping_key_is_wrapped_without_echoing_content(
     assert "type list" in message
     assert "line 1, column 3" in message
     assert "secret-marker" not in message
+    assert "nested-key" not in message
+
+
+def test_recursive_mapping_alias_error_is_sanitized(tmp_path: Path) -> None:
+    contents = (
+        "secret-recursive-marker: &secret-recursive-marker\n"
+        "  self: *secret-recursive-marker\n"
+    )
+    message = _load_error(tmp_path, contents)
+    assert "invalid fetch route configuration" in message
+    assert "secret-recursive-marker" not in message
+    assert "self: *" not in message
+
+
+def test_yaml_syntax_error_is_sanitized(tmp_path: Path) -> None:
+    contents = "routes: [secret-syntax-marker\n"
+    message = _load_error(tmp_path, contents)
+    assert "invalid fetch route YAML: syntax error" in message
+    assert "secret-syntax-marker" not in message
+    assert "routes: [" not in message
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["null\n", "secret-marker\n", "- secret-marker\n"],
+)
+def test_non_mapping_root_has_stable_sanitized_error(
+    tmp_path: Path,
+    contents: str,
+) -> None:
+    message = _load_error(tmp_path, contents)
+    assert message == "invalid fetch route configuration: expected a mapping"
+    assert "secret-marker" not in message
+
+
+def test_extra_field_value_and_name_are_not_disclosed(tmp_path: Path) -> None:
+    contents = VALID_CONFIG + "secret-extra-field: top-secret-value\n"
+    message = _load_error(tmp_path, contents)
+    assert "extra_forbidden" in message
+    assert "<invalid>" in message
+    assert "secret-extra-field" not in message
+    assert "top-secret-value" not in message
 
 
 def test_other_has_an_explicit_route_and_unsupported_never_falls_back(
@@ -316,8 +466,11 @@ def test_route_rejects_configuration_fields_that_could_enter_path_execution(
         "    validator: balance_sheet\n    executable_path: ../../skills/evil.py\n",
         1,
     )
-    with pytest.raises(FetchRouteConfigError, match="executable_path"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "extra_forbidden" in message
+    assert "routes.Balance_Sheet.<invalid>" in message
+    assert "executable_path" not in message
+    assert "../../skills/evil.py" not in message
 
 
 def test_skill_id_rejects_path_like_values(tmp_path: Path) -> None:
@@ -326,5 +479,7 @@ def test_skill_id_rejects_path_like_values(tmp_path: Path) -> None:
         "skill_id: ../../balance-sheet-extraction",
         1,
     )
-    with pytest.raises(FetchRouteConfigError, match="skill_id"):
-        _load_config(tmp_path, contents)
+    message = _load_error(tmp_path, contents)
+    assert "string_pattern_mismatch" in message
+    assert "routes.Balance_Sheet.skill_id" in message
+    assert "../../balance-sheet-extraction" not in message
