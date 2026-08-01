@@ -24,41 +24,85 @@ DOC_PATHS = (
     PROJECT_ROOT / "docs" / "model-adapter.md",
     PROJECT_ROOT / "docs" / "skills.md",
 )
+_SENSITIVE_ASSIGNMENT_PATTERNS = (
+    re.compile(
+        r"[ \t]*(?:DEEPSEEK_API_KEY|LOGFIRE_TOKEN)[ \t]*=[ \t]*(?P<value>.*)"
+    ),
+    re.compile(
+        r"[ \t]*\$env:(?:DEEPSEEK_API_KEY|LOGFIRE_TOKEN)[ \t]*=[ \t]*"
+        r"(?P<value>.*)"
+    ),
+    re.compile(
+        r"[ \t]*export[ \t]+(?:DEEPSEEK_API_KEY|LOGFIRE_TOKEN)[ \t]*=[ \t]*"
+        r"(?P<value>.*)"
+    ),
+    re.compile(
+        r"[ \t]*(?P<quote>[\"']?)(?:DEEPSEEK_API_KEY|LOGFIRE_TOKEN)"
+        r"(?P=quote)[ \t]*:[ \t]*(?P<value>.*)"
+    ),
+)
+_SAME_LINE_BEARER_PATTERN = re.compile(
+    r"(?i)\bAuthorization[ \t]*(?::|=)[ \t]*"
+    r"[\"']?[ \t]*Bearer[ \t]+(?P<value>[^ \t\"'}]+)"
+)
+_AUTHORIZATION_ONLY_PATTERN = re.compile(
+    r"(?i)[ \t]*Authorization[ \t]*(?::|=)[ \t]*[\"']?[ \t]*"
+)
+_NEXT_LINE_BEARER_PATTERN = re.compile(
+    r"(?i)[ \t]*(?P<quote>[\"']?)[ \t]*Bearer[ \t]+"
+    r"(?P<value>[^ \t\"'}]+)(?P=quote)[ \t]*"
+)
+_COMMON_SECRET_PREFIX_PATTERNS = (
+    re.compile(r"(?i)\bsk-[a-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+)
 
 
 def _read_utf8(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _unquote_assignment_value(value: str) -> str:
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}:
+        return stripped[1:-1].strip()
+    return stripped
+
+
+def _is_disallowed_bearer_value(value: str) -> bool:
+    return value != "$env:DEEPSEEK_API_KEY" and len(value) >= 16
+
+
 def _secret_violations(content: str) -> list[tuple[int, str]]:
     violations: list[tuple[int, str]] = []
-    for line_number, line in enumerate(content.splitlines(), start=1):
-        env_assignment = re.fullmatch(
-            r"[ \t]*(DEEPSEEK_API_KEY|LOGFIRE_TOKEN)[ \t]*=[ \t]*(.*)",
-            line,
-        )
-        if env_assignment is not None and env_assignment.group(2).strip():
-            violations.append((line_number, "non_empty_secret_env"))
-        bearer = re.search(
-            (
-                r"(?i)\bAuthorization[ \t]*(?::|=)[ \t]*"
-                r"[\"']?[ \t]*Bearer[ \t]+([^ \t\"'}]+)"
-            ),
-            line,
-        )
+    lines = content.splitlines()
+    for line_index, line in enumerate(lines):
+        line_number = line_index + 1
+        for pattern in _SENSITIVE_ASSIGNMENT_PATTERNS:
+            assignment = pattern.fullmatch(line)
+            if assignment is None:
+                continue
+            if _unquote_assignment_value(assignment.group("value")):
+                violations.append((line_number, "non_empty_secret_env"))
+            break
+
+        bearer = _SAME_LINE_BEARER_PATTERN.search(line)
         if bearer is not None:
-            bearer_value = bearer.group(1)
-            if bearer_value != "$env:DEEPSEEK_API_KEY" and len(bearer_value) >= 16:
+            if _is_disallowed_bearer_value(bearer.group("value")):
                 violations.append((line_number, "literal_bearer_token"))
-        if any(
-            pattern.search(line) is not None
-            for pattern in (
-                re.compile(r"(?i)\bsk-[a-z0-9_-]{16,}\b"),
-                re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-                re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-                re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-            )
+        elif (
+            _AUTHORIZATION_ONLY_PATTERN.fullmatch(line) is not None
+            and line_index + 1 < len(lines)
         ):
+            next_line_bearer = _NEXT_LINE_BEARER_PATTERN.fullmatch(lines[line_index + 1])
+            if next_line_bearer is not None and _is_disallowed_bearer_value(
+                next_line_bearer.group("value")
+            ):
+                violations.append((line_number + 1, "literal_bearer_token"))
+
+        if any(pattern.search(line) is not None for pattern in _COMMON_SECRET_PREFIX_PATTERNS):
             violations.append((line_number, "common_secret_prefix"))
     return violations
 
@@ -172,6 +216,67 @@ def test_secret_detector_rejects_additional_sensitive_forms_without_echoing_valu
     assert literal_bearer_lines == {2, 5}
 
 
+def test_secret_detector_covers_sensitive_assignments_and_bounded_bearer_lines() -> None:
+    synthetic_value = "SYNTHETIC_VALUE_" + ("A" * 24)
+    assignment_content = "\n".join(
+        (
+            f"DEEPSEEK_API_KEY={synthetic_value}",
+            f"LOGFIRE_TOKEN='{synthetic_value}'",
+            f'$env:DEEPSEEK_API_KEY = "{synthetic_value}"',
+            f"$env:LOGFIRE_TOKEN = '{synthetic_value}'",
+            f"export DEEPSEEK_API_KEY={synthetic_value}",
+            f'export LOGFIRE_TOKEN="{synthetic_value}"',
+            f'"DEEPSEEK_API_KEY": "{synthetic_value}"',
+            f"'LOGFIRE_TOKEN': '{synthetic_value}'",
+            f"DEEPSEEK_API_KEY: {synthetic_value}",
+            f'LOGFIRE_TOKEN: "{synthetic_value}"',
+        )
+    )
+    assignment_violations = _secret_violations(assignment_content)
+    assignment_lines = {
+        line_number
+        for line_number, category in assignment_violations
+        if category == "non_empty_secret_env"
+    }
+
+    assert assignment_lines == set(range(1, 11))
+    assert synthetic_value not in repr(assignment_violations)
+
+    empty_and_prose_content = "\n".join(
+        (
+            "DEEPSEEK_API_KEY=",
+            '$env:LOGFIRE_TOKEN = ""',
+            "export DEEPSEEK_API_KEY=''",
+            '"LOGFIRE_TOKEN": ""',
+            "DEEPSEEK_API_KEY:",
+            "说明：DEEPSEEK_API_KEY 和 LOGFIRE_TOKEN 均由运行环境提供。",
+        )
+    )
+    assert not _secret_violations(empty_and_prose_content)
+
+    bearer_content = "\n".join(
+        (
+            "Authorization:",
+            f"  Bearer {synthetic_value}",
+            "Authorization =",
+            f'  "Bearer {synthetic_value}"',
+            "Authorization:",
+            "  Bearer $env:DEEPSEEK_API_KEY",
+            "Authorization =",
+            '  "Bearer $env:DEEPSEEK_API_KEY"',
+        )
+    )
+    bearer_violations = _secret_violations(bearer_content)
+    bearer_lines = {
+        line_number
+        for line_number, category in bearer_violations
+        if category == "literal_bearer_token"
+    }
+
+    assert bearer_lines == {2, 4}
+    assert synthetic_value not in repr(bearer_violations)
+
+
 def test_api_document_lists_current_routes_and_public_events() -> None:
     content = _read_utf8(PROJECT_ROOT / "docs" / "api.md")
 
@@ -205,6 +310,33 @@ def test_api_document_lists_current_routes_and_public_events() -> None:
         "模型请求数",
     ):
         assert token in content
+
+
+def test_api_document_distinguishes_stage_and_whole_run_model_request_counts() -> None:
+    content = _read_utf8(PROJECT_ROOT / "docs" / "api.md")
+    event_section = _markdown_section(content, "## 公开事件合同")
+
+    for token in (
+        "model.request.completed.data.model_request_count",
+        "当前阶段",
+        "单次 `agent.run()`",
+        "Run 2",
+        "重新计数",
+        "run.completed.data.model_request_count",
+        "两次 Run",
+        "全运行总数",
+    ):
+        assert token in event_section
+
+
+def test_post_sse_example_omits_none_fields_and_explains_trace_nulls() -> None:
+    content = _read_utf8(PROJECT_ROOT / "docs" / "api.md")
+    post_section = _markdown_section(content, "## POST /api/agents/fetch/runs")
+
+    assert '"error_message":null' not in post_section
+    assert '"error_message": null' not in post_section
+    for token in ("SSE", "省略", "None", "GET Trace", "null"):
+        assert token in post_section
 
 
 def test_api_skill_catalog_example_matches_the_actual_read_only_endpoint() -> None:
@@ -259,6 +391,13 @@ def test_readme_contains_runnable_commands_and_public_entry_points() -> None:
         "原始思维链",
     ):
         assert boundary in content
+
+
+def test_readme_commands_start_at_repository_root_and_use_separate_terminals() -> None:
+    content = _read_utf8(PROJECT_ROOT / "README.md")
+
+    for token in ("所有命令块", "仓库根目录", "两个独立新终端"):
+        assert token in content
 
 
 def test_model_document_matches_runtime_configuration_and_protocol_boundary() -> None:

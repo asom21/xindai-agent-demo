@@ -231,13 +231,17 @@ data: {"event_id":"22222222-2222-4222-8222-222222222222","run_id":"33333333-3333
 
 ```text
 event: run.completed
-data: {"event_id":"44444444-4444-4444-8444-444444444444","run_id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-08-01T08:00:02Z","event_type":"run.completed","stage":"run","status":"completed","message":"处理完成","usage_delta":{"requests":4,"tool_calls":2,"input_tokens":1200,"output_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1500},"data":{"conversation_id":"11111111-1111-4111-8111-111111111111","model":"deepseek-v4-flash","requested_thinking":"medium","effective_thinking":"medium","model_request_count":4,"run_count":2,"duration_ms":1850.5,"validation":{"status":"passed","checks":[],"missing_fields":[]},"result":{"result_kind":"other_material","status":"success","document_type":"other","tags":["经营与产品信息"],"summary":"示例材料摘要","sections":[{"title":"业务概况","content":"示例内容","confidence":95,"page_indexes":[0]}],"validation":{"status":"passed","checks":[],"missing_fields":[]},"error_message":null}}}
+data: {"event_id":"44444444-4444-4444-8444-444444444444","run_id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-08-01T08:00:02Z","event_type":"run.completed","stage":"run","status":"completed","message":"处理完成","usage_delta":{"requests":4,"tool_calls":2,"input_tokens":1200,"output_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1500},"data":{"conversation_id":"11111111-1111-4111-8111-111111111111","model":"deepseek-v4-flash","requested_thinking":"medium","effective_thinking":"medium","model_request_count":4,"run_count":2,"duration_ms":1850.5,"validation":{"status":"passed","checks":[],"missing_fields":[]},"result":{"result_kind":"other_material","status":"success","document_type":"other","tags":["经营与产品信息"],"summary":"示例材料摘要","sections":[{"title":"业务概况","content":"示例内容","confidence":95,"page_indexes":[0]}],"validation":{"status":"passed","checks":[],"missing_fields":[]}}}}
 
 ```
 
 `run_count=2` 表示取数编排调用两次 `agent.run()`；`model_request_count` 是这两个 Run 中实际完成的
 模型请求数。`Usage.requests` 是累计模型请求 Usage，`tool_calls` 包括公开 Usage 统计中的工具调用次数；
 Token 字段是模型 Usage，不是文档 block 数或业务字段数。
+
+SSE 由 `encode_sse(..., exclude_none=True)` 编码，因此值为 `None` 的可选字段会被省略，而不是输出
+`null`。GET Trace 走 FastAPI JSON response model，公开可选字段可能显式序列化为 `null`；消费者应按
+两个 endpoint 各自的序列化合同处理。
 
 ### 业务 result 三类
 
@@ -359,11 +363,16 @@ Trace endpoint 不返回请求 Prompt、完整 `document_payload`、Skill 正文
 | `intent.completed` | 意图识别完成；`data.intent` |
 | `skill.selected` | Python Router 选出业务 Skill；`data.skill_id` |
 | `capability.loaded` | 延迟 Capability 已加载；`data.capability_id` |
-| `model.request.completed` | 一次模型请求完成；`usage_delta`、累计 `model_request_count` |
+| `model.request.completed` | 一次模型请求完成；`usage_delta`、当前阶段内累计 `model_request_count` |
 | `validation.completed` | 校验完成；`data.validation` |
 | `stage.completed` | `intent` 或 `extraction` 阶段完成 |
 | `run.completed` | 成功终态；Usage、两类计数、耗时、校验和业务 result |
 | `run.failed` | 失败或取消终态；安全 `error` 与已用 Usage |
+
+`model.request.completed.data.model_request_count` 只在当前阶段、单次 `agent.run()` 内累计。意图 Run
+结束后，Run 2 的提取阶段会重新计数。只有终态
+`run.completed.data.model_request_count` 才是两次 Run 的全运行总数，它等于意图 Run 与提取 Run
+各自模型请求数之和。
 
 这 10 个是公开词汇表，不代表一次运行必须逐个出现，也不构成固定顺序快照。当前 runner 的常见成功
 路径会发出 `run.started`、阶段开始、Capability/模型请求、`intent.completed`、`skill.selected` 和
