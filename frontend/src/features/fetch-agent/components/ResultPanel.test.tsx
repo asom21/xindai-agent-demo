@@ -7,6 +7,7 @@ import type {
   AccountStatementResult,
   FinancialStatementResult,
   OtherMaterialResult,
+  TransactionRow,
 } from "../types";
 import { ResultPanel } from "./ResultPanel";
 import { RunMetrics } from "./RunMetrics";
@@ -52,6 +53,28 @@ const financial: FinancialStatementResult = {
   validation: { status: "partial", checks: [], missing_fields: ["应收账款"] },
 };
 
+const accountResult = (transactions: TransactionRow[]): AccountStatementResult => ({
+  result_kind: "account_statement",
+  status: "success",
+  document_type: "Bank_Statement",
+  metadata: [{ name: "账户名称", value: "星河科技", confidence: 99 }],
+  columns: ["摘要", "金额"],
+  transactions,
+  confidence_score: 96,
+});
+
+const transactionRows = (count: number): TransactionRow[] =>
+  Array.from({ length: count }, (_, index) => {
+    const rowIndex = index + 1;
+    return {
+      row_index: rowIndex,
+      cells: [
+        { name: "摘要", value: `流水-${String(rowIndex).padStart(3, "0")}`, confidence: 98 },
+        { name: "金额", value: `${rowIndex}.00`, confidence: 97 },
+      ],
+    };
+  });
+
 describe("ResultPanel", () => {
   it("renders financial basics, year switching, fields, and validation badge", async () => {
     const user = userEvent.setup();
@@ -89,6 +112,57 @@ describe("ResultPanel", () => {
     expect(screen.getByText("2026-01-01")).toBeInTheDocument();
     expect(screen.getByText("88.00")).toBeInTheDocument();
     expect(screen.getByTestId("account-transaction-scroll")).toHaveClass("result-panel__table-scroll");
+  });
+
+  it("paginates large account statements with correct navigation boundaries", async () => {
+    const user = userEvent.setup();
+    render(<ResultPanel result={accountResult(transactionRows(120))} />);
+
+    const previous = screen.getByRole("button", { name: "上一页" });
+    const next = screen.getByRole("button", { name: "下一页" });
+    expect(screen.getByText("第 1 / 3 页 · 共 120 条")).toBeInTheDocument();
+    expect(screen.getByText("流水-050")).toBeInTheDocument();
+    expect(screen.queryByText("流水-051")).not.toBeInTheDocument();
+    expect(previous).toBeDisabled();
+    expect(next).toBeEnabled();
+
+    await user.click(next);
+    expect(screen.getByText("第 2 / 3 页 · 共 120 条")).toBeInTheDocument();
+    expect(screen.getByText("流水-051")).toBeInTheDocument();
+    expect(screen.queryByText("流水-001")).not.toBeInTheDocument();
+    expect(previous).toBeEnabled();
+
+    await user.click(next);
+    expect(screen.getByText("第 3 / 3 页 · 共 120 条")).toBeInTheDocument();
+    expect(screen.getByText("流水-101")).toBeInTheDocument();
+    expect(next).toBeDisabled();
+  });
+
+  it("shows an explicit empty state for an account statement without transactions", () => {
+    render(<ResultPanel result={accountResult([])} />);
+
+    expect(screen.getByText("暂无交易流水")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "上一页" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "下一页" })).not.toBeInTheDocument();
+  });
+
+  it("indexes transaction cells without calling Array.find for every column", () => {
+    const cells = transactionRows(1)[0].cells;
+    Object.defineProperty(cells, "find", {
+      configurable: true,
+      value: () => {
+        throw new Error("cells.find must not be used");
+      },
+    });
+
+    expect(() =>
+      render(
+        <ResultPanel
+          result={accountResult([{ row_index: 1, cells }])}
+        />,
+      ),
+    ).not.toThrow();
+    expect(screen.getByText("流水-001")).toBeInTheDocument();
   });
 
   it("renders other-material tags, summary, and sections", () => {

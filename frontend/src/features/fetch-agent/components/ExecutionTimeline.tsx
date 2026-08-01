@@ -73,6 +73,7 @@ export const ExecutionTimeline = ({
   const [expanded, setExpanded] = useState(status === "running" || status === "failed");
   const previousStatus = useRef<FetchRunStatus>(status);
   const latestItem = useRef<HTMLLIElement>(null);
+  const failedItem = useRef<HTMLLIElement>(null);
   const uniqueProcess = useMemo(() => {
     const seen = new Set<string>();
     return process.filter((item) => {
@@ -99,6 +100,8 @@ export const ExecutionTimeline = ({
   useEffect(() => {
     if (status === "running" && expanded) {
       latestItem.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (status === "failed" && expanded) {
+      failedItem.current?.scrollIntoView?.({ block: "nearest" });
     }
   }, [expanded, status, uniqueProcess.length]);
 
@@ -149,6 +152,7 @@ export const ExecutionTimeline = ({
           )}
           {status === "failed" && (
             <li
+              ref={failedItem}
               className="execution-timeline__item execution-timeline__item--failed"
               aria-label={`失败阶段：${failedLabel}`}
             >

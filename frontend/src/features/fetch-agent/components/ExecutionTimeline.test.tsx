@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { RunProcessItem } from "../services/streamProtocol";
 import { ExecutionTimeline } from "./ExecutionTimeline";
@@ -87,5 +87,49 @@ describe("ExecutionTimeline", () => {
 
     expect(screen.getByRole("button", { name: /处理失败/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByLabelText("失败阶段：输出校验")).toHaveClass("execution-timeline__item--failed");
+  });
+
+  it("scrolls the appended failure item into view after a manually collapsed run fails", async () => {
+    const user = userEvent.setup();
+    const scrollIntoView = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      const view = render(
+        <ExecutionTimeline
+          process={process}
+          status="running"
+          metrics={{ modelRequestCount: 2 }}
+        />,
+      );
+      const summary = screen.getByRole("button", { name: /正在处理/ });
+      await user.click(summary);
+      expect(summary).toHaveAttribute("aria-expanded", "false");
+      scrollIntoView.mockClear();
+
+      view.rerender(
+        <ExecutionTimeline
+          process={process}
+          status="failed"
+          metrics={{ modelRequestCount: 2 }}
+          error={{ code: "validation_failed", message: "输出校验失败", stage: "validation" }}
+        />,
+      );
+
+      await waitFor(() => expect(summary).toHaveAttribute("aria-expanded", "true"));
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(Element.prototype, "scrollIntoView", {
+          configurable: true,
+          value: originalScrollIntoView,
+        });
+      } else {
+        delete (Element.prototype as { scrollIntoView?: Element["scrollIntoView"] }).scrollIntoView;
+      }
+    }
   });
 });

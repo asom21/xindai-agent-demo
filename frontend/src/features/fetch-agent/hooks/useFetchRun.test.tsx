@@ -14,6 +14,7 @@ const run = vi.mocked(openFetchRun);
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const SECOND_RUN_ID = "33333333-3333-4333-8333-333333333333";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
+const FOREIGN_CONVERSATION_ID = "44444444-4444-4444-8444-444444444444";
 
 const usage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
   requests: 2,
@@ -213,6 +214,56 @@ describe("useFetchRun", () => {
       resolveSecond?.();
     });
     await waitFor(() => expect(result.current.result).toEqual(otherResult("第二轮结果")));
+  });
+
+  it("does not let a reducer-rejected foreign run pollute the next conversation id", async () => {
+    run
+      .mockImplementationOnce(async (_request, onEvent) => {
+        onEvent(started());
+        onEvent(
+          event("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "run.started", {
+            run_id: SECOND_RUN_ID,
+            data: {
+              conversation_id: FOREIGN_CONVERSATION_ID,
+              model: "deepseek-v4-flash",
+              requested_thinking: "high",
+              effective_thinking: "high",
+            },
+          }),
+        );
+        onEvent(
+          event("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "run.failed", {
+            status: "failed",
+            error: { code: "run_failed", message: "运行失败", stage: "run" },
+          }),
+        );
+      })
+      .mockResolvedValueOnce();
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({
+        message: "第一轮",
+        documentText: "[]",
+        thinkingLevel: "high",
+      });
+    });
+    expect(result.current.conversationId).toBe(CONVERSATION_ID);
+
+    await act(async () => {
+      await result.current.start({
+        message: "第二轮",
+        documentText: "[]",
+        thinkingLevel: "low",
+      });
+    });
+
+    expect(run.mock.calls[1]?.[0]).toEqual({
+      conversation_id: CONVERSATION_ID,
+      message: "第二轮",
+      document_payload: [],
+      thinking_level: "low",
+    });
   });
 
   it("prevents concurrent starts", async () => {

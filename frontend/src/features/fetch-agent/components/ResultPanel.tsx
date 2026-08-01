@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type {
   AccountStatementResult,
@@ -12,6 +12,8 @@ import type {
 interface ResultPanelProps {
   result: FetchBusinessResult;
 }
+
+const ACCOUNT_PAGE_SIZE = 50;
 
 const valueOf = (field: SourceField): string => field.value ?? "—";
 
@@ -97,39 +99,81 @@ const FinancialResult = ({ result }: { result: FinancialStatementResult }) => {
   );
 };
 
-const AccountResult = ({ result }: { result: AccountStatementResult }) => (
-  <>
-    <header className="result-panel__header">
-      <div>
-        <p>账户流水</p>
-        <h2>{result.document_type}</h2>
-      </div>
-      <ValidationBadge validation={result.validation} />
-    </header>
-    <MetadataList fields={result.metadata} />
-    <div className="result-panel__table-scroll" data-testid="account-transaction-scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>序号</th>
-            {result.columns.map((column) => <th key={column}>{column}</th>)}
-          </tr>
-        </thead>
-        <tbody>
-          {result.transactions.map((transaction) => (
-            <tr key={transaction.row_index}>
-              <th scope="row">{transaction.row_index}</th>
-              {result.columns.map((column) => {
-                const cell = transaction.cells.find((current) => current.name === column);
-                return <td key={`${transaction.row_index}-${column}`}>{cell ? valueOf(cell) : "—"}</td>;
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  </>
-);
+const AccountResult = ({ result }: { result: AccountStatementResult }) => {
+  const [requestedPage, setRequestedPage] = useState(1);
+  const pageCount = Math.max(1, Math.ceil(result.transactions.length / ACCOUNT_PAGE_SIZE));
+  const currentPage = Math.min(requestedPage, pageCount);
+  const indexedRows = useMemo(() => {
+    const start = (currentPage - 1) * ACCOUNT_PAGE_SIZE;
+    return result.transactions
+      .slice(start, start + ACCOUNT_PAGE_SIZE)
+      .map((transaction) => ({
+        rowIndex: transaction.row_index,
+        cellsByColumn: new Map(
+          transaction.cells.map((cell) => [cell.name, cell] as const),
+        ),
+      }));
+  }, [currentPage, result.transactions]);
+
+  return (
+    <>
+      <header className="result-panel__header">
+        <div>
+          <p>账户流水</p>
+          <h2>{result.document_type}</h2>
+        </div>
+        <ValidationBadge validation={result.validation} />
+      </header>
+      <MetadataList fields={result.metadata} />
+      {result.transactions.length === 0 ? (
+        <p className="result-panel__empty" role="status">暂无交易流水</p>
+      ) : (
+        <>
+          <div className="result-panel__table-scroll" data-testid="account-transaction-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>序号</th>
+                  {result.columns.map((column) => <th key={column}>{column}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {indexedRows.map((transaction) => (
+                  <tr key={transaction.rowIndex}>
+                    <th scope="row">{transaction.rowIndex}</th>
+                    {result.columns.map((column) => {
+                      const cell = transaction.cellsByColumn.get(column);
+                      return <td key={`${transaction.rowIndex}-${column}`}>{cell ? valueOf(cell) : "—"}</td>;
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <nav className="result-panel__pagination" aria-label="交易流水分页">
+            <p aria-live="polite">第 {currentPage} / {pageCount} 页 · 共 {result.transactions.length} 条</p>
+            <div>
+              <button
+                type="button"
+                onClick={() => setRequestedPage((page) => Math.max(1, page - 1))}
+                disabled={currentPage === 1}
+              >
+                上一页
+              </button>
+              <button
+                type="button"
+                onClick={() => setRequestedPage((page) => Math.min(pageCount, page + 1))}
+                disabled={currentPage === pageCount}
+              >
+                下一页
+              </button>
+            </div>
+          </nav>
+        </>
+      )}
+    </>
+  );
+};
 
 const OtherResult = ({ result }: { result: OtherMaterialResult }) => (
   <>

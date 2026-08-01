@@ -64,7 +64,11 @@ export const useFetchRun = () => {
   const requestSequence = useRef(0);
   const messageSequence = useRef(0);
   const conversationId = useRef<string | undefined>(undefined);
-  const activeRequest = useRef<{ id: number; controller: AbortController } | null>(null);
+  const activeRequest = useRef<{
+    id: number;
+    controller: AbortController;
+    runState: FetchRunState;
+  } | null>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -98,7 +102,11 @@ export const useFetchRun = () => {
 
     const controller = new AbortController();
     const requestId = ++requestSequence.current;
-    activeRequest.current = { id: requestId, controller };
+    activeRequest.current = {
+      id: requestId,
+      controller,
+      runState: initialRunState(),
+    };
     const userMessage: FetchChatMessage = {
       id: `message-${++messageSequence.current}`,
       role: "user",
@@ -120,31 +128,32 @@ export const useFetchRun = () => {
       ) {
         return;
       }
-      const nextConversationId = event.data?.conversation_id;
-      if (nextConversationId) {
-        conversationId.current = nextConversationId;
+      const request = activeRequest.current;
+      const reduced = consumeRunEvent(request.runState, event);
+      if (reduced === request.runState) {
+        return;
+      }
+      request.runState = reduced;
+      if (reduced.conversationId) {
+        conversationId.current = reduced.conversationId;
       }
       const terminal = event.event_type === "run.completed" || event.event_type === "run.failed";
+      const completedNow =
+        event.event_type === "run.completed" &&
+        reduced.status === "success" &&
+        reduced.result !== undefined;
+      const assistantMessage: FetchChatMessage | undefined = completedNow
+        ? {
+            id: `message-${++messageSequence.current}`,
+            role: "assistant",
+            content: "取数完成",
+            result: reduced.result,
+          }
+        : undefined;
       setState((current) => {
         if (current.status === "cancelled") {
           return current;
         }
-        const reduced = consumeRunEvent(current as FetchRunState, event);
-        if (reduced === current) {
-          return current;
-        }
-        const completedNow =
-          event.event_type === "run.completed" &&
-          reduced.status === "success" &&
-          reduced.result !== undefined;
-        const assistantMessage: FetchChatMessage | undefined = completedNow
-          ? {
-              id: `message-${++messageSequence.current}`,
-              role: "assistant",
-              content: "取数完成",
-              result: reduced.result,
-            }
-          : undefined;
         return {
           ...reduced,
           messages: assistantMessage
