@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { RunEvent, UsageSnapshot } from "../types";
+import type {
+  AmountField,
+  RunEvent,
+  SourceField,
+  StatementPeriod,
+  UsageSnapshot,
+  ValidationCheck,
+} from "../types";
 import {
   consumeRunEvent,
   initialRunState,
@@ -36,6 +43,89 @@ const runEvent = (
   message: eventType,
   ...overrides,
 });
+
+const validOtherResult = () => ({
+  result_kind: "other_material" as const,
+  status: "success" as const,
+  document_type: "other" as const,
+  tags: [],
+  summary: "材料摘要",
+  sections: [],
+});
+
+const validKnownEvents = (): RunEvent[] => [
+  runEvent("contract-run-started", "run.started", {
+    stage: "run",
+    status: "running",
+    data: {
+      conversation_id: CONVERSATION_ID,
+      model: "deepseek-chat",
+      requested_thinking: "medium",
+    },
+  }),
+  runEvent("contract-stage-started", "stage.started", {
+    stage: "validation",
+    status: "running",
+  }),
+  runEvent("contract-intent", "intent.completed", {
+    stage: "intent",
+    status: "completed",
+    data: {
+      intent: {
+        document_type: "Balance_Sheet",
+        tags: [],
+        confidence: 0.9,
+        reason_summary: "资产负债表",
+      },
+    },
+  }),
+  runEvent("contract-skill", "skill.selected", {
+    stage: "router",
+    status: "completed",
+    data: { skill_id: "balance-sheet" },
+  }),
+  runEvent("contract-capability", "capability.loaded", {
+    stage: "extraction",
+    status: "completed",
+    data: { capability_id: "balance-sheet" },
+  }),
+  runEvent("contract-model", "model.request.completed", {
+    stage: "extraction",
+    status: "completed",
+    usage_delta: { ...emptyUsage(), requests: 1 },
+    data: { model_request_count: 1 },
+  }),
+  runEvent("contract-validation", "validation.completed", {
+    stage: "validation",
+    status: "completed",
+    data: {
+      validation: { status: "passed", checks: [], missing_fields: [] },
+    },
+  }),
+  runEvent("contract-stage-completed", "stage.completed", {
+    stage: "intent",
+    status: "completed",
+  }),
+  runEvent("contract-run-completed", "run.completed", {
+    stage: "run",
+    status: "completed",
+    usage_delta: { ...emptyUsage(), requests: 2 },
+    data: {
+      conversation_id: CONVERSATION_ID,
+      model: "deepseek-chat",
+      requested_thinking: "medium",
+      model_request_count: 2,
+      run_count: 2,
+      duration_ms: 10,
+      result: validOtherResult(),
+    },
+  }),
+  runEvent("contract-run-failed", "run.failed", {
+    stage: "run",
+    status: "failed",
+    error: { code: "internal_error", message: "执行失败", stage: "run" },
+  }),
+];
 
 describe("parseSseFrames", () => {
   it("parses partial and multiline SSE frames", () => {
@@ -262,6 +352,107 @@ describe("normalizeRunEventEnvelope", () => {
         }),
       },
     },
+    {
+      name: "amount field missing serialized default sign",
+      envelope: {
+        id: "event-amount-default",
+        type: "run.completed",
+        data: runEvent("event-amount-default", "run.completed", {
+          stage: "run",
+          status: "completed",
+          usage_delta: emptyUsage(),
+          data: {
+            conversation_id: CONVERSATION_ID,
+            model: "deepseek-chat",
+            requested_thinking: "medium",
+            model_request_count: 2,
+            run_count: 2,
+            duration_ms: 10,
+            result: {
+              result_kind: "financial_statement",
+              status: "success",
+              document_type: "Balance_Sheet",
+              report_info: [],
+              periods: [
+                {
+                  report_year: "2025",
+                  fields: [
+                    {
+                      field_id: "cash",
+                      label: "货币资金",
+                      row_no: "0001",
+                      section: "current_assets",
+                      calculation_role: "component",
+                      confidence: 90,
+                    },
+                  ],
+                },
+              ],
+              confidence_score: 90,
+            } as unknown as NonNullable<RunEvent["data"]>["result"],
+          },
+        }),
+      },
+    },
+    {
+      name: "validation check missing serialized default missing_fields",
+      envelope: {
+        id: "event-check-default",
+        type: "validation.completed",
+        data: runEvent("event-check-default", "validation.completed", {
+          stage: "validation",
+          status: "completed",
+          data: {
+            validation: {
+              status: "passed",
+              checks: [{ name: "平衡校验", status: "passed" }],
+              missing_fields: [],
+            } as unknown as NonNullable<RunEvent["data"]>["validation"],
+          },
+        }),
+      },
+    },
+    {
+      name: "validation summary missing serialized default missing_fields",
+      envelope: {
+        id: "event-summary-default",
+        type: "validation.completed",
+        data: runEvent("event-summary-default", "validation.completed", {
+          stage: "validation",
+          status: "completed",
+          data: {
+            validation: {
+              status: "passed",
+              checks: [],
+            } as unknown as NonNullable<RunEvent["data"]>["validation"],
+          },
+        }),
+      },
+    },
+    {
+      name: "section missing serialized default page_indexes",
+      envelope: {
+        id: "event-section-default",
+        type: "run.completed",
+        data: runEvent("event-section-default", "run.completed", {
+          stage: "run",
+          status: "completed",
+          usage_delta: emptyUsage(),
+          data: {
+            conversation_id: CONVERSATION_ID,
+            model: "deepseek-chat",
+            requested_thinking: "medium",
+            model_request_count: 2,
+            run_count: 2,
+            duration_ms: 10,
+            result: {
+              ...validOtherResult(),
+              sections: [{ title: "经营", content: "稳定", confidence: 90 }],
+            } as unknown as NonNullable<RunEvent["data"]>["result"],
+          },
+        }),
+      },
+    },
   ])("raises a safe client protocol error for $name", ({ envelope }) => {
     expect(() => normalizeRunEventEnvelope(envelope)).toThrowError(
       expect.objectContaining<Partial<StreamProtocolError>>({
@@ -287,6 +478,215 @@ describe("normalizeRunEventEnvelope", () => {
         data: unknownEvent,
       }),
     ).toBeNull();
+  });
+
+  it.each(validKnownEvents())(
+    "accepts the actual public contract for $event_type",
+    (event) => {
+      expect(
+        normalizeRunEventEnvelope({
+          id: event.event_id,
+          type: event.event_type,
+          data: event,
+        }),
+      ).toEqual(event);
+    },
+  );
+
+  it.each([
+    {
+      name: "run.started missing conversation_id",
+      event: runEvent("missing-start-conversation", "run.started", {
+        stage: "run",
+        status: "running",
+        data: { model: "deepseek-chat", requested_thinking: "medium" },
+      }),
+    },
+    {
+      name: "run.started missing model",
+      event: runEvent("missing-start-model", "run.started", {
+        stage: "run",
+        status: "running",
+        data: {
+          conversation_id: CONVERSATION_ID,
+          requested_thinking: "medium",
+        },
+      }),
+    },
+    {
+      name: "run.started missing requested_thinking",
+      event: runEvent("missing-start-thinking", "run.started", {
+        stage: "run",
+        status: "running",
+        data: { conversation_id: CONVERSATION_ID, model: "deepseek-chat" },
+      }),
+    },
+    {
+      name: "stage.started invalid status",
+      event: runEvent("invalid-stage-started", "stage.started", {
+        stage: "intent",
+        status: "completed",
+      }),
+    },
+    {
+      name: "intent.completed missing intent",
+      event: runEvent("missing-intent", "intent.completed", {
+        stage: "intent",
+        status: "completed",
+        data: {},
+      }),
+    },
+    {
+      name: "skill.selected missing skill_id",
+      event: runEvent("missing-skill", "skill.selected", {
+        stage: "router",
+        status: "completed",
+        data: {},
+      }),
+    },
+    {
+      name: "capability.loaded missing capability_id",
+      event: runEvent("missing-capability", "capability.loaded", {
+        stage: "extraction",
+        status: "completed",
+        data: {},
+      }),
+    },
+    {
+      name: "model.request.completed missing usage_delta",
+      event: runEvent("missing-model-usage", "model.request.completed", {
+        stage: "intent",
+        status: "completed",
+        data: { model_request_count: 1 },
+      }),
+    },
+    {
+      name: "model.request.completed missing model_request_count",
+      event: runEvent("missing-model-count", "model.request.completed", {
+        stage: "intent",
+        status: "completed",
+        usage_delta: { ...emptyUsage(), requests: 1 },
+        data: {},
+      }),
+    },
+    {
+      name: "validation.completed missing validation",
+      event: runEvent("missing-validation", "validation.completed", {
+        stage: "validation",
+        status: "completed",
+        data: {},
+      }),
+    },
+    {
+      name: "stage.completed invalid status",
+      event: runEvent("invalid-stage-completed", "stage.completed", {
+        stage: "extraction",
+        status: "running",
+      }),
+    },
+    ...[
+      "conversation_id",
+      "model",
+      "requested_thinking",
+      "model_request_count",
+      "run_count",
+      "duration_ms",
+      "result",
+    ].map((field) => {
+      const completed = validKnownEvents().find(
+        (event) => event.event_type === "run.completed",
+      ) as RunEvent;
+      const data = { ...completed.data } as Record<string, unknown>;
+      delete data[field];
+      return {
+        name: `run.completed missing ${field}`,
+        event: { ...completed, event_id: `missing-completed-${field}`, data },
+      };
+    }),
+    {
+      name: "run.completed missing usage_delta",
+      event: (() => {
+        const completed = validKnownEvents().find(
+          (event) => event.event_type === "run.completed",
+        ) as RunEvent;
+        return {
+          ...completed,
+          event_id: "missing-completed-usage",
+          usage_delta: undefined,
+        };
+      })(),
+    },
+    {
+      name: "run.failed missing error",
+      event: runEvent("missing-failure-error", "run.failed", {
+        stage: "run",
+        status: "failed",
+      }),
+    },
+  ])("rejects known event contract violation: $name", ({ event }) => {
+    expect(() =>
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toThrowError(
+      expect.objectContaining<Partial<StreamProtocolError>>({
+        code: "invalid_run_event",
+        message: "事件流中的运行事件不一致或不完整",
+      }),
+    );
+  });
+
+  it("rejects tags for non-other IntentResult", () => {
+    const event = runEvent("invalid-intent-tags", "intent.completed", {
+      stage: "intent",
+      status: "completed",
+      data: {
+        intent: {
+          document_type: "Balance_Sheet",
+          tags: ["财务信息"],
+          confidence: 0.9,
+          reason_summary: "资产负债表",
+        },
+      },
+    });
+
+    expect(() =>
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toThrowError(
+      expect.objectContaining<Partial<StreamProtocolError>>({
+        code: "invalid_run_event",
+      }),
+    );
+  });
+
+  it("models exclude_none business fields as optional", () => {
+    const sourceField: SourceField = { name: "企业名称", confidence: 99 };
+    const amountField: AmountField = {
+      field_id: "cash",
+      label: "货币资金",
+      row_no: "0001",
+      section: "current_assets",
+      calculation_role: "component",
+      sign: 1,
+      confidence: 98,
+    };
+    const period: StatementPeriod = {
+      report_year: "2025",
+      fields: [amountField],
+    };
+    const check: ValidationCheck = {
+      name: "平衡校验",
+      status: "passed",
+      missing_fields: [],
+    };
+
+    expect({ sourceField, period, check }).not.toHaveProperty("sourceField.value");
   });
 });
 
@@ -471,5 +871,47 @@ describe("consumeRunEvent", () => {
         event_type: "backend.extended",
       } as unknown as RunEvent),
     ).toBe(once);
+  });
+
+  it("accumulates model request counts across the two fetch Runs and preserves the total on failure", () => {
+    const events = [
+      runEvent("intent-request-1", "model.request.completed", {
+        stage: "intent",
+        status: "completed",
+        usage_delta: { ...emptyUsage(), requests: 1 },
+        data: { model_request_count: 1 },
+      }),
+      runEvent("intent-request-2", "model.request.completed", {
+        stage: "intent",
+        status: "completed",
+        usage_delta: { ...emptyUsage(), requests: 1 },
+        data: { model_request_count: 2 },
+      }),
+      runEvent("extraction-request-1", "model.request.completed", {
+        stage: "extraction",
+        status: "completed",
+        usage_delta: { ...emptyUsage(), requests: 1 },
+        data: { model_request_count: 1 },
+      }),
+    ];
+    const progressed = events.reduce(consumeRunEvent, initialRunState());
+
+    expect(progressed.metrics.modelRequestCount).toBe(3);
+
+    const failed = consumeRunEvent(
+      progressed,
+      runEvent("failed-after-two-runs", "run.failed", {
+        stage: "extraction",
+        status: "failed",
+        error: {
+          code: "extraction_failed",
+          message: "提取失败",
+          stage: "extraction",
+        },
+        usage_delta: { ...emptyUsage(), requests: 3 },
+      }),
+    );
+
+    expect(failed.metrics.modelRequestCount).toBe(3);
   });
 });

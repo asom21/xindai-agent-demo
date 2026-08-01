@@ -201,6 +201,24 @@ const terminalMetrics = (
   return metrics;
 };
 
+const totalModelRequestCount = (events: RunEvent[]): number => {
+  const countByStage = new Map<RunStageName, number>();
+  for (const current of events) {
+    if (
+      current.event_type !== "model.request.completed" ||
+      current.data?.model_request_count == null
+    ) {
+      continue;
+    }
+    const previous = countByStage.get(current.stage) ?? 0;
+    countByStage.set(
+      current.stage,
+      Math.max(previous, current.data.model_request_count),
+    );
+  }
+  return [...countByStage.values()].reduce((total, count) => total + count, 0);
+};
+
 export const consumeRunEvent = (
   state: FetchRunState,
   event: RunEvent,
@@ -238,7 +256,9 @@ export const consumeRunEvent = (
   ) {
     next.metrics.usage = addUsage(state.metrics.usage, event.usage_delta);
   }
-  if (event.data?.model_request_count != null) {
+  if (event.event_type === "model.request.completed") {
+    next.metrics.modelRequestCount = totalModelRequestCount(next.events);
+  } else if (event.data?.model_request_count != null) {
     next.metrics.modelRequestCount = event.data.model_request_count;
   }
   if (event.data?.intent) {

@@ -187,6 +187,28 @@ describe("HTTP and fetch Agent stream client", () => {
     await expect(openFetchRun(validRequest, vi.fn())).rejects.toBe(abortError);
   });
 
+  it("preserves a reader AbortError when cancel also fails and releases the lock", async () => {
+    const abortError = new DOMException("Aborted", "AbortError");
+    const reader = {
+      read: vi.fn().mockRejectedValue(abortError),
+      cancel: vi.fn().mockRejectedValue(new Error("cancel failed")),
+      releaseLock: vi.fn(),
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "text/event-stream" }),
+        body: { getReader: () => reader },
+      }),
+    );
+
+    await expect(openFetchRun(validRequest, vi.fn())).rejects.toBe(abortError);
+    expect(reader.cancel).toHaveBeenCalledOnce();
+    expect(reader.releaseLock).toHaveBeenCalledOnce();
+  });
+
   it.each([
     {
       name: "missing body",
@@ -215,7 +237,7 @@ describe("HTTP and fetch Agent stream client", () => {
 
   it("surfaces invalid JSON event data as a safe stream protocol error", async () => {
     const secretPayload = "secret-customer-payload";
-    const cancel = vi.fn();
+    const cancel = vi.fn().mockRejectedValue(new Error("cancel failed"));
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
@@ -261,7 +283,7 @@ describe("HTTP and fetch Agent stream client", () => {
       status: "running",
       message: "正在执行",
     };
-    const cancel = vi.fn();
+    const cancel = vi.fn().mockRejectedValue(new Error("cancel failed"));
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(

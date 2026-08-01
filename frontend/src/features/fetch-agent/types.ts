@@ -70,9 +70,9 @@ export type BoundingBox = [number, number, number, number];
 
 export interface SourceField {
   name: string;
-  value: string | null;
+  value?: string | null;
   confidence: number;
-  bbox: BoundingBox | null;
+  bbox?: BoundingBox | null;
 }
 
 export type StatementSection =
@@ -103,14 +103,14 @@ export interface AmountField {
   section: StatementSection;
   calculation_role: CalculationRole;
   sign: -1 | 1;
-  value: string | null;
+  value?: string | null;
   confidence: number;
-  bbox: BoundingBox | null;
+  bbox?: BoundingBox | null;
 }
 
 export interface StatementPeriod {
   report_year: string;
-  report_date: string | null;
+  report_date?: string | null;
   fields: AmountField[];
 }
 
@@ -119,9 +119,9 @@ export type ValidationCheckStatus = "passed" | "failed" | "skipped";
 export interface ValidationCheck {
   name: string;
   status: ValidationCheckStatus;
-  expected: string | null;
-  actual: string | null;
-  difference: string | null;
+  expected?: string | null;
+  actual?: string | null;
+  difference?: string | null;
   missing_fields: string[];
 }
 

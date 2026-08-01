@@ -5,6 +5,7 @@ import type {
   PublicError,
   RunEvent,
   RunEventStatus,
+  RunEventType,
   RunStageName,
   UsageSnapshot,
 } from "../types";
@@ -170,6 +171,11 @@ const CALCULATION_ROLES = new Set([
   "total",
   "memo",
 ]);
+const ACTIVE_STAGES = new Set<RunStageName>([
+  "intent",
+  "extraction",
+  "validation",
+]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -222,7 +228,7 @@ const isAmountField = (value: unknown): boolean =>
   STATEMENT_SECTIONS.has(value.section) &&
   typeof value.calculation_role === "string" &&
   CALCULATION_ROLES.has(value.calculation_role) &&
-  (value.sign === undefined || value.sign === -1 || value.sign === 1) &&
+  (value.sign === -1 || value.sign === 1) &&
   (value.value === undefined || value.value === null || typeof value.value === "string") &&
   isConfidence(value.confidence) &&
   (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
@@ -258,7 +264,7 @@ const isValidationCheck = (value: unknown): boolean =>
   (value.difference === undefined ||
     value.difference === null ||
     typeof value.difference === "string") &&
-  (value.missing_fields === undefined || isStringArray(value.missing_fields));
+  isStringArray(value.missing_fields);
 
 const isValidationSummary = (value: unknown): boolean =>
   isRecord(value) &&
@@ -268,7 +274,7 @@ const isValidationSummary = (value: unknown): boolean =>
     value.status === "partial") &&
   Array.isArray(value.checks) &&
   value.checks.every(isValidationCheck) &&
-  (value.missing_fields === undefined || isStringArray(value.missing_fields));
+  isStringArray(value.missing_fields);
 
 const isIntentResult = (value: unknown): boolean =>
   isRecord(value) &&
@@ -285,7 +291,8 @@ const isIntentResult = (value: unknown): boolean =>
   value.confidence >= 0 &&
   value.confidence <= 1 &&
   typeof value.reason_summary === "string" &&
-  value.reason_summary.length > 0;
+  value.reason_summary.length > 0 &&
+  (value.document_type === "other" || value.tags.length === 0);
 
 const hasValidOptionalResultFields = (value: Record<string, unknown>): boolean =>
   (value.validation === undefined ||
@@ -311,11 +318,10 @@ const isExtractedSection = (value: unknown): boolean =>
   typeof value.title === "string" &&
   typeof value.content === "string" &&
   isConfidence(value.confidence) &&
-  (value.page_indexes === undefined ||
-    (Array.isArray(value.page_indexes) &&
-      value.page_indexes.every(
-        (pageIndex) => typeof pageIndex === "number" && Number.isInteger(pageIndex),
-      )));
+  Array.isArray(value.page_indexes) &&
+  value.page_indexes.every(
+    (pageIndex) => typeof pageIndex === "number" && Number.isInteger(pageIndex),
+  );
 
 const isUsageSnapshot = (value: unknown): value is UsageSnapshot =>
   isRecord(value) &&
@@ -449,6 +455,64 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
   );
 };
 
+type EventContractGuard = (event: RunEvent) => boolean;
+
+const hasRequiredString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+
+const hasRequiredNonNegativeInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+const hasRequiredNonNegativeNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
+  "run.started": (event) =>
+    event.stage === "run" &&
+    event.status === "running" &&
+    hasRequiredString(event.data?.conversation_id) &&
+    hasRequiredString(event.data?.model) &&
+    hasRequiredString(event.data?.requested_thinking),
+  "stage.started": (event) =>
+    ACTIVE_STAGES.has(event.stage) && event.status === "running",
+  "intent.completed": (event) =>
+    event.stage === "intent" &&
+    event.status === "completed" &&
+    event.data?.intent != null,
+  "skill.selected": (event) =>
+    event.stage === "router" &&
+    event.status === "completed" &&
+    hasRequiredString(event.data?.skill_id),
+  "capability.loaded": (event) =>
+    (event.stage === "intent" || event.stage === "extraction") &&
+    event.status === "completed" &&
+    hasRequiredString(event.data?.capability_id),
+  "model.request.completed": (event) =>
+    (event.stage === "intent" || event.stage === "extraction") &&
+    event.status === "completed" &&
+    event.usage_delta != null &&
+    hasRequiredNonNegativeInteger(event.data?.model_request_count),
+  "validation.completed": (event) =>
+    event.stage === "validation" &&
+    event.status === "completed" &&
+    event.data?.validation != null,
+  "stage.completed": (event) => event.status === "completed",
+  "run.completed": (event) =>
+    event.stage === "run" &&
+    event.status === "completed" &&
+    event.usage_delta != null &&
+    hasRequiredString(event.data?.conversation_id) &&
+    hasRequiredString(event.data?.model) &&
+    hasRequiredString(event.data?.requested_thinking) &&
+    hasRequiredNonNegativeInteger(event.data?.model_request_count) &&
+    hasRequiredNonNegativeInteger(event.data?.run_count) &&
+    hasRequiredNonNegativeNumber(event.data?.duration_ms) &&
+    event.data?.result != null,
+  "run.failed": (event) =>
+    (event.status === "failed" || event.status === "cancelled") &&
+    event.error != null,
+};
+
 const invalidRunEvent = (): never => {
   throw new StreamProtocolError(
     "invalid_run_event",
@@ -511,7 +575,11 @@ export const normalizeRunEventEnvelope = (frame: SseFrame): RunEvent | null => {
   ) {
     return invalidRunEvent();
   }
-  return data as unknown as RunEvent;
+  const event = data as unknown as RunEvent;
+  if (!EVENT_CONTRACT_GUARDS[event.event_type](event)) {
+    return invalidRunEvent();
+  }
+  return event;
 };
 
 export const openFetchRun = async (
