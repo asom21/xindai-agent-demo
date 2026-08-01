@@ -66,16 +66,16 @@ export const useFetchRun = () => {
   const conversationId = useRef<string | undefined>(undefined);
   const activeRequest = useRef<{ id: number; controller: AbortController } | null>(null);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
       mounted.current = false;
       requestSequence.current += 1;
       const request = activeRequest.current;
       activeRequest.current = null;
       request?.controller.abort();
-    },
-    [],
-  );
+    };
+  }, []);
 
   const start = useCallback(async ({
     message,
@@ -125,9 +125,6 @@ export const useFetchRun = () => {
         conversationId.current = nextConversationId;
       }
       const terminal = event.event_type === "run.completed" || event.event_type === "run.failed";
-      if (terminal) {
-        activeRequest.current = null;
-      }
       setState((current) => {
         if (current.status === "cancelled") {
           return current;
@@ -182,16 +179,20 @@ export const useFetchRun = () => {
         return false;
       }
       activeRequest.current = null;
-      setState((current) => ({
-        ...current,
-        status: "failed",
-        controller: undefined,
-        error: {
-          code: "run_request_failed",
-          message: "运行失败，请稍后重试",
-          stage: "run",
-        },
-      }));
+      setState((current) =>
+        current.status === "success" || current.status === "failed"
+          ? { ...current, controller: undefined }
+          : {
+              ...current,
+              status: "failed",
+              controller: undefined,
+              error: {
+                code: "run_request_failed",
+                message: "运行失败，请稍后重试",
+                stage: "run",
+              },
+            },
+      );
       return false;
     } finally {
       if (activeRequest.current?.id === requestId) {

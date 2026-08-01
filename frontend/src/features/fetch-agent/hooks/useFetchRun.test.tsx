@@ -88,6 +88,29 @@ afterEach(() => {
 });
 
 describe("useFetchRun", () => {
+  it("processes a valid terminal flow when mounted through React StrictMode", async () => {
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      onEvent(completed());
+    });
+    const { result } = renderHook(() => useFetchRun(), {
+      reactStrictMode: true,
+    });
+
+    let accepted: boolean | undefined;
+    await act(async () => {
+      accepted = await result.current.start({
+        message: "StrictMode 运行",
+        documentText: "[]",
+        thinkingLevel: "high",
+      });
+    });
+
+    expect(accepted).toBe(true);
+    expect(result.current.status).toBe("success");
+    expect(result.current.result).toEqual(otherResult());
+  });
+
   it("submits the current message, freshly parsed JSON, and thinking level", async () => {
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
@@ -218,6 +241,61 @@ describe("useFetchRun", () => {
     expect(secondAccepted).toBe(false);
     expect(run).toHaveBeenCalledTimes(1);
     act(() => resolveRun?.());
+  });
+
+  it("holds the concurrency lock until the terminal stream promise actually settles", async () => {
+    let settleFirst: (() => void) | undefined;
+    run
+      .mockImplementationOnce(
+        (_request, onEvent) =>
+          new Promise<void>((resolve) => {
+            settleFirst = resolve;
+            onEvent(started());
+            onEvent(completed());
+          }),
+      )
+      .mockImplementation(async (_request, onEvent) => {
+        onEvent(started(SECOND_RUN_ID));
+        onEvent(completed(otherResult("后续结果"), SECOND_RUN_ID));
+      });
+    const { result } = renderHook(() => useFetchRun());
+    let firstRun: Promise<boolean> | undefined;
+
+    act(() => {
+      firstRun = result.current.start({
+        message: "第一轮",
+        documentText: "[]",
+        thinkingLevel: "medium",
+      });
+    });
+    await waitFor(() => expect(result.current.status).toBe("success"));
+
+    let secondAccepted: boolean | undefined;
+    await act(async () => {
+      secondAccepted = await result.current.start({
+        message: "清理期间不应接受",
+        documentText: "[]",
+        thinkingLevel: "medium",
+      });
+    });
+    expect(secondAccepted).toBe(false);
+    expect(run).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      settleFirst?.();
+      await firstRun;
+    });
+
+    let thirdAccepted: boolean | undefined;
+    await act(async () => {
+      thirdAccepted = await result.current.start({
+        message: "清理结束后允许",
+        documentText: "[]",
+        thinkingLevel: "medium",
+      });
+    });
+    expect(thirdAccepted).toBe(true);
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
   it("cancels without retry and exposes an explicit cancellation message", async () => {
