@@ -975,6 +975,187 @@ describe("normalizeRunEventEnvelope", () => {
     );
   });
 
+  it.each(["not-a-decimal", "NaN", "Infinity", "-Infinity"])(
+    "rejects invalid AmountField decimal string: %s",
+    (value) => {
+      const event = completedWithResult(`invalid-amount-${value}`, {
+        ...validFinancialResult(),
+        periods: [
+          {
+            report_year: "2025",
+            fields: [{ ...validAmountField(), value }],
+          },
+        ],
+      });
+
+      expect(() =>
+        normalizeRunEventEnvelope({
+          id: event.event_id,
+          type: event.event_type,
+          data: event,
+        }),
+      ).toThrowError(
+        expect.objectContaining<Partial<StreamProtocolError>>({
+          code: "invalid_run_event",
+        }),
+      );
+    },
+  );
+
+  it.each([
+    ["expected", "not-a-decimal"],
+    ["actual", "NaN"],
+    ["difference", "Infinity"],
+    ["expected", "-Infinity"],
+  ] as const)(
+    "rejects invalid ValidationCheck %s decimal string: %s",
+    (field, value) => {
+      const event = runEvent(`invalid-check-${field}-${value}`, "validation.completed", {
+        stage: "validation",
+        status: "completed",
+        data: {
+          validation: {
+            status: "failed",
+            checks: [
+              {
+                name: "平衡校验",
+                status: "failed",
+                missing_fields: [],
+                [field]: value,
+              },
+            ],
+            missing_fields: [],
+          },
+        },
+      });
+
+      expect(() =>
+        normalizeRunEventEnvelope({
+          id: event.event_id,
+          type: event.event_type,
+          data: event,
+        }),
+      ).toThrowError(
+        expect.objectContaining<Partial<StreamProtocolError>>({
+          code: "invalid_run_event",
+        }),
+      );
+    },
+  );
+
+  it.each([
+    "0",
+    "-12.34",
+    ".5",
+    "0.5",
+    "1E+3",
+    "123456789012345678901234567890.123456789012345678901234567890",
+    "1E+1000000",
+  ])("accepts finite backend Decimal serialization: %s", (value) => {
+    const event = completedWithResult(`valid-amount-${value}`, {
+      ...validFinancialResult(),
+      periods: [
+        {
+          report_year: "2025",
+          fields: [{ ...validAmountField(), value }],
+        },
+      ],
+    });
+
+    expect(
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toEqual(event);
+  });
+
+  it("accepts finite Decimal strings in every ValidationCheck decimal field", () => {
+    const event = runEvent("valid-check-decimals", "validation.completed", {
+      stage: "validation",
+      status: "completed",
+      data: {
+        validation: {
+          status: "passed",
+          checks: [
+            {
+              name: "平衡校验",
+              status: "passed",
+              expected: "-12.34",
+              actual: "1E+3",
+              difference:
+                "123456789012345678901234567890.123456789012345678901234567890",
+              missing_fields: [],
+            },
+          ],
+          missing_fields: [],
+        },
+      },
+    });
+
+    expect(
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toEqual(event);
+  });
+
+  it("keeps SourceField.value as an unrestricted string", () => {
+    const event = completedWithResult("source-string-value", {
+      ...validFinancialResult(),
+      report_info: [
+        { name: "企业名称", value: "not-a-decimal", confidence: 99 },
+      ],
+    });
+
+    expect(
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toEqual(event);
+  });
+
+  it.each([
+    "0001-01-01T00:00:00Z",
+    "0099-12-31T23:59:59+08:00",
+  ])("accepts timezone-aware timestamp without 0-99 year offset: %s", (timestamp) => {
+    const event = { ...validKnownEvents()[0], timestamp };
+
+    expect(
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toEqual(event);
+  });
+
+  it.each([
+    "0001-02-29T00:00:00Z",
+    "2026-02-29T00:00:00Z",
+    "2026-04-31T00:00:00Z",
+    "2026-13-01T00:00:00Z",
+  ])("rejects invalid ISO calendar date: %s", (timestamp) => {
+    const event = { ...validKnownEvents()[0], timestamp };
+
+    expect(() =>
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toThrowError(
+      expect.objectContaining<Partial<StreamProtocolError>>({
+        code: "invalid_run_event",
+      }),
+    );
+  });
+
   it("counts bounded public strings by Unicode code point like Pydantic", () => {
     const event = {
       ...validKnownEvents()[0],

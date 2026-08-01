@@ -191,6 +191,8 @@ const SKILL_CAPABILITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PUBLIC_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/;
 const AMOUNT_FIELD_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 const ROW_NUMBER_PATTERN = /^(|[0-9]{4,})$/;
+const FINITE_DECIMAL_PATTERN =
+  /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -226,6 +228,9 @@ const isBoundedString = (
 const isUuid = (value: unknown): value is string =>
   typeof value === "string" && UUID_PATTERN.test(value);
 
+const isFiniteDecimalString = (value: unknown): value is string =>
+  typeof value === "string" && FINITE_DECIMAL_PATTERN.test(value);
+
 const isTimezoneAwareIsoTimestamp = (value: unknown): value is string => {
   if (typeof value !== "string") {
     return false;
@@ -242,14 +247,30 @@ const isTimezoneAwareIsoTimestamp = (value: unknown): value is string => {
   const hour = Number(hourText);
   const minute = Number(minuteText);
   const second = Number(secondText);
-  const calendarValue = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const isLeapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [
+    31,
+    isLeapYear ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
   if (
-    calendarValue.getUTCFullYear() !== year ||
-    calendarValue.getUTCMonth() !== month - 1 ||
-    calendarValue.getUTCDate() !== day ||
-    calendarValue.getUTCHours() !== hour ||
-    calendarValue.getUTCMinutes() !== minute ||
-    calendarValue.getUTCSeconds() !== second
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth[month - 1] ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
   ) {
     return false;
   }
@@ -322,7 +343,9 @@ const isAmountField = (value: unknown): boolean =>
   typeof value.calculation_role === "string" &&
   CALCULATION_ROLES.has(value.calculation_role) &&
   (value.sign === -1 || value.sign === 1) &&
-  (value.value === undefined || value.value === null || typeof value.value === "string") &&
+  (value.value === undefined ||
+    value.value === null ||
+    isFiniteDecimalString(value.value)) &&
   isConfidence(value.confidence) &&
   (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
 
@@ -356,13 +379,13 @@ const isValidationCheck = (value: unknown): boolean =>
     value.status === "skipped") &&
   (value.expected === undefined ||
     value.expected === null ||
-    typeof value.expected === "string") &&
+    isFiniteDecimalString(value.expected)) &&
   (value.actual === undefined ||
     value.actual === null ||
-    typeof value.actual === "string") &&
+    isFiniteDecimalString(value.actual)) &&
   (value.difference === undefined ||
     value.difference === null ||
-    typeof value.difference === "string") &&
+    isFiniteDecimalString(value.difference)) &&
   isStringArray(value.missing_fields);
 
 const isValidationSummary = (value: unknown): boolean =>
