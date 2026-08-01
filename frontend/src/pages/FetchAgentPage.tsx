@@ -1,10 +1,15 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowLeft, LockKeyhole, Send, Sparkles } from "lucide-react";
+import { ArrowLeft, Bot, LockKeyhole, Sparkles, UserRound } from "lucide-react";
 
+import { ChatComposer } from "../features/fetch-agent/components/ChatComposer";
+import { ExecutionTimeline } from "../features/fetch-agent/components/ExecutionTimeline";
 import { JsonInputPanel } from "../features/fetch-agent/components/JsonInputPanel";
+import { ResultPanel } from "../features/fetch-agent/components/ResultPanel";
+import { RunMetrics } from "../features/fetch-agent/components/RunMetrics";
 import { SkillDrawer } from "../features/fetch-agent/components/SkillDrawer";
 import { ThinkingSelector } from "../features/fetch-agent/components/ThinkingSelector";
+import { useFetchRun } from "../features/fetch-agent/hooks/useFetchRun";
 import { fetchHealthStatus } from "../features/fetch-agent/services/fetchAgentApi";
 import type { HealthStatus, ThinkingLevel } from "../features/fetch-agent/types";
 import "../styles/fetch-agent.css";
@@ -17,11 +22,22 @@ type HealthState =
 const isAbortError = (error: unknown): boolean =>
   error instanceof DOMException && error.name === "AbortError";
 
+const isValidDocumentJson = (value: string): boolean => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" && parsed !== null;
+  } catch {
+    return false;
+  }
+};
+
 export const FetchAgentPage = () => {
   const [jsonInput, setJsonInput] = useState("[]");
   const [thinking, setThinking] = useState<ThinkingLevel>("medium");
+  const [message, setMessage] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [healthState, setHealthState] = useState<HealthState>({ kind: "loading" });
+  const fetchRun = useFetchRun();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -42,6 +58,31 @@ export const FetchAgentPage = () => {
   }, []);
 
   const modelName = healthState.kind === "online" ? healthState.health.model : "模型信息待服务确认";
+  const running = fetchRun.status === "running";
+  const serviceReady =
+    healthState.kind === "online" && healthState.health.model_configured;
+  const canSend =
+    serviceReady &&
+    !running &&
+    message.trim().length > 0 &&
+    isValidDocumentJson(jsonInput);
+
+  const sendMessage = () => {
+    if (!canSend) {
+      return;
+    }
+    const outgoing = message;
+    setMessage("");
+    void fetchRun.start({
+      message: outgoing,
+      documentText: jsonInput,
+      thinkingLevel: thinking,
+    }).then((accepted) => {
+      if (!accepted) {
+        setMessage((current) => current || outgoing);
+      }
+    });
+  };
 
   return (
     <main className="fetch-agent-page">
@@ -88,28 +129,80 @@ export const FetchAgentPage = () => {
 
       <div className="fetch-agent-layout">
         <aside className="fetch-agent-controls" aria-label="测试 JSON 与 Thinking 设置">
-          <JsonInputPanel value={jsonInput} onChange={setJsonInput} />
-          <ThinkingSelector value={thinking} onChange={setThinking} />
+          <JsonInputPanel value={jsonInput} onChange={setJsonInput} disabled={running} />
+          <ThinkingSelector value={thinking} onChange={setThinking} disabled={running} />
         </aside>
 
         <section className="fetch-agent-chat" aria-label="取数对话区">
-          <div className="fetch-agent-chat__empty">
-            <span aria-hidden="true"><Sparkles size={22} /></span>
-            <h2>准备开始取数对话</h2>
-            <p>运行过程与结构化结果将在下一步接入。当前可先检查测试 JSON、Thinking 和只读 Skill。</p>
+          <div className="fetch-agent-chat__body">
+            {fetchRun.messages.length === 0 && fetchRun.status === "idle" && (
+              <div className="fetch-agent-chat__empty">
+                <span aria-hidden="true"><Sparkles size={22} /></span>
+                <h2>准备开始取数对话</h2>
+                <p>输入业务问题后，系统会依次完成意图识别、Skill 加载、结构化提取和输出校验。</p>
+              </div>
+            )}
+
+            {fetchRun.messages.length > 0 && (
+              <div className="fetch-chat-history" aria-label="对话历史">
+                {fetchRun.messages.map((chatMessage) => (
+                  <article
+                    key={chatMessage.id}
+                    className={`fetch-chat-message fetch-chat-message--${chatMessage.role}`}
+                  >
+                    <span aria-hidden="true">
+                      {chatMessage.role === "user" ? <UserRound size={16} /> : <Bot size={16} />}
+                    </span>
+                    <div>
+                      <small>{chatMessage.role === "user" ? "你" : "取数 Agent"}</small>
+                      <p>{chatMessage.content}</p>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+
+            {fetchRun.status !== "idle" && (
+              <ExecutionTimeline
+                process={fetchRun.process}
+                status={fetchRun.status}
+                metrics={fetchRun.metrics}
+                error={fetchRun.error}
+              />
+            )}
+
+            {fetchRun.error && (
+              <p className="fetch-run-feedback" role="alert">
+                {fetchRun.error.message}
+              </p>
+            )}
+
+            {fetchRun.result && <ResultPanel result={fetchRun.result} />}
+            {(fetchRun.metrics.runId || fetchRun.metrics.usage) && (
+              <RunMetrics
+                model={fetchRun.model}
+                requestedThinking={fetchRun.requestedThinking}
+                effectiveThinking={fetchRun.effectiveThinking}
+                metrics={fetchRun.metrics}
+              />
+            )}
+
+            {!serviceReady && healthState.kind !== "loading" && (
+              <p className="fetch-agent-readiness" role="status">
+                {healthState.kind === "offline"
+                  ? "当前无法连接取数服务，请稍后再试。"
+                  : "当前模型尚未配置，配置完成后即可发起运行。"}
+              </p>
+            )}
           </div>
-          <div className="fetch-agent-composer" aria-label="消息输入容器">
-            <textarea
-              aria-label="消息输入（下一步接入）"
-              placeholder="下一步接入消息发送"
-              disabled
-              rows={3}
-            />
-            <button type="button" disabled aria-label="发送（下一步接入）">
-              <Send size={18} aria-hidden="true" />
-              发送
-            </button>
-          </div>
+          <ChatComposer
+            value={message}
+            onChange={setMessage}
+            onSend={sendMessage}
+            onCancel={fetchRun.cancel}
+            canSend={canSend}
+            running={running}
+          />
         </section>
       </div>
 
