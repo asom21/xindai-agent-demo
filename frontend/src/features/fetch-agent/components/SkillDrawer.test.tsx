@@ -35,6 +35,7 @@ const DrawerHarness = () => {
   return (
     <>
       <button type="button" onClick={() => setOpen(true)}>查看 Skill</button>
+      <button type="button">Thinking 中</button>
       <SkillDrawer open={open} onClose={() => setOpen(false)} />
     </>
   );
@@ -45,6 +46,56 @@ afterEach(() => {
 });
 
 describe("SkillDrawer", () => {
+  it("traps Tab and Shift+Tab on the close button while loading", async () => {
+    const user = userEvent.setup();
+    loadSkills.mockImplementation(() => new Promise(() => undefined));
+    render(<DrawerHarness />);
+    await user.click(screen.getByRole("button", { name: "查看 Skill" }));
+
+    const close = await screen.findByRole("button", { name: "关闭 Skill 面板" });
+    await waitFor(() => expect(close).toHaveFocus());
+    await user.tab();
+    expect(close).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(close).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Thinking 中" })).not.toHaveFocus();
+  });
+
+  it("keeps ready-state focus inside a dialog with only the close action", async () => {
+    const user = userEvent.setup();
+    loadSkills.mockResolvedValue(catalog);
+    render(<DrawerHarness />);
+    await user.click(screen.getByRole("button", { name: "查看 Skill" }));
+
+    await screen.findAllByTestId("skill-item");
+    const close = screen.getByRole("button", { name: "关闭 Skill 面板" });
+    await waitFor(() => expect(close).toHaveFocus());
+    await user.tab();
+    expect(close).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(close).toHaveFocus();
+  });
+
+  it("cycles focus between close and retry in the error state", async () => {
+    const user = userEvent.setup();
+    loadSkills.mockRejectedValue(new Error("load failed"));
+    render(<DrawerHarness />);
+    await user.click(screen.getByRole("button", { name: "查看 Skill" }));
+
+    const retry = await screen.findByRole("button", { name: "重试" });
+    const close = screen.getByRole("button", { name: "关闭 Skill 面板" });
+    await waitFor(() => expect(close).toHaveFocus());
+    await user.tab();
+    expect(retry).toHaveFocus();
+    await user.tab();
+    expect(close).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(retry).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(close).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Thinking 中" })).not.toHaveFocus();
+  });
+
   it("loads and renders six read-only metadata items with truncated hashes", async () => {
     loadSkills.mockResolvedValue(catalog);
     render(<SkillDrawer open onClose={vi.fn()} />);
@@ -103,7 +154,10 @@ describe("SkillDrawer", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(opener).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Thinking 中" })).toHaveFocus();
 
+    opener.focus();
     await user.click(opener);
     const overlay = (await screen.findByRole("dialog")).parentElement;
     expect(overlay).not.toBeNull();
@@ -115,11 +169,14 @@ describe("SkillDrawer", () => {
 
   it("aborts an in-flight request on unmount", async () => {
     loadSkills.mockImplementation(() => new Promise(() => undefined));
+    const removeListener = vi.spyOn(document, "removeEventListener");
     const view = render(<SkillDrawer open onClose={vi.fn()} />);
     await waitFor(() => expect(loadSkills).toHaveBeenCalled());
     const signal = loadSkills.mock.calls[0]?.[0];
     view.unmount();
 
     expect(signal?.aborted).toBe(true);
+    expect(removeListener).toHaveBeenCalledWith("keydown", expect.any(Function), true);
+    removeListener.mockRestore();
   });
 });

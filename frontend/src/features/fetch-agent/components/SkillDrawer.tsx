@@ -19,6 +19,15 @@ const ROLE_LABELS = {
   business: "业务处理",
 } as const;
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
 const isAbortError = (error: unknown): boolean =>
   error instanceof DOMException && error.name === "AbortError";
 
@@ -26,6 +35,7 @@ export const SkillDrawer = ({ open, onClose }: SkillDrawerProps) => {
   const [state, setState] = useState<CatalogState>({ kind: "loading" });
   const activeRequest = useRef<{ id: number; controller: AbortController } | null>(null);
   const requestId = useRef(0);
+  const dialog = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
@@ -84,10 +94,41 @@ export const SkillDrawer = ({ open, onClose }: SkillDrawerProps) => {
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key !== "Tab" || !dialog.current) {
+        return;
+      }
+      const focusable = Array.from(
+        dialog.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter((element) => {
+        const style = window.getComputedStyle(element);
+        return (
+          !element.hidden &&
+          !element.closest('[hidden], [aria-hidden="true"]') &&
+          element.getAttribute("aria-disabled") !== "true" &&
+          style.display !== "none" &&
+          style.visibility !== "hidden"
+        );
+      });
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (!first || !last) {
+        event.preventDefault();
+        dialog.current.focus();
+        return;
+      }
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !dialog.current.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !dialog.current.contains(active))) {
+        event.preventDefault();
+        first.focus();
       }
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [onClose, open]);
 
   if (!open) {
@@ -97,10 +138,12 @@ export const SkillDrawer = ({ open, onClose }: SkillDrawerProps) => {
   return (
     <div className="skill-drawer-overlay" onClick={onClose}>
       <aside
+        ref={dialog}
         className="skill-drawer"
         role="dialog"
         aria-modal="true"
         aria-labelledby="skill-drawer-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="skill-drawer__header">

@@ -269,23 +269,61 @@ const isFiniteJsonValue = (
   if (typeof value !== "object") {
     return false;
   }
-  if (ancestors.has(value)) {
+  let added = false;
+  try {
+    if (ancestors.has(value)) {
+      return false;
+    }
+    ancestors.add(value);
+    added = true;
+
+    if (Array.isArray(value)) {
+      if (Object.getPrototypeOf(value) !== Array.prototype) {
+        return false;
+      }
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== value.length + 1 || !keys.includes("length")) {
+        return false;
+      }
+      for (let index = 0; index < value.length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+        if (
+          !descriptor ||
+          descriptor.enumerable !== true ||
+          !("value" in descriptor) ||
+          !isFiniteJsonValue(descriptor.value, ancestors)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (Object.getPrototypeOf(value) !== Object.prototype) {
+      return false;
+    }
+    for (const key of Reflect.ownKeys(value)) {
+      if (typeof key !== "string") {
+        return false;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (
+        !descriptor ||
+        descriptor.enumerable !== true ||
+        !("value" in descriptor) ||
+        !isFiniteJsonValue(descriptor.value, ancestors)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
     return false;
+  } finally {
+    if (added) {
+      ancestors.delete(value);
+    }
   }
-  if (
-    Array.isArray(value)
-      ? Object.keys(value).length !== value.length
-      : Object.getPrototypeOf(value) !== Object.prototype &&
-        Object.getPrototypeOf(value) !== null
-  ) {
-    return false;
-  }
-  ancestors.add(value);
-  const valid = Array.isArray(value)
-    ? value.every((item) => isFiniteJsonValue(item, ancestors))
-    : Object.values(value).every((item) => isFiniteJsonValue(item, ancestors));
-  ancestors.delete(value);
-  return valid;
 };
 
 const invalidResponse = (status: number): never => {

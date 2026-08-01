@@ -383,7 +383,7 @@ textarea:disabled {
 .fetch-agent-header__back:focus-visible,
 button:focus-visible,
 textarea:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--color-primary) 32%, transparent);
+  outline: 3px solid var(--color-primary);
   outline-offset: 3px;
 }
 

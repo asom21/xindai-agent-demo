@@ -31,6 +31,44 @@ const skillCatalog = {
   })),
 };
 
+const holeWithExtraKey = new Array(1);
+Object.defineProperty(holeWithExtraKey, "extra", {
+  value: 1,
+  enumerable: true,
+});
+
+const customPrototypeArray = [1];
+Object.setPrototypeOf(customPrototypeArray, Object.create(Array.prototype));
+
+const nullPrototypeArray = [1];
+Object.setPrototypeOf(nullPrototypeArray, null);
+
+const nullPrototypeObject = Object.assign(Object.create(null), { value: 1 });
+
+const arrayWithSymbol = [1];
+Object.defineProperty(arrayWithSymbol, Symbol("secret-symbol"), {
+  value: 2,
+  enumerable: true,
+});
+
+const arrayWithNonEnumerableIndex = new Array(1);
+Object.defineProperty(arrayWithNonEnumerableIndex, "0", {
+  value: 1,
+  enumerable: false,
+});
+
+const throwingObject = new Proxy(
+  {},
+  {
+    ownKeys() {
+      throw new Error("secret-proxy-payload");
+    },
+  },
+);
+
+const revokedArray = Proxy.revocable([1], {});
+revokedArray.revoke();
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -59,6 +97,14 @@ describe("fetch Agent read-only API helpers", () => {
     ["unknown value", [{ value: undefined }]],
     ["non-plain object", { created_at: new Date("2026-08-01T00:00:00Z") }],
     ["sparse array", new Array(1)],
+    ["hole plus extra enumerable key", holeWithExtraKey],
+    ["custom array prototype", customPrototypeArray],
+    ["null array prototype", nullPrototypeArray],
+    ["null object prototype", nullPrototypeObject],
+    ["extra symbol key", arrayWithSymbol],
+    ["non-enumerable array index", arrayWithNonEnumerableIndex],
+    ["throwing object reflection", throwingObject],
+    ["revoked array proxy", revokedArray.proxy],
   ])("rejects malformed example %s without retaining its payload", async (_name, payload) => {
     const response = jsonResponse({});
     vi.spyOn(response, "json").mockResolvedValue(payload);

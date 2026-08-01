@@ -1,5 +1,8 @@
+/// <reference types="node" />
+
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +14,15 @@ import {
   openFetchRun,
 } from "../features/fetch-agent/services/fetchAgentApi";
 import { FetchAgentPage } from "./FetchAgentPage";
+
+const fetchAgentStyles = readFileSync(
+  "src/styles/fetch-agent.css",
+  "utf8",
+);
+const tokens = readFileSync(
+  "src/styles/tokens.css",
+  "utf8",
+);
 
 vi.mock("../features/fetch-agent/services/fetchAgentApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../features/fetch-agent/services/fetchAgentApi")>()),
@@ -34,11 +46,51 @@ const onlineHealth = {
 
 const renderPage = () => render(<MemoryRouter><FetchAgentPage /></MemoryRouter>);
 
+const colorToken = (name: string): string => {
+  const match = new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`).exec(tokens);
+  if (!match) {
+    throw new Error(`Missing color token: ${name}`);
+  }
+  return match[1];
+};
+
+const luminance = (hex: string): number => {
+  const channels = [1, 3, 5].map((offset) => {
+    const channel = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045
+      ? channel / 12.92
+      : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+};
+
+const contrast = (first: string, second: string): number => {
+  const lighter = Math.max(luminance(first), luminance(second));
+  const darker = Math.min(luminance(first), luminance(second));
+  return (lighter + 0.05) / (darker + 0.05);
+};
+
 afterEach(() => {
   vi.clearAllMocks();
 });
 
 describe("FetchAgentPage", () => {
+  it("uses an opaque focus indicator token with at least 3:1 surface contrast", () => {
+    const focusBlocks = fetchAgentStyles
+      .split("}")
+      .filter((rule) => rule.includes(":focus-visible"))
+      .map((rule) => rule.slice(rule.lastIndexOf("{") + 1));
+    expect(focusBlocks.length).toBeGreaterThan(0);
+    for (const block of focusBlocks) {
+      expect(block).toMatch(/outline:\s*3px solid var\(--color-primary\)/);
+      expect(block).not.toMatch(/transparent|color-mix|opacity/i);
+    }
+
+    const primary = colorToken("color-primary");
+    expect(contrast(primary, colorToken("color-surface"))).toBeGreaterThanOrEqual(3);
+    expect(contrast(primary, colorToken("color-background"))).toBeGreaterThanOrEqual(3);
+  });
+
   it("renders the fetch workspace skeleton with read-only model and disabled next-step chat", async () => {
     health.mockResolvedValue(onlineHealth);
     renderPage();
