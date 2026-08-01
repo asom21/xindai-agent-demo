@@ -68,18 +68,25 @@ const ZERO_USAGE: UsageSnapshot = {
 export const isPublicRunEventType = (value: string): value is RunEventType =>
   PUBLIC_EVENT_TYPES.has(value as RunEventType);
 
-export const parseSseFrames = (input: string): ParsedSseFrames => {
+export const parseSseFrames = (
+  input: string,
+  maxEvents = Number.POSITIVE_INFINITY,
+): ParsedSseFrames => {
   const hasTrailingCarriageReturn = input.endsWith("\r");
   const completeInput = hasTrailingCarriageReturn ? input.slice(0, -1) : input;
   const normalized = completeInput
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n");
-  const frames = normalized.split("\n\n");
-  const buffer =
-    (frames.pop() ?? "") + (hasTrailingCarriageReturn ? "\r" : "");
   const events: SseFrame[] = [];
+  let frameStart = 0;
 
-  for (const frame of frames) {
+  while (true) {
+    const frameEnd = normalized.indexOf("\n\n", frameStart);
+    if (frameEnd === -1) {
+      break;
+    }
+    const frame = normalized.slice(frameStart, frameEnd);
+    frameStart = frameEnd + 2;
     let id: string | undefined;
     let type: string | undefined;
     const dataLines: string[] = [];
@@ -115,9 +122,16 @@ export const parseSseFrames = (input: string): ParsedSseFrames => {
         "事件流数据不是有效的 JSON",
       );
     }
+    if (events.length >= maxEvents) {
+      break;
+    }
   }
 
-  return { events, buffer };
+  return {
+    events,
+    buffer:
+      normalized.slice(frameStart) + (hasTrailingCarriageReturn ? "\r" : ""),
+  };
 };
 
 export type FetchRunUiStatus = "idle" | "running" | "success" | "failed";
@@ -229,6 +243,13 @@ export const consumeRunEvent = (
   if (state.events.some((current) => current.event_id === event.event_id)) {
     return state;
   }
+  const activeRunId = state.runId ?? state.events[0]?.run_id;
+  if (activeRunId !== undefined && event.run_id !== activeRunId) {
+    return state;
+  }
+  if (state.status === "success" || state.status === "failed") {
+    return state;
+  }
 
   const next: FetchRunState = {
     ...state,
@@ -247,6 +268,7 @@ export const consumeRunEvent = (
         ]
       : state.process,
     metrics: { ...state.metrics },
+    runId: activeRunId ?? event.run_id,
   };
 
   if (

@@ -39,6 +39,20 @@ const isAbortError = (value: unknown): boolean =>
   (value instanceof DOMException && value.name === "AbortError") ||
   (isRecord(value) && value.name === "AbortError");
 
+export const responseMimeType = (response: Response): string =>
+  (response.headers.get("Content-Type") ?? "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+
+export const cancelResponseBody = async (response: Response): Promise<void> => {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Body cleanup is best-effort and must not replace the public error.
+  }
+};
+
 const parsePublicError = (value: unknown): PublicError | null => {
   if (
     !isRecord(value) ||
@@ -71,8 +85,7 @@ const parsePublicError = (value: unknown): PublicError | null => {
 export const apiErrorFromResponse = async (
   response: Response,
 ): Promise<ApiError> => {
-  const contentType = response.headers.get("Content-Type")?.toLowerCase() ?? "";
-  if (contentType.includes("application/json")) {
+  if (responseMimeType(response) === "application/json") {
     try {
       const payload: unknown = await response.json();
       const publicError = isRecord(payload)
@@ -92,6 +105,8 @@ export const apiErrorFromResponse = async (
       }
       // Fall through to a stable error without retaining the response body.
     }
+  } else {
+    await cancelResponseBody(response);
   }
   return new ApiError("http_error", "请求失败", response.status);
 };

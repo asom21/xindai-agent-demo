@@ -1,4 +1,10 @@
-import { API_BASE_URL, ApiError, apiErrorFromResponse } from "../../../api/http";
+import {
+  API_BASE_URL,
+  ApiError,
+  apiErrorFromResponse,
+  cancelResponseBody,
+  responseMimeType,
+} from "../../../api/http";
 import type {
   FetchRunRequest,
   PublicEventData,
@@ -176,6 +182,15 @@ const ACTIVE_STAGES = new Set<RunStageName>([
   "extraction",
   "validation",
 ]);
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+const SKILL_CAPABILITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PUBLIC_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/;
+const AMOUNT_FIELD_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
+const ROW_NUMBER_PATTERN = /^(|[0-9]{4,})$/;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -185,8 +200,86 @@ const hasOnlyKeys = (
   allowed: ReadonlySet<string>,
 ): boolean => Object.keys(value).every((key) => allowed.has(key));
 
-const isNullableString = (value: unknown): boolean =>
-  value === undefined || value === null || typeof value === "string";
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+
+const isPatternString = (value: unknown, pattern: RegExp): value is string =>
+  typeof value === "string" && pattern.test(value);
+
+const isBoundedString = (
+  value: unknown,
+  minLength: number,
+  maxLength: number,
+  pattern?: RegExp,
+): value is string => {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const codePointLength = Array.from(value).length;
+  return (
+    codePointLength >= minLength &&
+    codePointLength <= maxLength &&
+    (pattern === undefined || pattern.test(value))
+  );
+};
+
+const isUuid = (value: unknown): value is string =>
+  typeof value === "string" && UUID_PATTERN.test(value);
+
+const isTimezoneAwareIsoTimestamp = (value: unknown): value is string => {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const match = ISO_TIMESTAMP_PATTERN.exec(value);
+  if (!match) {
+    return false;
+  }
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, zone] =
+    match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  const calendarValue = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    calendarValue.getUTCFullYear() !== year ||
+    calendarValue.getUTCMonth() !== month - 1 ||
+    calendarValue.getUTCDate() !== day ||
+    calendarValue.getUTCHours() !== hour ||
+    calendarValue.getUTCMinutes() !== minute ||
+    calendarValue.getUTCSeconds() !== second
+  ) {
+    return false;
+  }
+  if (zone !== "Z") {
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const isNullableUuid = (value: unknown): boolean =>
+  value === undefined || value === null || isUuid(value);
+
+const isNullableBoundedString = (
+  value: unknown,
+  minLength: number,
+  maxLength: number,
+  pattern: RegExp,
+): boolean =>
+  value === undefined ||
+  value === null ||
+  isBoundedString(value, minLength, maxLength, pattern);
+
+const isNullableNonNegativeInteger = (value: unknown): boolean =>
+  value === undefined ||
+  value === null ||
+  (typeof value === "number" && Number.isInteger(value) && value >= 0);
 
 const isNullableNonNegativeNumber = (value: unknown): boolean =>
   value === undefined ||
@@ -212,8 +305,7 @@ const isBoundingBox = (value: unknown): boolean =>
 const isSourceField = (value: unknown): boolean =>
   isRecord(value) &&
   hasOnlyKeys(value, SOURCE_FIELD_KEYS) &&
-  typeof value.name === "string" &&
-  value.name.length > 0 &&
+  isBoundedString(value.name, 1, 200) &&
   isConfidence(value.confidence) &&
   (value.value === undefined || value.value === null || typeof value.value === "string") &&
   (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
@@ -221,9 +313,10 @@ const isSourceField = (value: unknown): boolean =>
 const isAmountField = (value: unknown): boolean =>
   isRecord(value) &&
   hasOnlyKeys(value, AMOUNT_FIELD_KEYS) &&
-  typeof value.field_id === "string" &&
-  typeof value.label === "string" &&
+  isPatternString(value.field_id, AMOUNT_FIELD_ID_PATTERN) &&
+  isBoundedString(value.label, 1, 200) &&
   typeof value.row_no === "string" &&
+  ROW_NUMBER_PATTERN.test(value.row_no) &&
   typeof value.section === "string" &&
   STATEMENT_SECTIONS.has(value.section) &&
   typeof value.calculation_role === "string" &&
@@ -233,16 +326,23 @@ const isAmountField = (value: unknown): boolean =>
   isConfidence(value.confidence) &&
   (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
 
-const isStatementPeriod = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, new Set(["report_year", "report_date", "fields"])) &&
-  typeof value.report_year === "string" &&
-  /^[0-9]{4}$/.test(value.report_year) &&
-  (value.report_date === undefined ||
-    value.report_date === null ||
-    typeof value.report_date === "string") &&
-  Array.isArray(value.fields) &&
-  value.fields.every(isAmountField);
+const isStatementPeriod = (value: unknown): boolean => {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, new Set(["report_year", "report_date", "fields"])) ||
+    typeof value.report_year !== "string" ||
+    !/^[0-9]{4}$/.test(value.report_year) ||
+    (value.report_date !== undefined &&
+      value.report_date !== null &&
+      typeof value.report_date !== "string") ||
+    !Array.isArray(value.fields) ||
+    !value.fields.every(isAmountField)
+  ) {
+    return false;
+  }
+  const fieldIds = value.fields.map((field) => field.field_id);
+  return new Set(fieldIds).size === fieldIds.length;
+};
 
 const isValidationCheck = (value: unknown): boolean =>
   isRecord(value) &&
@@ -250,8 +350,7 @@ const isValidationCheck = (value: unknown): boolean =>
     value,
     new Set(["name", "status", "expected", "actual", "difference", "missing_fields"]),
   ) &&
-  typeof value.name === "string" &&
-  value.name.length > 0 &&
+  isBoundedString(value.name, 1, 200) &&
   (value.status === "passed" ||
     value.status === "failed" ||
     value.status === "skipped") &&
@@ -290,8 +389,7 @@ const isIntentResult = (value: unknown): boolean =>
   Number.isFinite(value.confidence) &&
   value.confidence >= 0 &&
   value.confidence <= 1 &&
-  typeof value.reason_summary === "string" &&
-  value.reason_summary.length > 0 &&
+  isBoundedString(value.reason_summary, 1, 300) &&
   (value.document_type === "other" || value.tags.length === 0);
 
 const hasValidOptionalResultFields = (value: Record<string, unknown>): boolean =>
@@ -336,10 +434,8 @@ const isUsageSnapshot = (value: unknown): value is UsageSnapshot =>
 const isPublicError = (value: unknown): value is PublicError =>
   isRecord(value) &&
   hasOnlyKeys(value, new Set(["code", "message", "stage"])) &&
-  typeof value.code === "string" &&
-  value.code.length > 0 &&
-  typeof value.message === "string" &&
-  value.message.length > 0 &&
+  isBoundedString(value.code, 1, 100, PUBLIC_ERROR_CODE_PATTERN) &&
+  isBoundedString(value.message, 1, 500) &&
   (value.stage === undefined ||
     value.stage === null ||
     (typeof value.stage === "string" &&
@@ -408,12 +504,22 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
     return false;
   }
   if (
-    !isNullableString(value.conversation_id) ||
-    !isNullableString(value.model) ||
-    !isNullableString(value.skill_id) ||
-    !isNullableString(value.capability_id) ||
-    !isNullableNonNegativeNumber(value.model_request_count) ||
-    !isNullableNonNegativeNumber(value.run_count) ||
+    !isNullableUuid(value.conversation_id) ||
+    !isNullableBoundedString(value.model, 1, 200, MODEL_PATTERN) ||
+    !isNullableBoundedString(
+      value.skill_id,
+      1,
+      200,
+      SKILL_CAPABILITY_PATTERN,
+    ) ||
+    !isNullableBoundedString(
+      value.capability_id,
+      1,
+      200,
+      SKILL_CAPABILITY_PATTERN,
+    ) ||
+    !isNullableNonNegativeInteger(value.model_request_count) ||
+    !isNullableNonNegativeInteger(value.run_count) ||
     !isNullableNonNegativeNumber(value.duration_ms)
   ) {
     return false;
@@ -527,19 +633,14 @@ export const normalizeRunEventEnvelope = (frame: SseFrame): RunEvent | null => {
     return invalidRunEvent();
   }
   const data = frame.data;
-  const requiredStrings = [
-    data.event_id,
-    data.run_id,
-    data.timestamp,
-    data.event_type,
-    data.stage,
-    data.status,
-    data.message,
-  ];
   if (
-    requiredStrings.some(
-      (value) => typeof value !== "string" || value.length === 0,
-    )
+    !isUuid(data.event_id) ||
+    !isUuid(data.run_id) ||
+    !isTimezoneAwareIsoTimestamp(data.timestamp) ||
+    !isNonEmptyString(data.event_type) ||
+    !isNonEmptyString(data.stage) ||
+    !isNonEmptyString(data.status) ||
+    !isBoundedString(data.message, 1, 500)
   ) {
     return invalidRunEvent();
   }
@@ -603,8 +704,8 @@ export const openFetchRun = async (
     throw await apiErrorFromResponse(response);
   }
 
-  const contentType = response.headers.get("Content-Type")?.toLowerCase() ?? "";
-  if (!contentType.includes("text/event-stream")) {
+  if (responseMimeType(response) !== "text/event-stream") {
+    await cancelResponseBody(response);
     throw new ApiError(
       "invalid_content_type",
       "响应不是事件流",
@@ -622,23 +723,35 @@ export const openFetchRun = async (
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let receivedTerminal = false;
 
   const consumeChunk = (chunk: string): void => {
-    if (!chunk) {
+    if (!chunk || receivedTerminal) {
       return;
     }
-    const parsed = parseSseFrames(buffer + chunk);
-    buffer = parsed.buffer;
-    for (const frame of parsed.events) {
+    buffer += chunk;
+    while (!receivedTerminal) {
+      const parsed = parseSseFrames(buffer, 1);
+      buffer = parsed.buffer;
+      const frame = parsed.events[0];
+      if (!frame) {
+        break;
+      }
       const event = normalizeRunEventEnvelope(frame);
       if (event) {
         onEvent(event);
+        if (
+          event.event_type === "run.completed" ||
+          event.event_type === "run.failed"
+        ) {
+          receivedTerminal = true;
+        }
       }
     }
   };
 
   try {
-    while (true) {
+    while (!receivedTerminal) {
       const { done, value } = await reader.read();
       if (done) {
         consumeChunk(decoder.decode());
@@ -646,7 +759,17 @@ export const openFetchRun = async (
       }
       consumeChunk(decoder.decode(value, { stream: true }));
     }
-    // An unterminated final frame remains in buffer and is intentionally ignored.
+    if (!receivedTerminal) {
+      throw new StreamProtocolError(
+        "incomplete_event_stream",
+        "事件流在运行结束前意外中断",
+      );
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      // Terminal delivery succeeded; cleanup failure must not replace it.
+    }
   } catch (error) {
     try {
       await reader.cancel();

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type {
   AmountField,
+  FinancialStatementResult,
   RunEvent,
   SourceField,
   StatementPeriod,
@@ -18,6 +19,21 @@ import { normalizeRunEventEnvelope } from "./fetchAgentApi";
 
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
+const GENERATED_EVENT_IDS = new Map<string, string>();
+
+const eventIdFor = (seed: string): string => {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seed)) {
+    return seed;
+  }
+  const existing = GENERATED_EVENT_IDS.get(seed);
+  if (existing) {
+    return existing;
+  }
+  const suffix = (GENERATED_EVENT_IDS.size + 1).toString(16).padStart(12, "0");
+  const generated = `00000000-0000-4000-8000-${suffix}`;
+  GENERATED_EVENT_IDS.set(seed, generated);
+  return generated;
+};
 
 const emptyUsage = (): UsageSnapshot => ({
   requests: 0,
@@ -34,7 +50,7 @@ const runEvent = (
   eventType: RunEvent["event_type"],
   overrides: Partial<RunEvent> = {},
 ): RunEvent => ({
-  event_id: eventId,
+  event_id: eventIdFor(eventId),
   run_id: RUN_ID,
   timestamp: "2026-08-01T08:00:00Z",
   event_type: eventType,
@@ -52,6 +68,49 @@ const validOtherResult = () => ({
   summary: "材料摘要",
   sections: [],
 });
+
+const validAmountField = (): AmountField => ({
+  field_id: "cash",
+  label: "货币资金",
+  row_no: "0001",
+  section: "current_assets",
+  calculation_role: "component",
+  sign: 1,
+  confidence: 90,
+});
+
+const validFinancialResult = (): FinancialStatementResult => ({
+  result_kind: "financial_statement",
+  status: "success",
+  document_type: "Balance_Sheet",
+  report_info: [{ name: "企业名称", confidence: 99 }],
+  periods: [
+    {
+      report_year: "2025",
+      fields: [validAmountField()],
+    },
+  ],
+  confidence_score: 90,
+});
+
+const completedWithResult = (
+  seed: string,
+  result: FinancialStatementResult,
+): RunEvent =>
+  runEvent(seed, "run.completed", {
+    stage: "run",
+    status: "completed",
+    usage_delta: emptyUsage(),
+    data: {
+      conversation_id: CONVERSATION_ID,
+      model: "deepseek-chat",
+      requested_thinking: "medium",
+      model_request_count: 2,
+      run_count: 2,
+      duration_ms: 10,
+      result,
+    },
+  });
 
 const validKnownEvents = (): RunEvent[] => [
   runEvent("contract-run-started", "run.started", {
@@ -214,7 +273,7 @@ describe("normalizeRunEventEnvelope", () => {
 
     expect(
       normalizeRunEventEnvelope({
-        id: "event-1",
+        id: event.event_id,
         type: "stage.started",
         data: event,
       }),
@@ -453,8 +512,18 @@ describe("normalizeRunEventEnvelope", () => {
         }),
       },
     },
-  ])("raises a safe client protocol error for $name", ({ envelope }) => {
-    expect(() => normalizeRunEventEnvelope(envelope)).toThrowError(
+  ])("raises a safe client protocol error for $name", ({ name, envelope }) => {
+    const eventData = envelope.data;
+    const alignedEnvelope =
+      name !== "id mismatch" &&
+      typeof eventData === "object" &&
+      eventData !== null &&
+      "event_id" in eventData &&
+      typeof eventData.event_id === "string"
+        ? { ...envelope, id: eventData.event_id }
+        : envelope;
+
+    expect(() => normalizeRunEventEnvelope(alignedEnvelope)).toThrowError(
       expect.objectContaining<Partial<StreamProtocolError>>({
         code: "invalid_run_event",
         message: "事件流中的运行事件不一致或不完整",
@@ -473,7 +542,7 @@ describe("normalizeRunEventEnvelope", () => {
 
     expect(
       normalizeRunEventEnvelope({
-        id: "event-new",
+        id: unknownEvent.event_id,
         type: "backend.extended",
         data: unknownEvent,
       }),
@@ -750,6 +819,176 @@ describe("normalizeRunEventEnvelope", () => {
 
     expect({ sourceField, period, check }).not.toHaveProperty("sourceField.value");
   });
+
+  it.each([
+    {
+      name: "event_id is not a UUID",
+      event: {
+        ...validKnownEvents()[0],
+        event_id: "not-a-uuid",
+      },
+      frameId: "not-a-uuid",
+    },
+    {
+      name: "run_id is not a UUID",
+      event: { ...validKnownEvents()[0], run_id: "also-not-a-uuid" },
+    },
+    {
+      name: "timestamp is not timezone-aware ISO datetime",
+      event: { ...validKnownEvents()[0], timestamp: "yesterday" },
+    },
+    {
+      name: "event message exceeds 500 characters",
+      event: { ...validKnownEvents()[0], message: "x".repeat(501) },
+    },
+    {
+      name: "conversation_id is not a UUID",
+      event: {
+        ...validKnownEvents()[0],
+        data: { ...validKnownEvents()[0].data, conversation_id: "bad conversation" },
+      },
+    },
+    {
+      name: "model contains spaces",
+      event: {
+        ...validKnownEvents()[0],
+        data: { ...validKnownEvents()[0].data, model: "bad model" },
+      },
+    },
+    {
+      name: "skill_id contains spaces",
+      event: {
+        ...validKnownEvents()[3],
+        data: { skill_id: "bad skill" },
+      },
+    },
+    {
+      name: "capability_id contains spaces",
+      event: {
+        ...validKnownEvents()[4],
+        data: { capability_id: "bad capability" },
+      },
+    },
+    {
+      name: "model_request_count is fractional",
+      event: {
+        ...validKnownEvents()[5],
+        data: { model_request_count: 1.5 },
+      },
+    },
+    {
+      name: "PublicError code violates pattern",
+      event: {
+        ...validKnownEvents()[9],
+        error: { code: "Bad-Code", message: "失败", stage: "run" },
+      },
+    },
+    {
+      name: "PublicError message exceeds 500 characters",
+      event: {
+        ...validKnownEvents()[9],
+        error: { code: "internal_error", message: "x".repeat(501), stage: "run" },
+      },
+    },
+    {
+      name: "IntentResult reason_summary exceeds 300 characters",
+      event: {
+        ...validKnownEvents()[2],
+        data: {
+          intent: {
+            ...validKnownEvents()[2].data?.intent,
+            document_type: "Balance_Sheet",
+            tags: [],
+            confidence: 0.9,
+            reason_summary: "x".repeat(301),
+          },
+        },
+      },
+    },
+    {
+      name: "SourceField name exceeds 200 characters",
+      event: completedWithResult("invalid-source-name", {
+        ...validFinancialResult(),
+        report_info: [{ name: "x".repeat(201), confidence: 90 }],
+      }),
+    },
+    {
+      name: "AmountField field_id violates pattern",
+      event: completedWithResult("invalid-field-id", {
+        ...validFinancialResult(),
+        periods: [
+          {
+            report_year: "2025",
+            fields: [{ ...validAmountField(), field_id: "1bad" }],
+          },
+        ],
+      }),
+    },
+    {
+      name: "AmountField label exceeds 200 characters",
+      event: completedWithResult("invalid-field-label", {
+        ...validFinancialResult(),
+        periods: [
+          {
+            report_year: "2025",
+            fields: [{ ...validAmountField(), label: "x".repeat(201) }],
+          },
+        ],
+      }),
+    },
+    {
+      name: "AmountField row_no violates pattern",
+      event: completedWithResult("invalid-row-no", {
+        ...validFinancialResult(),
+        periods: [
+          {
+            report_year: "2025",
+            fields: [{ ...validAmountField(), row_no: "123" }],
+          },
+        ],
+      }),
+    },
+    {
+      name: "StatementPeriod contains duplicate field_id values",
+      event: completedWithResult("duplicate-field-id", {
+        ...validFinancialResult(),
+        periods: [
+          {
+            report_year: "2025",
+            fields: [validAmountField(), { ...validAmountField(), label: "现金" }],
+          },
+        ],
+      }),
+    },
+  ])("rejects Pydantic-incompatible public event: $name", ({ event, frameId }) => {
+    expect(() =>
+      normalizeRunEventEnvelope({
+        id: frameId ?? event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toThrowError(
+      expect.objectContaining<Partial<StreamProtocolError>>({
+        code: "invalid_run_event",
+        message: "事件流中的运行事件不一致或不完整",
+      }),
+    );
+  });
+
+  it("counts bounded public strings by Unicode code point like Pydantic", () => {
+    const event = {
+      ...validKnownEvents()[0],
+      message: "😀".repeat(500),
+    };
+
+    expect(
+      normalizeRunEventEnvelope({
+        id: event.event_id,
+        type: event.event_type,
+        data: event,
+      }),
+    ).toEqual(event);
+  });
 });
 
 describe("consumeRunEvent", () => {
@@ -995,5 +1234,75 @@ describe("consumeRunEvent", () => {
     );
 
     expect(failed.metrics.modelRequestCount).toBe(3);
+  });
+
+  it("freezes a successful terminal state against a later failure", () => {
+    const completed = validKnownEvents().find(
+      (event) => event.event_type === "run.completed",
+    ) as RunEvent;
+    const success = consumeRunEvent(initialRunState(), completed);
+    const laterFailure = runEvent("late-failure", "run.failed", {
+      stage: "run",
+      status: "failed",
+      error: { code: "internal_error", message: "迟到失败", stage: "run" },
+    });
+
+    expect(consumeRunEvent(success, laterFailure)).toBe(success);
+  });
+
+  it("freezes a failed terminal state against a later completion", () => {
+    const failure = runEvent("first-failure", "run.failed", {
+      stage: "run",
+      status: "failed",
+      error: { code: "internal_error", message: "执行失败", stage: "run" },
+    });
+    const failed = consumeRunEvent(initialRunState(), failure);
+    const completed = validKnownEvents().find(
+      (event) => event.event_type === "run.completed",
+    ) as RunEvent;
+
+    expect(consumeRunEvent(failed, completed)).toBe(failed);
+  });
+
+  it("binds the first accepted run and ignores foreign run events", () => {
+    const active = consumeRunEvent(
+      initialRunState(),
+      runEvent("run-a-stage", "stage.started", { stage: "intent" }),
+    );
+    const foreignRunId = "55555555-5555-4555-8555-555555555555";
+    const foreignStage = runEvent("run-b-stage", "stage.started", {
+      run_id: foreignRunId,
+      stage: "extraction",
+    });
+    const foreignTerminal = {
+      ...(validKnownEvents().find(
+        (event) => event.event_type === "run.completed",
+      ) as RunEvent),
+      event_id: eventIdFor("run-b-terminal"),
+      run_id: foreignRunId,
+    };
+
+    expect(active.runId).toBe(RUN_ID);
+    expect(consumeRunEvent(active, foreignStage)).toBe(active);
+    expect(consumeRunEvent(active, foreignTerminal)).toBe(active);
+  });
+
+  it("ignores run.started after a terminal state without clearing the result", () => {
+    const completed = validKnownEvents().find(
+      (event) => event.event_type === "run.completed",
+    ) as RunEvent;
+    const success = consumeRunEvent(initialRunState(), completed);
+    const lateStarted = validKnownEvents().find(
+      (event) => event.event_type === "run.started",
+    ) as RunEvent;
+
+    const finalState = consumeRunEvent(success, {
+      ...lateStarted,
+      event_id: eventIdFor("late-started"),
+    });
+
+    expect(finalState).toBe(success);
+    expect(finalState.status).toBe("success");
+    expect(finalState.result).toEqual(success.result);
   });
 });

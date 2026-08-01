@@ -10,6 +10,47 @@ const validRequest: FetchRunRequest = {
   document_payload: { report_year: "2025" },
   thinking_level: "medium",
 };
+const RUN_ID = "11111111-1111-4111-8111-111111111111";
+const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
+const STREAM_EVENT_ID = "33333333-3333-4333-8333-333333333333";
+const CONSUMER_EVENT_ID = "44444444-4444-4444-8444-444444444444";
+const TERMINAL_EVENT_ID = "55555555-5555-4555-8555-555555555555";
+const EXTRA_EVENT_ID = "66666666-6666-4666-8666-666666666666";
+
+const encodeEvent = (event: RunEvent): Uint8Array =>
+  new TextEncoder().encode(
+    `id: ${event.event_id}\nevent: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`,
+  );
+
+const runStartedEvent = (): RunEvent => ({
+  event_id: STREAM_EVENT_ID,
+  run_id: RUN_ID,
+  timestamp: "2026-08-01T08:00:00Z",
+  event_type: "run.started",
+  stage: "run",
+  status: "running",
+  message: "运行开始",
+  data: {
+    conversation_id: CONVERSATION_ID,
+    model: "deepseek-chat",
+    requested_thinking: "medium",
+  },
+});
+
+const runFailedEvent = (): RunEvent => ({
+  event_id: TERMINAL_EVENT_ID,
+  run_id: RUN_ID,
+  timestamp: "2026-08-01T08:00:01Z",
+  event_type: "run.failed",
+  stage: "run",
+  status: "failed",
+  message: "运行失败",
+  error: {
+    code: "run_failed",
+    message: "运行失败",
+    stage: "run",
+  },
+});
 
 const streamResponse = (
   chunks: Uint8Array[],
@@ -37,23 +78,23 @@ describe("HTTP and fetch Agent stream client", () => {
   });
 
   it("turns JSON error envelopes into safe ApiError instances", async () => {
+    const response = new Response(
+      JSON.stringify({
+        error: {
+          code: "model_not_configured",
+          message: "模型未配置",
+          stage: "run",
+        },
+      }),
+      {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+    const cancel = vi.spyOn(response.body!, "cancel");
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            error: {
-              code: "model_not_configured",
-              message: "模型未配置",
-              stage: "run",
-            },
-          }),
-          {
-            status: 503,
-            headers: { "Content-Type": "application/json" },
-          },
-        ),
-      ),
+      vi.fn().mockResolvedValue(response),
     );
 
     await expect(openFetchRun(validRequest, vi.fn())).rejects.toMatchObject({
@@ -63,16 +104,28 @@ describe("HTTP and fetch Agent stream client", () => {
       status: 503,
       stage: "run",
     });
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it("does not expose a non-JSON response body in fallback errors", async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        new Response("secret upstream stack and payload", {
-          status: 502,
-          headers: { "Content-Type": "text/plain" },
-        }),
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode("secret upstream stack and payload"),
+              );
+            },
+            cancel,
+          }),
+          {
+            status: 502,
+            headers: { "Content-Type": "text/plain" },
+          },
+        ),
       ),
     );
 
@@ -90,6 +143,36 @@ describe("HTTP and fetch Agent stream client", () => {
       status: 502,
     });
     expect(String(thrown)).not.toContain("secret upstream");
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("does not replace a safe non-JSON ApiError when body cancellation fails", async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error("cancel failed"));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("secret payload"));
+            },
+            cancel,
+          }),
+          {
+            status: 502,
+            headers: { "Content-Type": "text/plain" },
+          },
+        ),
+      ),
+    );
+
+    await expect(openFetchRun(validRequest, vi.fn())).rejects.toMatchObject({
+      name: "ApiError",
+      code: "http_error",
+      message: "请求失败",
+      status: 502,
+    });
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("falls back safely when a JSON error envelope violates the public contract", async () => {
@@ -129,8 +212,8 @@ describe("HTTP and fetch Agent stream client", () => {
 
   it("posts JSON with the AbortSignal and incrementally decodes SSE bytes", async () => {
     const event: RunEvent = {
-      event_id: "event-1",
-      run_id: "11111111-1111-4111-8111-111111111111",
+      event_id: STREAM_EVENT_ID,
+      run_id: RUN_ID,
       timestamp: "2026-08-01T08:00:00Z",
       event_type: "stage.started",
       stage: "intent",
@@ -138,13 +221,14 @@ describe("HTTP and fetch Agent stream client", () => {
       message: "正在执行",
     };
     const bytes = new TextEncoder().encode(
-      `id: event-1\nevent: stage.started\ndata: ${JSON.stringify(event)}\n\n`,
+      `id: ${event.event_id}\nevent: stage.started\ndata: ${JSON.stringify(event)}\n\n`,
     );
     const chineseByteIndex = bytes.findIndex((value) => value > 127);
     const chunks = [
       bytes.slice(0, chineseByteIndex + 1),
       bytes.slice(chineseByteIndex + 1, chineseByteIndex + 3),
       bytes.slice(chineseByteIndex + 3),
+      encodeEvent(runFailedEvent()),
     ];
     const fetchMock = vi.fn().mockResolvedValue(streamResponse(chunks));
     vi.stubGlobal("fetch", fetchMock);
@@ -162,8 +246,9 @@ describe("HTTP and fetch Agent stream client", () => {
       body: JSON.stringify(validRequest),
       signal: controller.signal,
     });
-    expect(onEvent).toHaveBeenCalledOnce();
-    expect(onEvent).toHaveBeenCalledWith(event);
+    expect(onEvent).toHaveBeenCalledTimes(2);
+    expect(onEvent).toHaveBeenNthCalledWith(1, event);
+    expect(onEvent).toHaveBeenNthCalledWith(2, runFailedEvent());
   });
 
   it("preserves AbortError cancellation semantics", async () => {
@@ -235,6 +320,27 @@ describe("HTTP and fetch Agent stream client", () => {
     );
   });
 
+  it("rejects a MIME lookalike and best-effort cancels its body", async () => {
+    const response = new Response("secret payload", {
+      headers: {
+        "Content-Type": "application/text/event-stream+json; charset=utf-8",
+      },
+    });
+    const cancel = vi
+      .spyOn(response.body!, "cancel")
+      .mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(response),
+    );
+
+    await expect(openFetchRun(validRequest, vi.fn())).rejects.toMatchObject({
+      code: "invalid_content_type",
+      message: "响应不是事件流",
+    });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("surfaces invalid JSON event data as a safe stream protocol error", async () => {
     const secretPayload = "secret-customer-payload";
     const cancel = vi.fn().mockRejectedValue(new Error("cancel failed"));
@@ -275,8 +381,8 @@ describe("HTTP and fetch Agent stream client", () => {
 
   it("cancels the stream without replacing an onEvent consumer error", async () => {
     const event: RunEvent = {
-      event_id: "event-consumer",
-      run_id: "11111111-1111-4111-8111-111111111111",
+      event_id: CONSUMER_EVENT_ID,
+      run_id: RUN_ID,
       timestamp: "2026-08-01T08:00:00Z",
       event_type: "stage.started",
       stage: "intent",
@@ -292,7 +398,7 @@ describe("HTTP and fetch Agent stream client", () => {
             start(controller) {
               controller.enqueue(
                 new TextEncoder().encode(
-                  `id: event-consumer\nevent: stage.started\ndata: ${JSON.stringify(event)}\n\n`,
+                  `id: ${event.event_id}\nevent: stage.started\ndata: ${JSON.stringify(event)}\n\n`,
                 ),
               );
             },
@@ -312,20 +418,115 @@ describe("HTTP and fetch Agent stream client", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it("safely ignores an incomplete trailing frame when the stream ends", async () => {
+  it("throws a safe incomplete stream error when EOF arrives before a terminal event", async () => {
+    const secretMessage = "secret customer input";
+    const started = { ...runStartedEvent(), message: secretMessage };
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        streamResponse([
-          new TextEncoder().encode(
-            'id: event-1\nevent: run.started\ndata: {"event_id":"event-1"',
-          ),
-        ]),
+        streamResponse([encodeEvent(started)]),
       ),
+    );
+
+    let thrown: unknown;
+    try {
+      await openFetchRun(validRequest, vi.fn());
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(StreamProtocolError);
+    expect(thrown).toMatchObject({
+      code: "incomplete_event_stream",
+      message: "事件流在运行结束前意外中断",
+    });
+    expect(String(thrown)).not.toContain(secretMessage);
+  });
+
+  it("does not deliver events after the first terminal event in the same chunk", async () => {
+    const terminal = runFailedEvent();
+    const extra: RunEvent = {
+      event_id: EXTRA_EVENT_ID,
+      run_id: RUN_ID,
+      timestamp: "2026-08-01T08:00:02Z",
+      event_type: "stage.started",
+      stage: "extraction",
+      status: "running",
+      message: "不应消费",
+    };
+    const chunk = new Uint8Array([
+      ...encodeEvent(terminal),
+      ...encodeEvent(extra),
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(streamResponse([chunk])),
     );
     const onEvent = vi.fn();
 
     await expect(openFetchRun(validRequest, onEvent)).resolves.toBeUndefined();
-    expect(onEvent).not.toHaveBeenCalled();
+    expect(onEvent).toHaveBeenCalledOnce();
+    expect(onEvent).toHaveBeenCalledWith(terminal);
+  });
+
+  it("does not parse a malformed complete frame after a terminal event", async () => {
+    const terminal = runFailedEvent();
+    const secretPayload = "secret-after-terminal";
+    const chunk = new Uint8Array([
+      ...encodeEvent(terminal),
+      ...new TextEncoder().encode(
+        `id: ${EXTRA_EVENT_ID}\nevent: stage.started\ndata: {${secretPayload}}\n\n`,
+      ),
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(streamResponse([chunk])),
+    );
+    const onEvent = vi.fn();
+
+    await expect(openFetchRun(validRequest, onEvent)).resolves.toBeUndefined();
+    expect(onEvent).toHaveBeenCalledOnce();
+    expect(onEvent).toHaveBeenCalledWith(terminal);
+  });
+
+  it("stops reading and best-effort cancels immediately after a terminal event", async () => {
+    const terminal = runFailedEvent();
+    const reader = {
+      read: vi
+        .fn()
+        .mockResolvedValueOnce({ done: false, value: encodeEvent(terminal) })
+        .mockRejectedValue(new Error("read after terminal")),
+      cancel: vi.fn().mockRejectedValue(new Error("cancel failed")),
+      releaseLock: vi.fn(),
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "text/event-stream" }),
+        body: { getReader: () => reader },
+      }),
+    );
+
+    await expect(openFetchRun(validRequest, vi.fn())).resolves.toBeUndefined();
+    expect(reader.read).toHaveBeenCalledOnce();
+    expect(reader.cancel).toHaveBeenCalledOnce();
+    expect(reader.releaseLock).toHaveBeenCalledOnce();
+  });
+
+  it("ignores an incomplete residual frame after a terminal event", async () => {
+    const chunk = new Uint8Array([
+      ...encodeEvent(runFailedEvent()),
+      ...new TextEncoder().encode(
+        'id: secret\nevent: stage.started\ndata: {"secret":"payload"',
+      ),
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(streamResponse([chunk])),
+    );
+
+    await expect(openFetchRun(validRequest, vi.fn())).resolves.toBeUndefined();
   });
 });
