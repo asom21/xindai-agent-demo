@@ -493,6 +493,68 @@ describe("normalizeRunEventEnvelope", () => {
     },
   );
 
+  it.each(["intent", "extraction"] as const)(
+    "accepts stage.completed for backend StageName %s",
+    (stage) => {
+      const event = runEvent(`completed-stage-${stage}`, "stage.completed", {
+        stage,
+        status: "completed",
+      });
+
+      expect(
+        normalizeRunEventEnvelope({
+          id: event.event_id,
+          type: event.event_type,
+          data: event,
+        }),
+      ).toEqual(event);
+    },
+  );
+
+  it.each(["run", "router", "validation"] as const)(
+    "rejects stage.completed for non-StageSnapshot stage %s",
+    (stage) => {
+      const event = runEvent(`invalid-completed-stage-${stage}`, "stage.completed", {
+        stage,
+        status: "completed",
+      });
+
+      expect(() =>
+        normalizeRunEventEnvelope({
+          id: event.event_id,
+          type: event.event_type,
+          data: event,
+        }),
+      ).toThrowError(
+        expect.objectContaining<Partial<StreamProtocolError>>({
+          code: "invalid_run_event",
+        }),
+      );
+    },
+  );
+
+  it.each(["pending", "running", "failed", "cancelled", "skipped"] as const)(
+    "rejects stage.completed with status %s",
+    (status) => {
+      const event = runEvent(`invalid-completed-status-${status}`, "stage.completed", {
+        stage: "intent",
+        status,
+      });
+
+      expect(() =>
+        normalizeRunEventEnvelope({
+          id: event.event_id,
+          type: event.event_type,
+          data: event,
+        }),
+      ).toThrowError(
+        expect.objectContaining<Partial<StreamProtocolError>>({
+          code: "invalid_run_event",
+        }),
+      );
+    },
+  );
+
   it.each([
     {
       name: "run.started missing conversation_id",
@@ -897,6 +959,26 @@ describe("consumeRunEvent", () => {
     const progressed = events.reduce(consumeRunEvent, initialRunState());
 
     expect(progressed.metrics.modelRequestCount).toBe(3);
+
+    const completed = consumeRunEvent(
+      progressed,
+      runEvent("completed-after-two-runs", "run.completed", {
+        stage: "run",
+        status: "completed",
+        usage_delta: { ...emptyUsage(), requests: 4 },
+        data: {
+          conversation_id: CONVERSATION_ID,
+          model: "deepseek-chat",
+          requested_thinking: "medium",
+          model_request_count: 4,
+          run_count: 2,
+          duration_ms: 20,
+          result: validOtherResult(),
+        },
+      }),
+    );
+
+    expect(completed.metrics.modelRequestCount).toBe(4);
 
     const failed = consumeRunEvent(
       progressed,

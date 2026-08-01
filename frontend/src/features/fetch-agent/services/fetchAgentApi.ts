@@ -496,7 +496,9 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     event.stage === "validation" &&
     event.status === "completed" &&
     event.data?.validation != null,
-  "stage.completed": (event) => event.status === "completed",
+  "stage.completed": (event) =>
+    (event.stage === "intent" || event.stage === "extraction") &&
+    event.status === "completed",
   "run.completed": (event) =>
     event.stage === "run" &&
     event.status === "completed" &&
