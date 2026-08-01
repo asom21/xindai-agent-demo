@@ -141,11 +141,14 @@ const usageMismatches = (record: RunRecordResponse): string[] => {
 };
 
 const deriveRouterState = (record: RunRecordResponse): RouterState => {
-  if (record.error?.stage === "router") {
-    return "failed";
-  }
   if (record.selected_skill_id) {
     return "completed";
+  }
+  if (record.status === "cancelled" && record.error?.stage === "router") {
+    return "cancelled";
+  }
+  if (record.error?.stage === "router") {
+    return "failed";
   }
   if (record.intent_stage?.status !== "completed") {
     return "pending";

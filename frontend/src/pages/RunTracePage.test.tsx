@@ -308,6 +308,27 @@ describe("RunTracePage", () => {
     expect(within(routerStep!).queryByText("已执行")).not.toBeInTheDocument();
   });
 
+  it("Router 阶段取消时优先显示已取消而不是失败", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      status: "cancelled",
+      selected_skill_id: null,
+      extraction_stage: null,
+      error: {
+        code: "client_disconnected",
+        message: "客户端已断开",
+        stage: "router",
+      },
+    }));
+
+    renderTraceRoute();
+
+    const heading = await screen.findByRole("heading", { name: "Python Router" });
+    const routerStep = heading.closest("article");
+    expect(routerStep).not.toBeNull();
+    expect(within(routerStep!).getByText("已取消")).toBeInTheDocument();
+    expect(within(routerStep!).queryByText("失败")).not.toBeInTheDocument();
+  });
+
   it("仅对后端已验证的非空 Logfire URL 显示安全新窗口链接", async () => {
     loadTrace.mockResolvedValue(sampleTrace());
     const first = renderTraceRoute();
