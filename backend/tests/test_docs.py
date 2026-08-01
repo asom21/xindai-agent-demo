@@ -40,7 +40,10 @@ def _secret_violations(content: str) -> list[tuple[int, str]]:
         if env_assignment is not None and env_assignment.group(2).strip():
             violations.append((line_number, "non_empty_secret_env"))
         bearer = re.search(
-            r"(?i)\bAuthorization[ \t]*:[ \t]*Bearer[ \t]+([^\s\"'}]+)",
+            (
+                r"(?i)\bAuthorization[ \t]*(?::|=)[ \t]*"
+                r"[\"']?[ \t]*Bearer[ \t]+([^ \t\"'}]+)"
+            ),
             line,
         )
         if bearer is not None:
@@ -138,22 +141,35 @@ def test_documentation_contains_no_secret_like_values() -> None:
 def test_secret_detector_rejects_additional_sensitive_forms_without_echoing_values() -> None:
     synthetic_bearer = "Authorization: Bearer " + ("SYNTHETIC" * 3)
     synthetic_common_prefix = "gh" + "p_" + ("SYNTHETIC" * 3)
+    synthetic_powershell_bearer = (
+        'Authorization = "Bearer ' + ("SYNTHETIC" * 3) + '"'
+    )
     content = "\n".join(
         (
             "LOGFIRE_TOKEN=" + ("SYNTHETIC" * 3),
             synthetic_bearer,
             synthetic_common_prefix,
             'Authorization: Bearer $env:DEEPSEEK_API_KEY',
+            synthetic_powershell_bearer,
+            'Authorization = "Bearer $env:DEEPSEEK_API_KEY"',
+            "普通说明：Authorization 可以通过环境变量提供 Bearer 凭据。",
         )
     )
 
-    categories = {category for _, category in _secret_violations(content)}
+    violations = _secret_violations(content)
+    categories = {category for _, category in violations}
+    literal_bearer_lines = {
+        line_number
+        for line_number, category in violations
+        if category == "literal_bearer_token"
+    }
 
     assert categories == {
         "common_secret_prefix",
         "literal_bearer_token",
         "non_empty_secret_env",
     }
+    assert literal_bearer_lines == {2, 5}
 
 
 def test_api_document_lists_current_routes_and_public_events() -> None:
