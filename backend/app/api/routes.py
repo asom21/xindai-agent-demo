@@ -188,7 +188,7 @@ async def stream_fetch_run(
                 await event_task
             event_task = None
             runner_result_retrieved = True
-            runner_error = await _runner_error(runner_task)
+            await _runner_error(runner_task)
 
             while not queue.empty() and not terminal_received:
                 event = queue.get_nowait()
@@ -197,11 +197,7 @@ async def stream_fetch_run(
                 yield encode_sse(event)
 
             if not terminal_received:
-                public_error = (
-                    runner_error
-                    if isinstance(runner_error, AppError)
-                    else InternalError(stage="run")
-                )
+                public_error = InternalError(stage="run")
                 yield encode_sse(
                     RunEvent(
                         run_id=last_run_id or uuid4(),

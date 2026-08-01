@@ -15,7 +15,11 @@ from pytest import MonkeyPatch
 from app.agents.fetch.models import FetchBusinessResult, FetchRunRequest
 from app.agents.fetch.runner import FetchAgentRunner
 from app.api.routes import stream_fetch_run
-from app.core.errors import InternalError
+from app.core.errors import (
+    AppError,
+    IntentRunFailedError,
+    ModelNotConfiguredError,
+)
 from app.core.services import AppServices
 from app.main import create_app
 from app.runtime.events import RunEvent
@@ -182,7 +186,7 @@ class FailedThenRaisesRunner:
         emit: Callable[[RunEvent], Awaitable[None] | None],
     ) -> FetchBusinessResult:
         del request
-        error = InternalError(stage="run")
+        error = IntentRunFailedError()
         emitted = emit(
             RunEvent(
                 run_id=uuid4(),
@@ -215,6 +219,8 @@ async def test_failed_event_then_app_error_is_retrieved_by_stream_task() -> None
 
     assert len(frames) == 1
     assert "event: run.failed" in frames[0]
+    payload = _event_payload(frames[0])
+    assert cast(dict[str, object], payload["error"])["code"] == "intent_run_failed"
     assert unhandled == []
 
 
@@ -238,6 +244,20 @@ class ReturnsWithoutTerminalRunner:
     ) -> FetchBusinessResult:
         del request, emit
         return cast(FetchBusinessResult, object())
+
+
+class DirectAppErrorRunner:
+    def __init__(self, error: AppError) -> None:
+        self.error = error
+
+    async def run(
+        self,
+        request: FetchRunRequest,
+        *,
+        emit: Callable[[RunEvent], Awaitable[None] | None],
+    ) -> FetchBusinessResult:
+        del request, emit
+        raise self.error
 
 
 async def test_runner_exception_before_terminal_emits_safe_internal_failure(
@@ -274,3 +294,40 @@ async def test_runner_return_without_terminal_does_not_hang() -> None:
     payload = _event_payload(frame)
     assert "event: run.failed" in frame
     assert cast(dict[str, object], payload["error"])["code"] == "internal_error"
+
+
+@pytest.mark.parametrize(
+    "runner_error",
+    [
+        ModelNotConfiguredError(),
+        AppError(
+            code="runner_specific_error",
+            message="SECRET runner cause and payload",
+            http_status=418,
+            stage="intent",
+        ),
+    ],
+    ids=["model-not-configured", "other-app-error"],
+)
+async def test_direct_app_error_without_terminal_is_always_internal(
+    runner_error: AppError,
+) -> None:
+    stream = stream_fetch_run(
+        cast(FetchAgentRunner, DirectAppErrorRunner(runner_error)),
+        FetchRunRequest(message="PROMPT-SECRET", document_payload=["PAYLOAD-SECRET"]),
+    )
+
+    frame = await asyncio.wait_for(anext(stream), timeout=1)
+    with suppress(StopAsyncIteration):
+        await asyncio.wait_for(anext(stream), timeout=1)
+
+    payload = _event_payload(frame)
+    public_error = cast(dict[str, object], payload["error"])
+    assert "event: run.failed" in frame
+    assert public_error == {
+        "code": "internal_error",
+        "message": "处理失败，请稍后重试",
+        "stage": "run",
+    }
+    assert runner_error.code not in frame
+    assert "SECRET" not in frame
