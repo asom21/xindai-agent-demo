@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agents.fetch.router import FetchRouteTable
+from app.agents.fetch.runner import FetchAgentRunner
+from app.agents.registry import AgentRegistry
+from app.core.config import Settings
+from app.core.services import AppServices
+from app.main import create_app
+from app.observability.tracing import TraceManager
+from app.runtime.model import ModelRuntime
+from app.runtime.pydantic_runtime import PydanticFetchRuntime
+from app.runtime.skills import SkillRegistry
+from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
+
+
+@pytest.fixture
+def project_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture
+def backend_root(project_root: Path) -> Path:
+    return project_root / "backend"
+
+
+@pytest.fixture
+def services_factory(
+    backend_root: Path,
+) -> Callable[..., AppServices]:
+    default_runner = cast(FetchAgentRunner, object())
+
+    def build(
+        *,
+        fetch_runner: FetchAgentRunner | None = default_runner,
+        model_configured: bool = True,
+        pydantic_configured: bool = True,
+    ) -> AppServices:
+        settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+        return AppServices(
+            settings=settings,
+            registry=AgentRegistry(startup_model=settings.deepseek_model),
+            skill_registry=SkillRegistry(backend_root / "skills" / "fetch"),
+            route_table=FetchRouteTable.load(backend_root / "config" / "fetch-routes.yml"),
+            conversation_store=InMemoryConversationStore(),
+            run_store=InMemoryRunStore(),
+            trace_manager=TraceManager(None, None, enabled=False),
+            model_runtime=(
+                cast(ModelRuntime, object()) if model_configured else None
+            ),
+            pydantic_runtime=(
+                cast(PydanticFetchRuntime, object()) if pydantic_configured else None
+            ),
+            fetch_runner=fetch_runner,
+        )
+
+    return build
+
+
+@pytest.fixture
+def client(services_factory: Callable[..., AppServices]) -> TestClient:
+    return TestClient(create_app(services=services_factory()))
+
+
+@pytest.fixture
+def client_without_model(services_factory: Callable[..., AppServices]) -> TestClient:
+    return TestClient(
+        create_app(
+            services=services_factory(
+                fetch_runner=None,
+                model_configured=False,
+                pydantic_configured=False,
+            )
+        )
+    )
