@@ -46,7 +46,8 @@ _SAME_LINE_BEARER_PATTERN = re.compile(
     r"[\"']?[ \t]*Bearer[ \t]+(?P<value>[^ \t\"'}]+)"
 )
 _AUTHORIZATION_ONLY_PATTERN = re.compile(
-    r"(?i)[ \t]*Authorization[ \t]*(?::|=)[ \t]*[\"']?[ \t]*"
+    r"(?i)[ \t]*(?P<key_quote>[\"']?)Authorization(?P=key_quote)"
+    r"[ \t]*(?::|=)[ \t]*[\"']?[ \t]*"
 )
 _NEXT_LINE_BEARER_PATTERN = re.compile(
     r"(?i)[ \t]*(?P<quote>[\"']?)[ \t]*Bearer[ \t]+"
@@ -66,8 +67,27 @@ def _read_utf8(path: Path) -> str:
 
 def _unquote_assignment_value(value: str) -> str:
     stripped = value.strip()
-    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}:
-        return stripped[1:-1].strip()
+    if not stripped:
+        return ""
+    if stripped[0] in {"'", '"'}:
+        quote = stripped[0]
+        escaped = False
+        closing_quote: int | None = None
+        for index, character in enumerate(stripped[1:], start=1):
+            if character == quote and not escaped:
+                closing_quote = index
+                break
+            escaped = character == "\\" and not escaped
+        if closing_quote is None:
+            return stripped
+        tail = stripped[closing_quote + 1 :]
+        if re.fullmatch(r"[ \t]*,?[ \t]*(?:#.*)?", tail) is None:
+            return stripped
+        return stripped[1:closing_quote].strip()
+
+    comment = re.search(r"(?:^|[ \t]+)#", stripped)
+    if comment is not None:
+        return stripped[: comment.start()].strip()
     return stripped
 
 
@@ -275,6 +295,64 @@ def test_secret_detector_covers_sensitive_assignments_and_bounded_bearer_lines()
 
     assert bearer_lines == {2, 4}
     assert synthetic_value not in repr(bearer_violations)
+
+
+def test_secret_detector_allows_empty_placeholders_with_safe_suffixes() -> None:
+    empty_placeholders = "\n".join(
+        (
+            '"DEEPSEEK_API_KEY": "",',
+            "'LOGFIRE_TOKEN': '', # optional",
+            'LOGFIRE_TOKEN: "" # optional',
+            "DEEPSEEK_API_KEY: '' # fill locally",
+            "DEEPSEEK_API_KEY= # fill locally",
+            "LOGFIRE_TOKEN=    # optional",
+            'export DEEPSEEK_API_KEY="" # fill locally',
+            "$env:LOGFIRE_TOKEN = '' # optional",
+        )
+    )
+
+    assert not _secret_violations(empty_placeholders)
+
+    synthetic_value = "SYNTHETIC_VALUE_" + ("B" * 24)
+    non_empty_assignments = "\n".join(
+        (
+            f'"DEEPSEEK_API_KEY": "{synthetic_value}#inside",',
+            f"LOGFIRE_TOKEN: '{synthetic_value}#inside' # optional",
+            f"DEEPSEEK_API_KEY={synthetic_value} # fill locally",
+            f'export LOGFIRE_TOKEN="{synthetic_value}" # optional',
+        )
+    )
+    violations = _secret_violations(non_empty_assignments)
+    violation_lines = {
+        line_number
+        for line_number, category in violations
+        if category == "non_empty_secret_env"
+    }
+
+    assert violation_lines == {1, 2, 3, 4}
+    assert synthetic_value not in repr(violations)
+
+
+def test_secret_detector_supports_quoted_authorization_key_across_one_line() -> None:
+    synthetic_value = "SYNTHETIC_BEARER_" + ("C" * 24)
+    content = "\n".join(
+        (
+            '"Authorization":',
+            f"  Bearer {synthetic_value}",
+            '"Authorization":',
+            "  Bearer $env:DEEPSEEK_API_KEY",
+        )
+    )
+
+    violations = _secret_violations(content)
+    bearer_lines = {
+        line_number
+        for line_number, category in violations
+        if category == "literal_bearer_token"
+    }
+
+    assert bearer_lines == {2}
+    assert synthetic_value not in repr(violations)
 
 
 def test_api_document_lists_current_routes_and_public_events() -> None:
