@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import suppress
 from typing import Any, cast
 from uuid import uuid4
@@ -260,6 +260,28 @@ class DirectAppErrorRunner:
         raise self.error
 
 
+class SelfCancellingRunner:
+    def __init__(self, events: tuple[RunEvent, ...] = ()) -> None:
+        self.events = events
+
+    async def run(
+        self,
+        request: FetchRunRequest,
+        *,
+        emit: Callable[[RunEvent], Awaitable[None] | None],
+    ) -> FetchBusinessResult:
+        del request
+        for event in self.events:
+            emitted = emit(event)
+            if emitted is not None:
+                await emitted
+        current_task = asyncio.current_task()
+        assert current_task is not None
+        current_task.cancel()
+        await asyncio.sleep(0)
+        raise AssertionError("self-cancelled runner continued")
+
+
 async def test_runner_exception_before_terminal_emits_safe_internal_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -331,3 +353,65 @@ async def test_direct_app_error_without_terminal_is_always_internal(
     }
     assert runner_error.code not in frame
     assert "SECRET" not in frame
+
+
+async def _collect_stream_frames(stream: AsyncGenerator[str]) -> list[str]:
+    return [frame async for frame in stream]
+
+
+async def test_runner_self_cancel_without_events_emits_internal_terminal() -> None:
+    stream = stream_fetch_run(
+        cast(FetchAgentRunner, SelfCancellingRunner()),
+        FetchRunRequest(message="提取", document_payload=[]),
+    )
+
+    frames = await asyncio.wait_for(_collect_stream_frames(stream), timeout=1)
+
+    assert [_event_names(frame) for frame in frames] == [["run.failed"]]
+    payload = _event_payload(frames[0])
+    assert cast(dict[str, object], payload["error"])["code"] == "internal_error"
+
+
+async def test_runner_self_cancel_after_nonterminal_adds_one_internal_terminal() -> None:
+    run_id = uuid4()
+    started = RunEvent(
+        run_id=run_id,
+        event_type="run.started",
+        stage="run",
+        status="running",
+        message="开始",
+    )
+    stream = stream_fetch_run(
+        cast(FetchAgentRunner, SelfCancellingRunner((started,))),
+        FetchRunRequest(message="提取", document_payload=[]),
+    )
+
+    frames = await asyncio.wait_for(_collect_stream_frames(stream), timeout=1)
+
+    assert [name for frame in frames for name in _event_names(frame)] == [
+        "run.started",
+        "run.failed",
+    ]
+    terminal = _event_payload(frames[-1])
+    assert terminal["run_id"] == str(run_id)
+    assert cast(dict[str, object], terminal["error"])["code"] == "internal_error"
+
+
+async def test_runner_self_cancel_after_queued_terminal_does_not_add_failure() -> None:
+    completed = RunEvent(
+        run_id=uuid4(),
+        event_type="run.completed",
+        stage="run",
+        status="completed",
+        message="完成",
+    )
+    stream = stream_fetch_run(
+        cast(FetchAgentRunner, SelfCancellingRunner((completed,))),
+        FetchRunRequest(message="提取", document_payload=[]),
+    )
+
+    frames = await asyncio.wait_for(_collect_stream_frames(stream), timeout=1)
+
+    assert [name for frame in frames for name in _event_names(frame)] == [
+        "run.completed"
+    ]

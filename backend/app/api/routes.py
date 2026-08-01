@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import suppress
 from pathlib import Path
-from typing import Annotated, Never, cast
+from typing import Annotated, Literal, Never, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
@@ -36,6 +36,7 @@ _EXAMPLE_PATH = (
     / "balance-sheet-input.json"
 )
 _TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed"})
+type RunnerOutcome = Literal["completed", "cancelled", "app_error", "error"]
 
 
 def _reject_json_constant(value: str) -> Never:
@@ -188,7 +189,7 @@ async def stream_fetch_run(
                 await event_task
             event_task = None
             runner_result_retrieved = True
-            await _runner_error(runner_task)
+            runner_outcome = await _runner_outcome(runner_task)
 
             while not queue.empty() and not terminal_received:
                 event = queue.get_nowait()
@@ -197,7 +198,9 @@ async def stream_fetch_run(
                 yield encode_sse(event)
 
             if not terminal_received:
-                public_error = InternalError(stage="run")
+                match runner_outcome:
+                    case "completed" | "cancelled" | "app_error" | "error":
+                        public_error = InternalError(stage="run")
                 yield encode_sse(
                     RunEvent(
                         run_id=last_run_id or uuid4(),
@@ -227,17 +230,17 @@ async def stream_fetch_run(
                 _safe_warning("runner task", error)
 
 
-async def _runner_error(task: asyncio.Task[object]) -> AppError | Exception | None:
+async def _runner_outcome(task: asyncio.Task[object]) -> RunnerOutcome:
     try:
         await task
     except asyncio.CancelledError:
-        raise
-    except AppError as error:
-        return error
+        return "cancelled"
+    except AppError:
+        return "app_error"
     except Exception as error:
         _safe_warning("runner task", error)
-        return error
-    return None
+        return "error"
+    return "completed"
 
 
 def _safe_warning(stage: str, error: BaseException) -> None:

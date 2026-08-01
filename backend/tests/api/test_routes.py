@@ -1,9 +1,10 @@
+import asyncio
 import json
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Never, cast
+from typing import Never, Protocol, cast
 from uuid import uuid4
 
 import pytest
@@ -185,6 +186,87 @@ def test_request_validation_happens_before_model_preflight(
     )
 
     assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid_document_payload",
+            "message": "文档数据格式无效",
+            "stage": "run",
+        }
+    }
+
+
+class HttpResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def text(self) -> str: ...
+
+    def json(self) -> object: ...
+
+
+def _assert_safe_validation_error(response: HttpResponse, *secrets: str) -> None:
+    assert response.status_code == 422
+    payload = cast(dict[str, object], response.json())
+    assert payload == {
+        "error": {
+            "code": "invalid_document_payload",
+            "message": "文档数据格式无效",
+            "stage": "run",
+        }
+    }
+    assert all(secret not in response.text for secret in secrets)
+    assert {"detail", "input", "body", "cause"}.isdisjoint(payload)
+
+
+def test_request_validation_error_never_echoes_body_inputs(
+    client_without_model: TestClient,
+) -> None:
+    message_secret = "MESSAGE-API-KEY-SECRET-" * 220
+    document_secret = "DOCUMENT-PAYLOAD-SECRET"
+    thinking_secret = "THINKING-SECRET"
+    key_secret = "KEY-FIELD-SECRET"
+
+    response = client_without_model.post(
+        "/api/agents/fetch/runs",
+        json={
+            "message": message_secret,
+            "document_payload": document_secret,
+            "thinking_level": thinking_secret,
+            "api_key": key_secret,
+        },
+    )
+
+    _assert_safe_validation_error(
+        response,
+        message_secret,
+        document_secret,
+        thinking_secret,
+        key_secret,
+    )
+
+
+def test_non_finite_document_validation_is_safe(
+    client_without_model: TestClient,
+) -> None:
+    response = client_without_model.post(
+        "/api/agents/fetch/runs",
+        content=(
+            '{"message":"NONFINITE-SECRET","document_payload":[NaN],'
+            '"thinking_level":"medium"}'
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+
+    _assert_safe_validation_error(response, "NONFINITE-SECRET", "NaN")
+
+
+def test_invalid_path_uuid_uses_safe_validation_contract(client: TestClient) -> None:
+    secret = "UUID-API-KEY-SECRET"
+
+    response = client.get(f"/api/runs/{secret}")
+
+    _assert_safe_validation_error(response, secret)
 
 
 def test_run_trace_returns_404_for_unknown_id(client: TestClient) -> None:
@@ -397,23 +479,25 @@ def test_default_builder_uses_required_order_once(
     ]
 
 
-class ShutdownAbort(BaseException):
-    pass
-
-
-async def test_shutdown_failures_are_safe_and_do_not_expose_secrets(
+async def test_shutdown_exception_failures_warn_and_continue_without_secrets(
     services_factory: Callable[..., AppServices],
     monkeypatch: MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     secret = "shutdown-secret-token"
+    close_calls = 0
+    flush_calls = 0
 
     class FailingRuntime:
         async def close(self) -> Never:
-            raise ShutdownAbort(secret)
+            nonlocal close_calls
+            close_calls += 1
+            raise RuntimeError(secret)
 
     def fail_flush(*args: object, **kwargs: object) -> Never:
-        raise ShutdownAbort(secret)
+        nonlocal flush_calls
+        flush_calls += 1
+        raise ValueError(secret)
 
     services = services_factory()
     services.model_runtime = cast(ModelRuntime, FailingRuntime())
@@ -426,8 +510,89 @@ async def test_shutdown_failures_are_safe_and_do_not_expose_secrets(
     with caplog.at_level(logging.WARNING, logger="app.main"):
         await main._shutdown_default_services(services)  # pyright: ignore[reportPrivateUsage]
 
+    assert close_calls == 1
+    assert flush_calls == 1
     assert secret not in caplog.text
-    assert caplog.text.count("ShutdownAbort") == 2
+    assert "RuntimeError" in caplog.text
+    assert "ValueError" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "control_error",
+    [
+        asyncio.CancelledError("cancel-secret"),
+        KeyboardInterrupt("keyboard-secret"),
+        SystemExit("system-exit-secret"),
+    ],
+    ids=["cancelled", "keyboard-interrupt", "system-exit"],
+)
+async def test_shutdown_rethrows_primary_control_flow_after_remaining_cleanup(
+    services_factory: Callable[..., AppServices],
+    monkeypatch: MonkeyPatch,
+    control_error: BaseException,
+) -> None:
+    flush_calls = 0
+
+    class ControlFlowRuntime:
+        async def close(self) -> Never:
+            raise control_error
+
+    def record_flush(*args: object, **kwargs: object) -> None:
+        nonlocal flush_calls
+        flush_calls += 1
+
+    services = services_factory()
+    services.model_runtime = cast(ModelRuntime, ControlFlowRuntime())
+    services.settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        logfire_token="configured-token",
+    )
+    monkeypatch.setattr(main.logfire, "force_flush", record_flush)
+
+    with pytest.raises(type(control_error)) as caught:
+        await main._shutdown_default_services(  # pyright: ignore[reportPrivateUsage]
+            services
+        )
+
+    assert caught.value is control_error
+    assert flush_calls == 1
+
+
+async def test_shutdown_secondary_control_flow_never_replaces_primary(
+    services_factory: Callable[..., AppServices],
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    primary = KeyboardInterrupt("PRIMARY-SECRET")
+    secondary = SystemExit("SECONDARY-SECRET")
+
+    class ControlFlowRuntime:
+        async def close(self) -> Never:
+            raise primary
+
+    def fail_flush(*args: object, **kwargs: object) -> Never:
+        raise secondary
+
+    services = services_factory()
+    services.model_runtime = cast(ModelRuntime, ControlFlowRuntime())
+    services.settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        logfire_token="configured-token",
+    )
+    monkeypatch.setattr(main.logfire, "force_flush", fail_flush)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.main"),
+        pytest.raises(KeyboardInterrupt) as caught,
+    ):
+        await main._shutdown_default_services(  # pyright: ignore[reportPrivateUsage]
+            services
+        )
+
+    assert caught.value is primary
+    assert "PRIMARY-SECRET" not in caplog.text
+    assert "SECONDARY-SECRET" not in caplog.text
+    assert "SystemExit" in caplog.text
 
 
 async def test_shutdown_without_token_never_calls_logfire(
@@ -447,7 +612,7 @@ async def test_shutdown_without_token_never_calls_logfire(
     assert calls == []
 
 
-def test_default_builder_wires_real_runtime_metadata_and_limits(
+async def test_default_builder_wires_real_runtime_metadata_and_limits(
     monkeypatch: MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -499,7 +664,7 @@ def test_default_builder_wires_real_runtime_metadata_and_limits(
     monkeypatch.setattr(main, "PydanticFetchRuntime", create_pydantic_runtime)
     monkeypatch.setattr(main, "FetchAgentRunner", create_runner)
 
-    services = main._build_default_services(  # pyright: ignore[reportPrivateUsage]
+    services = await main._build_default_services(  # pyright: ignore[reportPrivateUsage]
         settings
     )
 
@@ -517,3 +682,125 @@ def test_default_builder_wires_real_runtime_metadata_and_limits(
     assert limits.total_tokens_limit == 11_000
     assert limits.output_tokens_limit == 2_000
     assert len(services.skill_registry.list_metadata()) == 6
+
+
+class BuildFailure(RuntimeError):
+    pass
+
+
+class RollbackRuntime:
+    def __init__(self, *, close_error: BaseException | None = None) -> None:
+        self.model = object()
+        self.model_name = "rollback-model"
+        self.close_error = close_error
+        self.close_calls = 0
+
+    def effective_thinking(self, level: ThinkingLevel) -> str:
+        return level.value
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@pytest.mark.parametrize("failing_stage", ["pydantic", "runner", "services"])
+def test_default_builder_rolls_back_model_after_later_stage_failure(
+    monkeypatch: MonkeyPatch,
+    failing_stage: str,
+) -> None:
+    original = BuildFailure(f"{failing_stage}-SECRET")
+    runtime = RollbackRuntime()
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        deepseek_api_key=SecretStr("builder-secret-key"),
+    )
+    fake_pydantic = cast(PydanticFetchRuntime, object())
+    fake_runner = cast(FetchAgentRunner, object())
+
+    def settings_factory() -> Settings:
+        return settings
+
+    def create_runtime(_: Settings) -> ModelRuntime:
+        return cast(ModelRuntime, runtime)
+
+    def create_pydantic(*args: object, **kwargs: object) -> PydanticFetchRuntime:
+        if failing_stage == "pydantic":
+            raise original
+        return fake_pydantic
+
+    def create_runner(**kwargs: object) -> FetchAgentRunner:
+        if failing_stage == "runner":
+            raise original
+        return fake_runner
+
+    def create_services(**kwargs: object) -> Never:
+        raise original
+
+    def configure(_: Settings) -> bool:
+        return False
+
+    monkeypatch.setattr(main, "Settings", settings_factory)
+    monkeypatch.setattr(main, "configure_observability", configure)
+    monkeypatch.setattr(main, "create_model_runtime", create_runtime)
+    monkeypatch.setattr(main, "PydanticFetchRuntime", create_pydantic)
+    monkeypatch.setattr(main, "FetchAgentRunner", create_runner)
+    monkeypatch.setattr(main, "AppServices", create_services)
+
+    with pytest.raises(BuildFailure) as caught, TestClient(main.create_app()):
+        pass
+
+    assert caught.value is original
+    assert runtime.close_calls == 1
+
+
+def test_default_builder_cleanup_failures_do_not_replace_build_error(
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "ROLLBACK-CLEANUP-SECRET"
+    original = BuildFailure("ORIGINAL-BUILD-SECRET")
+    runtime = RollbackRuntime(close_error=RuntimeError(secret))
+    flush_calls = 0
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        deepseek_api_key=SecretStr("builder-secret-key"),
+        logfire_token=SecretStr("logfire-secret-token"),
+    )
+
+    def settings_factory() -> Settings:
+        return settings
+
+    def create_runtime(_: Settings) -> ModelRuntime:
+        return cast(ModelRuntime, runtime)
+
+    def fail_pydantic(*args: object, **kwargs: object) -> Never:
+        raise original
+
+    def configure(_: Settings) -> bool:
+        return True
+
+    def fail_flush(*args: object, **kwargs: object) -> Never:
+        nonlocal flush_calls
+        flush_calls += 1
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(main, "Settings", settings_factory)
+    monkeypatch.setattr(main, "configure_observability", configure)
+    monkeypatch.setattr(main, "create_model_runtime", create_runtime)
+    monkeypatch.setattr(main, "PydanticFetchRuntime", fail_pydantic)
+    monkeypatch.setattr(main.logfire, "force_flush", fail_flush)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.main"),
+        pytest.raises(BuildFailure) as caught,
+        TestClient(main.create_app()),
+    ):
+        pass
+
+    assert caught.value is original
+    assert runtime.close_calls == 1
+    assert flush_calls == 1
+    assert secret not in caplog.text
+    assert "ORIGINAL-BUILD-SECRET" not in caplog.text
+    assert caplog.text.count("RuntimeError") == 2
