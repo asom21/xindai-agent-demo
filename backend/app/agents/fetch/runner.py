@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from pydantic import HttpUrl
+from pydantic import HttpUrl, PrivateAttr
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -23,6 +23,7 @@ from app.agents.fetch.models import (
     IntentResult,
     MaterialType,
     OtherMaterialResult,
+    OtherTag,
     ThinkingLevel,
 )
 from app.agents.fetch.router import (
@@ -71,6 +72,10 @@ _LOGGER = logging.getLogger(__name__)
 type ExternalEmitter = Callable[[RunEvent], Awaitable[None] | None]
 type FetchValidator = Callable[[FetchBusinessResult, IntentResult], FetchBusinessResult]
 type UsageLimitsSource = UsageLimits | Callable[[], UsageLimits]
+type _EventPersistenceState = Literal["persisted", "absent", "unknown"]
+
+_OTHER_TAGS_CHECK = "other.tags_match_run_one"
+_OTHER_ORIGINAL_TAGS_CHECK = "other.original_tags_match_run_one"
 
 
 class EffectiveThinkingResolver(Protocol):
@@ -90,8 +95,49 @@ class _RunStoreFailure(RuntimeError):
     pass
 
 
+class _RunStoreReconciliationFailure(_RunStoreFailure):
+    def __init__(
+        self,
+        cancellation: asyncio.CancelledError | None = None,
+    ) -> None:
+        super().__init__()
+        self.cancellation = cancellation
+
+
+class _PersistedAppendCancellation(RuntimeError):
+    def __init__(self, cancellation: asyncio.CancelledError) -> None:
+        super().__init__()
+        self.cancellation = cancellation
+
+
 class _ExternalEmitFailure(RuntimeError):
     pass
+
+
+class _ValidatedOtherMaterialResult(OtherMaterialResult):
+    _original_tags: tuple[OtherTag, ...] = PrivateAttr(default_factory=tuple)
+    _source_error_message: str | None = PrivateAttr(default=None)
+
+    @property
+    def original_tags(self) -> tuple[OtherTag, ...]:
+        return self._original_tags
+
+    @property
+    def source_error_message(self) -> str | None:
+        return self._source_error_message
+
+    @classmethod
+    def from_validated(
+        cls,
+        result: OtherMaterialResult,
+        *,
+        original_tags: list[OtherTag],
+        source_error_message: str | None,
+    ) -> _ValidatedOtherMaterialResult:
+        trusted = cls.model_validate(result.model_dump(mode="python", warnings="none"))
+        trusted._original_tags = tuple(original_tags)
+        trusted._source_error_message = source_error_message
+        return trusted
 
 
 def _require_financial_result(
@@ -152,10 +198,73 @@ def _validate_other(
         raise TypeError("other route returned a non-other result")
     if result.document_type != intent.document_type:
         raise ValueError("other result material type does not match intent")
+    if isinstance(result, _ValidatedOtherMaterialResult):
+        original_tags = list(result.original_tags)
+        source_error_message = result.source_error_message
+    else:
+        original_tags = list(result.tags)
+        source_error_message = result.error_message
     validated = validate_other_material(result, intent.tags)
-    if validated.tags == intent.tags:
-        return validated
-    return validated.model_copy(update={"tags": list(intent.tags)})
+    if validated.validation is None:
+        raise RuntimeError("other validation summary is missing")
+
+    tags_mismatched = original_tags != intent.tags
+    checks = [
+        check.model_copy(
+            update={
+                "name": _OTHER_ORIGINAL_TAGS_CHECK,
+                "status": "failed" if tags_mismatched else "passed",
+            }
+        )
+        if check.name == _OTHER_TAGS_CHECK
+        else check
+        for check in validated.validation.checks
+    ]
+    if any(check.status == "failed" for check in checks):
+        validation_status = "failed"
+    elif any(check.status == "skipped" for check in checks):
+        validation_status = "partial"
+    else:
+        validation_status = "passed"
+
+    updates: dict[str, object] = {
+        "tags": list(intent.tags),
+        "status": "success" if validation_status == "passed" else "validation_warning",
+        "validation": validated.validation.model_copy(
+            update={"status": validation_status, "checks": checks}
+        ),
+    }
+    if tags_mismatched:
+        original_json = json.dumps(
+            [tag.value for tag in original_tags],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        normalized_json = json.dumps(
+            [tag.value for tag in intent.tags],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        provenance = "；".join(
+            (
+                f"原始 tags（模型提取）：{original_json}",
+                f"已规范化为 Run 1 tags：{normalized_json}",
+            )
+        )
+        updates["error_message"] = (
+            provenance
+            if source_error_message is None
+            else f"{source_error_message}；{provenance}"
+        )
+    else:
+        updates["error_message"] = source_error_message
+
+    normalized = validated.model_copy(update=updates)
+    return _ValidatedOtherMaterialResult.from_validated(
+        normalized,
+        original_tags=original_tags,
+        source_error_message=source_error_message,
+    )
 
 
 DEFAULT_FETCH_VALIDATORS: Mapping[str, FetchValidator] = MappingProxyType(
@@ -251,9 +360,7 @@ class FetchAgentRunner:
             async with self._trace_manager.run_span(str(run_id)) as trace:
                 record.trace_id = trace.trace_id
                 record.span_id = trace.span_id
-                record.logfire_url = (
-                    None if trace.logfire_url is None else HttpUrl(trace.logfire_url)
-                )
+                record.logfire_url = self._safe_logfire_url(trace.logfire_url)
                 await self._emit(
                     RunEvent(
                         run_id=run_id,
@@ -385,7 +492,16 @@ class FetchAgentRunner:
                     ),
                 )
                 await self._update_completed_record(record)
-                await self._append_event(completed)
+                try:
+                    await self._append_event(completed)
+                except _RunStoreReconciliationFailure as reconciliation_failure:
+                    completion_persisted = True
+                    if reconciliation_failure.cancellation is not None:
+                        raise reconciliation_failure.cancellation from None
+                    raise InternalError(stage="run") from None
+                except _PersistedAppendCancellation as persisted_cancellation:
+                    completion_persisted = True
+                    raise persisted_cancellation.cancellation from None
                 completion_persisted = True
                 await self._emit_external(emit, completed)
                 return business_result
@@ -635,6 +751,15 @@ class FetchAgentRunner:
         configured = source() if callable(source) else source
         return copy(configured)
 
+    def _safe_logfire_url(self, value: str | None) -> HttpUrl | None:
+        if value is None:
+            return None
+        try:
+            return HttpUrl(value)
+        except ValueError as error:
+            self._log_error_type("trace URL validation", error)
+            return None
+
     @staticmethod
     def _build_prompt(request: FetchRunRequest) -> str:
         return json.dumps(
@@ -660,11 +785,59 @@ class FetchAgentRunner:
     async def _append_event(self, event: RunEvent) -> None:
         try:
             await self._run_store.append_event(event.run_id, event)
-        except asyncio.CancelledError:
+            return
+        except asyncio.CancelledError as cancellation:
+            state = await self._event_persistence_state(event)
+            if state == "persisted":
+                raise _PersistedAppendCancellation(cancellation) from None
+            if state == "unknown":
+                raise _RunStoreReconciliationFailure(cancellation) from None
             raise
         except Exception as error:
             self._log_error_type("run store append event", error)
+            append_error = error
+
+        state = await self._event_persistence_state(event)
+        if state == "persisted":
+            return
+        if state == "unknown":
+            raise _RunStoreReconciliationFailure() from append_error
+
+        try:
+            await self._run_store.append_event(event.run_id, event)
+        except asyncio.CancelledError as cancellation:
+            state = await self._event_persistence_state(event)
+            if state == "persisted":
+                raise _PersistedAppendCancellation(cancellation) from None
+            if state == "unknown":
+                raise _RunStoreReconciliationFailure(cancellation) from None
+            raise
+        except Exception as error:
+            self._log_error_type("run store append event retry", error)
+            state = await self._event_persistence_state(event)
+            if state == "persisted":
+                return
+            if state == "unknown":
+                raise _RunStoreReconciliationFailure() from error
             raise _RunStoreFailure() from error
+
+    async def _event_persistence_state(
+        self,
+        expected: RunEvent,
+    ) -> _EventPersistenceState:
+        try:
+            record = await self._run_store.get(expected.run_id)
+        except asyncio.CancelledError as error:
+            self._log_error_type("run store event reconciliation", error)
+            return "unknown"
+        except Exception as error:
+            self._log_error_type("run store event reconciliation", error)
+            return "unknown"
+        if record is None:
+            return "absent"
+        if any(event.event_id == expected.event_id for event in record.events):
+            return "persisted"
+        return "absent"
 
     async def _update_record(self, record: RunRecord) -> None:
         try:
@@ -676,19 +849,61 @@ class FetchAgentRunner:
             raise _RunStoreFailure() from error
 
     async def _update_completed_record(self, record: RunRecord) -> None:
+        await self._update_terminal_record(record, retry_cancellation=False)
+
+    async def _update_terminal_record(
+        self,
+        record: RunRecord,
+        *,
+        retry_cancellation: bool,
+    ) -> None:
+        for attempt in range(2):
+            try:
+                await self._update_record(record)
+                return
+            except asyncio.CancelledError:
+                if retry_cancellation and await self._terminal_record_is_persisted(record):
+                    return
+                if not retry_cancellation or attempt == 1:
+                    raise
+            except _RunStoreFailure:
+                if await self._terminal_record_is_persisted(record):
+                    return
+                if attempt == 1:
+                    raise
+
+    async def _terminal_record_is_persisted(self, expected: RunRecord) -> bool:
         try:
-            await self._update_record(record)
-        except _RunStoreFailure:
-            await self._update_record(record)
+            record = await self._run_store.get(expected.run_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._log_error_type("run store terminal reconciliation", error)
+            return False
+        if record is None:
+            return False
+        return record.model_dump(
+            mode="python",
+            exclude={"events"},
+            warnings="none",
+        ) == expected.model_dump(
+            mode="python",
+            exclude={"events"},
+            warnings="none",
+        )
 
     async def _update_cancelled_record(self, record: RunRecord) -> None:
-        try:
-            await self._update_record(record)
-        except asyncio.CancelledError:
-            await self._update_record(record)
+        await self._update_terminal_record(record, retry_cancellation=True)
 
     async def _emit(self, event: RunEvent, emit: ExternalEmitter) -> None:
-        await self._append_event(event)
+        try:
+            await self._append_event(event)
+        except _RunStoreReconciliationFailure as reconciliation_failure:
+            if reconciliation_failure.cancellation is not None:
+                raise reconciliation_failure.cancellation from None
+            raise
+        except _PersistedAppendCancellation as persisted_cancellation:
+            raise persisted_cancellation.cancellation from None
         await self._emit_external(emit, event)
 
     async def _emit_external(self, emit: ExternalEmitter, event: RunEvent) -> None:
@@ -736,8 +951,21 @@ class FetchAgentRunner:
         if status == "cancelled":
             await self._update_cancelled_record(record)
         else:
-            await self._update_record(record)
-        await self._append_event(failure_event)
+            await self._update_terminal_record(record, retry_cancellation=False)
+        try:
+            await self._append_event(failure_event)
+        except _RunStoreReconciliationFailure as reconciliation_failure:
+            self._log_error_type(
+                "terminal store reconciliation",
+                reconciliation_failure,
+            )
+            return
+        except _PersistedAppendCancellation as persisted_cancellation:
+            self._log_error_type(
+                "terminal store append",
+                persisted_cancellation.cancellation,
+            )
+            return
 
         if emit is not None:
             try:

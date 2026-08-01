@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -23,8 +23,10 @@ from app.agents.fetch.models import (
     OtherTag,
     StatementPeriod,
     ThinkingLevel,
+    ValidationCheck,
+    ValidationSummary,
 )
-from app.agents.fetch.router import FetchRoute, FetchRouteTable
+from app.agents.fetch.router import FetchRoute, FetchRouteTable, ValidatorId
 from app.agents.fetch.runner import (
     DEFAULT_FETCH_VALIDATORS,
     FetchAgentRunner,
@@ -42,7 +44,12 @@ from app.core.errors import (
     UsageLimitExceededError,
 )
 from app.observability.tracing import TraceHandle, TraceManager
-from app.runtime.events import PublicEventData, RunEvent, RunRecord, UsageSnapshot
+from app.runtime.events import (
+    PublicEventData,
+    RunEvent,
+    RunRecord,
+    UsageSnapshot,
+)
 from app.runtime.model import ModelRuntime
 from app.runtime.pydantic_runtime import (
     BusinessRuntimeRunResult,
@@ -255,8 +262,12 @@ class FakeThinkingResolver:
 
 
 class FakeTraceManager:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        logfire_url_template: str = "https://trace.example/{run_id}",
+    ) -> None:
         self.run_ids: list[str] = []
+        self.logfire_url_template = logfire_url_template
 
     @asynccontextmanager
     async def run_span(self, run_id: str) -> AsyncGenerator[TraceHandle]:
@@ -264,7 +275,7 @@ class FakeTraceManager:
         yield TraceHandle(
             trace_id="1" * 32,
             span_id="2" * 16,
-            logfire_url=f"https://trace.example/{run_id}",
+            logfire_url=self.logfire_url_template.format(run_id=run_id),
         )
 
 
@@ -489,6 +500,38 @@ async def test_trace_metadata_is_written_to_run_record(
     assert str(record.logfire_url) == f"https://trace.example/{record.run_id}"
 
 
+@pytest.mark.parametrize(
+    "unsafe_logfire_url",
+    [
+        "ftp://example.com/trace",
+        "/trace/abc",
+        "trace/{run_id}",
+    ],
+)
+async def test_invalid_trace_url_is_ignored_without_failing_business_run(
+    unsafe_logfire_url: str,
+    fetch_runner: FetchAgentRunner,
+    trace_manager: FakeTraceManager,
+    sample_request: FetchRunRequest,
+    run_store: InMemoryRunStore,
+    emitted_events: list[RunEvent],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace_manager.logfire_url_template = unsafe_logfire_url
+
+    with caplog.at_level(logging.ERROR, logger="app.agents.fetch.runner"):
+        result = await fetch_runner.run(sample_request, emit=emitted_events.append)
+
+    record = await _stored_record(run_store, emitted_events)
+    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert record.status == "completed"
+    assert record.logfire_url is None
+    assert "ValidationError" in caplog.text
+    assert "ftp://example.com/trace" not in caplog.text
+    assert "/trace/abc" not in caplog.text
+    assert "trace/" not in caplog.text
+
+
 async def test_completed_business_result_excludes_platform_metadata(
     fetch_runner: FetchAgentRunner,
     sample_request: FetchRunRequest,
@@ -694,35 +737,198 @@ async def test_other_result_tags_are_pinned_to_intent_tags(
     fake_runtime: FakeRuntime,
     sample_request: FetchRunRequest,
 ) -> None:
-    fake_runtime.intent_output = IntentResult(
+    intent = IntentResult(
         document_type=MaterialType.OTHER,
         tags=[OtherTag.FINANCIAL_INFORMATION],
         confidence=0.8,
         reason_summary="其他材料",
     )
-    fake_runtime.extraction_output = OtherMaterialResult(
+    extracted = OtherMaterialResult(
         result_kind="other_material",
         tags=[OtherTag.OPERATIONS_AND_PRODUCTS],
         summary="摘要",
         sections=[],
+        error_message="保留模型提示",
     )
+    fake_runtime.intent_output = intent
+    fake_runtime.extraction_output = extracted
 
     result = await fetch_runner.run(sample_request, emit=AsyncMock())
 
     assert isinstance(result, OtherMaterialResult)
+    assert extracted.tags == [OtherTag.OPERATIONS_AND_PRODUCTS]
     assert result.tags == [OtherTag.FINANCIAL_INFORMATION]
     assert result.status == "validation_warning"
+    assert result.error_message == (
+        '保留模型提示；原始 tags（模型提取）：["经营与产品信息"]；'
+        '已规范化为 Run 1 tags：["财务信息"]'
+    )
+    assert result.validation is not None
+    tags_check = next(
+        check
+        for check in result.validation.checks
+        if check.name == "other.original_tags_match_run_one"
+    )
+    assert tags_check.status == "failed"
+
+    validated_again = DEFAULT_FETCH_VALIDATORS[ValidatorId.OTHER_MATERIAL](result, intent)
+
+    assert validated_again == result
+
+
+def test_other_result_with_matching_tags_is_pure_and_idempotent() -> None:
+    intent = IntentResult(
+        document_type=MaterialType.OTHER,
+        tags=[OtherTag.FINANCIAL_INFORMATION],
+        confidence=0.8,
+        reason_summary="其他材料",
+    )
+    extracted = OtherMaterialResult(
+        result_kind="other_material",
+        status="validation_warning",
+        tags=[OtherTag.FINANCIAL_INFORMATION],
+        summary="摘要",
+        sections=[],
+        validation=ValidationSummary(
+            status="failed",
+            checks=[
+                ValidationCheck(
+                    name="other.original_tags_match_run_one",
+                    status="failed",
+                )
+            ],
+        ),
+    )
+    original_dump = extracted.model_dump()
+
+    validated = DEFAULT_FETCH_VALIDATORS[ValidatorId.OTHER_MATERIAL](extracted, intent)
+    validated_again = DEFAULT_FETCH_VALIDATORS[ValidatorId.OTHER_MATERIAL](validated, intent)
+
+    assert isinstance(validated, OtherMaterialResult)
+    assert isinstance(validated_again, OtherMaterialResult)
+    assert extracted.model_dump() == original_dump
+    assert validated.tags == intent.tags
+    assert validated.status == "success"
+    assert validated.error_message is None
+    assert validated.validation is not None
+    tags_check = next(
+        check
+        for check in validated.validation.checks
+        if check.name == "other.original_tags_match_run_one"
+    )
+    assert tags_check.status == "passed"
+    assert validated_again == validated
 
 
 class FailCompletedEventOnceStore(InMemoryRunStore):
     def __init__(self) -> None:
         super().__init__()
         self.failed = False
+        self.completed_append_attempts = 0
 
     async def append_event(self, run_id: UUID, event: RunEvent) -> None:
-        if event.event_type == "run.completed" and not self.failed:
-            self.failed = True
-            raise OSError("SECRET store path")
+        if event.event_type == "run.completed":
+            self.completed_append_attempts += 1
+            if not self.failed:
+                self.failed = True
+                raise OSError("SECRET store path")
+        await super().append_event(run_id, event)
+
+
+class PostCommitCompletedEventOnceStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+        self.completed_append_attempts = 0
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.completed":
+            self.completed_append_attempts += 1
+            await super().append_event(run_id, event)
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("SECRET post-commit append failure")
+            return
+        await super().append_event(run_id, event)
+
+
+class CancelPostCommitCompletedEventOnceStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed_append_attempts = 0
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.completed":
+            self.completed_append_attempts += 1
+            await super().append_event(run_id, event)
+            raise asyncio.CancelledError("SECRET post-commit completed cancellation")
+        await super().append_event(run_id, event)
+
+
+class PostCommitCompletedEventWithUnknownReconciliationStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed_append_attempts = 0
+        self.reconciliation_failed = False
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.completed":
+            self.completed_append_attempts += 1
+            await super().append_event(run_id, event)
+            if self.completed_append_attempts == 1:
+                raise OSError("SECRET post-commit completed append")
+            return
+        await super().append_event(run_id, event)
+
+    async def get(self, run_id: UUID) -> RunRecord | None:
+        record = await super().get(run_id)
+        if (
+            record is not None
+            and any(event.event_type == "run.completed" for event in record.events)
+            and not self.reconciliation_failed
+        ):
+            self.reconciliation_failed = True
+            raise OSError("SECRET reconciliation read")
+        return record
+
+
+class CancelPostCommitCompletedEventWithUnknownReconciliationStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed_append_attempts = 0
+        self.reconciliation_failed = False
+        self.cancellation = asyncio.CancelledError(
+            "SECRET post-commit completed cancellation"
+        )
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.completed":
+            self.completed_append_attempts += 1
+            await super().append_event(run_id, event)
+            raise self.cancellation
+        await super().append_event(run_id, event)
+
+    async def get(self, run_id: UUID) -> RunRecord | None:
+        record = await super().get(run_id)
+        if (
+            record is not None
+            and any(event.event_type == "run.completed" for event in record.events)
+            and not self.reconciliation_failed
+        ):
+            self.reconciliation_failed = True
+            raise OSError("SECRET reconciliation read")
+        return record
+
+
+class AlwaysFailCompletedEventStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.completed_append_attempts = 0
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.completed":
+            self.completed_append_attempts += 1
+            raise OSError("SECRET persistent completed append")
         await super().append_event(run_id, event)
 
 
@@ -747,6 +953,25 @@ class AlwaysFailCompletedUpdateStore(InMemoryRunStore):
         if record.status == "completed":
             self.completed_update_attempts += 1
             raise OSError("SECRET persistent completed update")
+        await super().update(record)
+
+
+class PostCommitThenFailTerminalUpdateStore(InMemoryRunStore):
+    def __init__(
+        self,
+        target_status: Literal["completed", "failed", "cancelled"],
+    ) -> None:
+        super().__init__()
+        self.target_status = target_status
+        self.terminal_update_attempts = 0
+
+    async def update(self, record: RunRecord) -> None:
+        if record.status == self.target_status:
+            self.terminal_update_attempts += 1
+            if self.terminal_update_attempts == 1:
+                await super().update(record)
+                raise OSError("SECRET post-commit terminal update")
+            raise OSError("SECRET terminal update retry failure")
         await super().update(record)
 
 
@@ -799,19 +1024,65 @@ class FailFailedTerminalUpdateOnceStore(InMemoryRunStore):
         await super().update(record)
 
 
+class FailCancelledTerminalUpdateOnceStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled_update_attempts = 0
+
+    async def update(self, record: RunRecord) -> None:
+        if record.status == "cancelled":
+            self.cancelled_update_attempts += 1
+            if self.cancelled_update_attempts == 1:
+                raise OSError("SECRET cancelled update")
+        await super().update(record)
+
+
 class FailFailedTerminalAppendOnceStore(InMemoryRunStore):
     def __init__(self) -> None:
         super().__init__()
         self.failed = False
+        self.failed_append_attempts = 0
 
     async def append_event(self, run_id: UUID, event: RunEvent) -> None:
-        if event.event_type == "run.failed" and not self.failed:
-            self.failed = True
-            raise OSError("SECRET failed terminal append")
+        if event.event_type == "run.failed":
+            self.failed_append_attempts += 1
+            if not self.failed:
+                self.failed = True
+                raise OSError("SECRET failed terminal append")
         await super().append_event(run_id, event)
 
 
-async def test_store_failure_does_not_emit_or_leave_fake_completion(
+class PostCommitFailedTerminalAppendOnceStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+        self.failed_append_attempts = 0
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.failed":
+            self.failed_append_attempts += 1
+            await super().append_event(run_id, event)
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("SECRET post-commit failed append")
+            return
+        await super().append_event(run_id, event)
+
+
+class CancelPostCommitFailedTerminalAppendOnceStore(InMemoryRunStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed_append_attempts = 0
+
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.failed":
+            self.failed_append_attempts += 1
+            await super().append_event(run_id, event)
+            raise asyncio.CancelledError("SECRET post-commit failed cancellation")
+        await super().append_event(run_id, event)
+
+
+async def test_completed_append_precommit_failure_retries_once(
     fake_runtime: FakeRuntime,
     route_table: FetchRouteTable,
     conversation_store: InMemoryConversationStore,
@@ -833,15 +1104,220 @@ async def test_store_failure_does_not_emit_or_leave_fake_completion(
     )
     emitted: list[RunEvent] = []
 
-    with pytest.raises(InternalError):
-        await runner.run(sample_request, emit=emitted.append)
+    result = await runner.run(sample_request, emit=emitted.append)
 
-    assert all(event.event_type != "run.completed" for event in emitted)
+    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert run_store.completed_append_attempts == 2
     run_id = emitted[0].run_id
     record = await run_store.get(run_id)
     assert record is not None
+    assert record.status == "completed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert [event.event_type for event in terminal_events] == ["run.completed"]
+    assert [event.event_type for event in emitted].count("run.completed") == 1
+
+
+async def test_completed_append_postcommit_failure_is_reconciled(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    run_store = PostCommitCompletedEventOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    result = await runner.run(sample_request, emit=emitted.append)
+
+    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert run_store.completed_append_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "completed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].event_type == "run.completed"
+    assert [event.event_type for event in emitted].count("run.completed") == 1
+
+
+async def test_completed_append_postcommit_cancellation_keeps_single_completed_terminal(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    run_store = CancelPostCommitCompletedEventOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert run_store.completed_append_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "completed"
+    assert record.error is None
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert [event.event_type for event in terminal_events] == ["run.completed"]
+    assert all(event.event_type != "run.completed" for event in emitted)
+
+
+async def test_completed_append_unknown_reconciliation_does_not_retry_or_flip_terminal(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    run_store = PostCommitCompletedEventWithUnknownReconciliationStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.agents.fetch.runner"),
+        pytest.raises(InternalError) as error_info,
+    ):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value.code == "internal_error"
+    assert run_store.completed_append_attempts == 1
+    assert "OSError" in caplog.text
+    assert "SECRET" not in caplog.text
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "completed"
+    assert record.error is None
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert [event.event_type for event in terminal_events] == ["run.completed"]
+    assert all(event.event_type != "run.completed" for event in emitted)
+
+
+async def test_completed_append_cancelled_unknown_reconciliation_preserves_completion(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    run_store = CancelPostCommitCompletedEventWithUnknownReconciliationStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.agents.fetch.runner"),
+        pytest.raises(asyncio.CancelledError) as error_info,
+    ):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value is run_store.cancellation
+    assert run_store.completed_append_attempts == 1
+    assert "OSError" in caplog.text
+    assert "SECRET" not in caplog.text
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "completed"
+    assert record.error is None
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert [event.event_type for event in terminal_events] == ["run.completed"]
+    assert all(event.event_type != "run.completed" for event in emitted)
+
+
+async def test_completed_append_permanent_failure_becomes_single_internal_failure(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    run_store = AlwaysFailCompletedEventStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(InternalError) as error_info:
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value.code == "internal_error"
+    assert run_store.completed_append_attempts == 2
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
     assert record.status == "failed"
-    assert record.events[-1].event_type == "run.failed"
+    assert record.error is not None
+    assert record.error.code == "internal_error"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert [event.event_type for event in terminal_events] == ["run.failed"]
+    assert all(event.event_type != "run.completed" for event in emitted)
 
 
 async def test_completed_update_failure_does_not_append_second_terminal(
@@ -877,6 +1353,41 @@ async def test_completed_update_failure_does_not_append_second_terminal(
     ]
     assert [event.event_type for event in terminal_events] == ["run.completed"]
     assert [event.event_type for event in emitted].count("run.completed") == 1
+
+
+async def test_completed_update_postcommit_failure_is_reconciled_before_retry(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    run_store = PostCommitThenFailTerminalUpdateStore("completed")
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    result = await runner.run(sample_request, emit=emitted.append)
+
+    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert run_store.terminal_update_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "completed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert [event.event_type for event in terminal_events] == ["run.completed"]
 
 
 async def test_persistent_completed_update_failure_is_internal_and_not_emitted(
@@ -1035,13 +1546,7 @@ async def test_persistent_cancelled_store_failure_is_safe_and_never_completed(
     assert all(event.event_type not in {"run.completed", "run.failed"} for event in record.events)
 
 
-@pytest.mark.parametrize(
-    "run_store",
-    [FailFailedTerminalUpdateOnceStore(), FailFailedTerminalAppendOnceStore()],
-    ids=["update", "append"],
-)
-async def test_terminal_store_failure_is_not_silently_replaced_by_business_error(
-    run_store: InMemoryRunStore,
+async def test_failed_terminal_update_transient_failure_recovers_consistently(
     fake_runtime: FakeRuntime,
     route_table: FetchRouteTable,
     conversation_store: InMemoryConversationStore,
@@ -1050,6 +1555,7 @@ async def test_terminal_store_failure_is_not_silently_replaced_by_business_error
     sample_request: FetchRunRequest,
 ) -> None:
     fake_runtime.intent_error = RuntimeError("intent model failed")
+    run_store = FailFailedTerminalUpdateOnceStore()
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
@@ -1063,17 +1569,257 @@ async def test_terminal_store_failure_is_not_silently_replaced_by_business_error
     )
     emitted: list[RunEvent] = []
 
-    with pytest.raises(InternalError) as error_info:
+    with pytest.raises(IntentRunFailedError) as error_info:
         await runner.run(sample_request, emit=emitted.append)
 
-    assert error_info.value.code == "internal_error"
+    assert error_info.value.code == "intent_run_failed"
     record = await run_store.get(emitted[0].run_id)
     assert record is not None
+    assert record.status == "failed"
+    assert record.error is not None
+    assert record.error.code == "intent_run_failed"
     terminal_events = [
         event for event in record.events if event.event_type in {"run.completed", "run.failed"}
     ]
-    assert len(terminal_events) <= 1
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "failed"
+
+
+async def test_failed_terminal_update_postcommit_failure_is_reconciled_before_retry(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    fake_runtime.intent_error = RuntimeError("intent model failed")
+    run_store = PostCommitThenFailTerminalUpdateStore("failed")
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(IntentRunFailedError):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert run_store.terminal_update_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "failed"
+    assert record.error is not None
+    assert record.error.code == "intent_run_failed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "failed"
+
+
+async def test_failed_terminal_append_precommit_failure_recovers_consistently(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    fake_runtime.intent_error = RuntimeError("intent model failed")
+    run_store = FailFailedTerminalAppendOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(IntentRunFailedError):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert run_store.failed_append_attempts == 2
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "failed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "failed"
+    assert [event.event_type for event in emitted].count("run.failed") == 1
+
+
+async def test_failed_terminal_append_postcommit_failure_is_reconciled(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    fake_runtime.intent_error = RuntimeError("intent model failed")
+    run_store = PostCommitFailedTerminalAppendOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(IntentRunFailedError):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert run_store.failed_append_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "failed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "failed"
+    assert [event.event_type for event in emitted].count("run.failed") == 1
+
+
+async def test_failed_terminal_append_postcommit_cancellation_keeps_failed_terminal(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    fake_runtime.intent_error = RuntimeError("intent model failed")
+    run_store = CancelPostCommitFailedTerminalAppendOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(IntentRunFailedError):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert run_store.failed_append_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "failed"
+    assert record.error is not None
+    assert record.error.code == "intent_run_failed"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "failed"
     assert all(event.event_type != "run.failed" for event in emitted)
+
+
+async def test_cancelled_terminal_update_transient_store_failure_recovers(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    original_cancellation = asyncio.CancelledError("original cancellation")
+    fake_runtime.intent_error = original_cancellation
+    run_store = FailCancelledTerminalUpdateOnceStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(asyncio.CancelledError) as error_info:
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value is original_cancellation
+    assert run_store.cancelled_update_attempts == 2
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "cancelled"
+    assert record.error is not None
+    assert record.error.code == "client_disconnected"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "cancelled"
+
+
+async def test_cancelled_terminal_update_postcommit_failure_is_reconciled_before_retry(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    original_cancellation = asyncio.CancelledError("original cancellation")
+    fake_runtime.intent_error = original_cancellation
+    run_store = PostCommitThenFailTerminalUpdateStore("cancelled")
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        validators=DEFAULT_FETCH_VALIDATORS,
+        conversation_store=conversation_store,
+        run_store=cast(RunStore, run_store),
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        usage_limits=UsageLimits(request_limit=8),
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(asyncio.CancelledError) as error_info:
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert error_info.value is original_cancellation
+    assert run_store.terminal_update_attempts == 1
+    record = await run_store.get(emitted[0].run_id)
+    assert record is not None
+    assert record.status == "cancelled"
+    assert record.error is not None
+    assert record.error.code == "client_disconnected"
+    terminal_events = [
+        event for event in record.events if event.event_type in {"run.completed", "run.failed"}
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0].status == "cancelled"
 
 
 async def test_external_emit_failure_keeps_stable_internal_error(
