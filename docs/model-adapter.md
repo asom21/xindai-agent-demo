@@ -98,10 +98,18 @@ API key 只从环境变量或本机 `.env` 读取。不要把真实值写进源�
 PowerShell 中可以用当前进程的环境变量请求 models endpoint。下面的命令不会输出密钥本身：
 
 ```powershell
+$baseUrl = if ($env:DEEPSEEK_BASE_URL) {
+  ($env:DEEPSEEK_BASE_URL).TrimEnd('/')
+} else {
+  'https://api.deepseek.com'
+}
 $headers = @{ Authorization = "Bearer $env:DEEPSEEK_API_KEY" }
-Invoke-RestMethod -Method Get -Uri "https://api.deepseek.com/models" -Headers $headers |
+Invoke-RestMethod -Method Get -Uri "$baseUrl/models" -Headers $headers |
   Select-Object -ExpandProperty data
 ```
+
+连接检查与应用使用同一个 `DEEPSEEK_BASE_URL`。环境变量为空时才回退公开默认地址；`TrimEnd('/')`
+避免配置值自带尾斜杠时生成双斜杠。命令只把 key 放入 Authorization header，不打印 key。
 
 如果 `DEEPSEEK_API_KEY` 为空，应用仍能启动并提供目录类接口；`POST /api/agents/fetch/runs` 会在建立
 SSE 前返回 HTTP 503 和 `model_not_configured`。

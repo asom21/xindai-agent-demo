@@ -82,15 +82,15 @@ SHA-256；下面用全零值表示字段形状，实际值会随 Skill 内容变
   "items": [
     {
       "id": "account-statement-extraction",
-      "description": "从结构化文档区块逐行提取账户流水。",
+      "description": "从结构化 OCR 或文档区块中逐行提取银行、支付宝或微信支付流水，并保持原始字段与列顺序。",
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "business",
-      "material_types": ["Bank_Statement", "Alipay_Statement", "WeChatPay_Statement"]
+      "material_types": ["Alipay_Statement", "Bank_Statement", "WeChatPay_Statement"]
     },
     {
       "id": "balance-sheet-extraction",
-      "description": "提取资产负债表结构化字段。",
+      "description": "从结构化财务报表区块中完整提取资产负债表多年度科目，并保留固定行次、同义词、坐标与勾稽语义。",
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "business",
@@ -98,7 +98,7 @@ SHA-256；下面用全零值表示字段形状，实际值会随 Skill 内容变
     },
     {
       "id": "cash-flow-statement-extraction",
-      "description": "提取现金流量表结构化字段。",
+      "description": "从结构化财务报表区块中完整提取现金流量表多年度科目，并保留三类活动、固定行次、方向与勾稽公式。",
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "business",
@@ -106,30 +106,30 @@ SHA-256；下面用全零值表示字段形状，实际值会随 Skill 内容变
     },
     {
       "id": "document-type-routing",
-      "description": "识别材料类型并输出受控意图。",
+      "description": "识别结构化文档的主材料类型；综合授信或尽调材料归为 other，并为 other 返回受控信息标签。",
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "intent",
       "material_types": [
-        "Valueadded_invoice",
+        "Alipay_Statement",
+        "Balance_Sheet",
+        "Bank_Statement",
+        "Business_License",
+        "Cash_Flow_Statement",
         "Common_invoice",
+        "ID_Card",
+        "Income_Statement",
         "Quota_invoice",
         "Taxi_invoice",
         "Train_ticket",
-        "ID_Card",
-        "Business_License",
-        "Balance_Sheet",
-        "Cash_Flow_Statement",
-        "Income_Statement",
-        "Bank_Statement",
-        "Alipay_Statement",
+        "Valueadded_invoice",
         "WeChatPay_Statement",
         "other"
       ]
     },
     {
       "id": "income-statement-extraction",
-      "description": "提取利润表结构化字段。",
+      "description": "从结构化财务报表区块中完整提取利润表多期间科目，并保留固定行次、加减语义、坐标与利润勾稽公式。",
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "business",
@@ -137,7 +137,7 @@ SHA-256；下面用全零值表示字段形状，实际值会随 Skill 内容变
     },
     {
       "id": "other-material-handling",
-      "description": "处理已识别为 other 的综合材料。",
+      "description": "处理 Run1 已识别为 other 的综合材料或确实无法归类材料，并输出受控标签、摘要和原文分段。",
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "business",
