@@ -12,6 +12,8 @@ import type {
 import { ResultPanel } from "./ResultPanel";
 import { RunMetrics } from "./RunMetrics";
 
+const RESULT_IDENTITY = "run-1";
+
 const financial: FinancialStatementResult = {
   result_kind: "financial_statement",
   status: "validation_warning",
@@ -78,7 +80,7 @@ const transactionRows = (count: number): TransactionRow[] =>
 describe("ResultPanel", () => {
   it("renders financial basics, year switching, fields, and validation badge", async () => {
     const user = userEvent.setup();
-    render(<ResultPanel result={financial} />);
+    render(<ResultPanel result={financial} resultIdentity={RESULT_IDENTITY} />);
 
     expect(screen.getByText("星河科技")).toBeInTheDocument();
     expect(screen.getByText("校验部分通过")).toBeInTheDocument();
@@ -106,7 +108,7 @@ describe("ResultPanel", () => {
       ],
       confidence_score: 96,
     };
-    render(<ResultPanel result={account} />);
+    render(<ResultPanel result={account} resultIdentity={RESULT_IDENTITY} />);
 
     expect(screen.getByText("账户名称")).toBeInTheDocument();
     expect(screen.getByText("2026-01-01")).toBeInTheDocument();
@@ -116,7 +118,12 @@ describe("ResultPanel", () => {
 
   it("paginates large account statements with correct navigation boundaries", async () => {
     const user = userEvent.setup();
-    render(<ResultPanel result={accountResult(transactionRows(120))} />);
+    render(
+      <ResultPanel
+        result={accountResult(transactionRows(120))}
+        resultIdentity={RESULT_IDENTITY}
+      />,
+    );
 
     const previous = screen.getByRole("button", { name: "上一页" });
     const next = screen.getByRole("button", { name: "下一页" });
@@ -138,8 +145,68 @@ describe("ResultPanel", () => {
     expect(next).toBeDisabled();
   });
 
+  it("resets account pagination when a new run returns the same result kind", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ResultPanel
+        result={accountResult(transactionRows(120))}
+        resultIdentity={RESULT_IDENTITY}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(screen.getByText("第 2 / 3 页 · 共 120 条")).toBeInTheDocument();
+
+    rerender(
+      <ResultPanel
+        result={accountResult(transactionRows(120))}
+        resultIdentity="run-2"
+      />,
+    );
+
+    expect(screen.getByText("第 1 / 3 页 · 共 120 条")).toBeInTheDocument();
+    expect(screen.getByText("流水-001")).toBeInTheDocument();
+  });
+
+  it("resets the selected financial year when a new run returns the same result kind", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ResultPanel result={financial} resultIdentity={RESULT_IDENTITY} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "2025" }));
+    expect(screen.getByText("200.00")).toBeInTheDocument();
+
+    const nextFinancial: FinancialStatementResult = {
+      ...financial,
+      periods: [
+        {
+          report_year: "2026",
+          fields: [
+            {
+              ...financial.periods[0].fields[0],
+              field_id: "cash-2026",
+              value: "300.00",
+            },
+          ],
+        },
+        financial.periods[1],
+      ],
+    };
+    rerender(<ResultPanel result={nextFinancial} resultIdentity="run-2" />);
+
+    expect(screen.getByText("300.00")).toBeInTheDocument();
+    expect(screen.queryByText("200.00")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "2026" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
   it("shows an explicit empty state for an account statement without transactions", () => {
-    render(<ResultPanel result={accountResult([])} />);
+    render(
+      <ResultPanel result={accountResult([])} resultIdentity={RESULT_IDENTITY} />,
+    );
 
     expect(screen.getByText("暂无交易流水")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "上一页" })).not.toBeInTheDocument();
@@ -159,6 +226,7 @@ describe("ResultPanel", () => {
       render(
         <ResultPanel
           result={accountResult([{ row_index: 1, cells }])}
+          resultIdentity={RESULT_IDENTITY}
         />,
       ),
     ).not.toThrow();
@@ -176,7 +244,7 @@ describe("ResultPanel", () => {
         { title: "主营业务", content: "软件服务", confidence: 93, page_indexes: [1] },
       ],
     };
-    render(<ResultPanel result={other} />);
+    render(<ResultPanel result={other} resultIdentity={RESULT_IDENTITY} />);
 
     expect(screen.getByText("主体与股权信息")).toBeInTheDocument();
     expect(screen.getByText("这是一份公司介绍材料。")).toBeInTheDocument();

@@ -11,6 +11,7 @@ import type {
 
 interface ResultPanelProps {
   result: FetchBusinessResult;
+  resultIdentity: string | undefined;
 }
 
 const ACCOUNT_PAGE_SIZE = 50;
@@ -202,10 +203,14 @@ const OtherResult = ({ result }: { result: OtherMaterialResult }) => (
   </>
 );
 
-export const ResultPanel = ({ result }: ResultPanelProps) => (
+export const ResultPanel = ({ result, resultIdentity }: ResultPanelProps) => (
   <section className="result-panel" aria-label="取数结果">
-    {result.result_kind === "financial_statement" && <FinancialResult result={result} />}
-    {result.result_kind === "account_statement" && <AccountResult result={result} />}
+    {result.result_kind === "financial_statement" && (
+      <FinancialResult key={resultIdentity} result={result} />
+    )}
+    {result.result_kind === "account_statement" && (
+      <AccountResult key={resultIdentity} result={result} />
+    )}
     {result.result_kind === "other_material" && <OtherResult result={result} />}
   </section>
 );

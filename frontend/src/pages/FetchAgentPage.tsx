@@ -177,7 +177,12 @@ export const FetchAgentPage = () => {
               </p>
             )}
 
-            {fetchRun.result && <ResultPanel result={fetchRun.result} />}
+            {fetchRun.result && (
+              <ResultPanel
+                result={fetchRun.result}
+                resultIdentity={fetchRun.metrics.runId}
+              />
+            )}
             {(fetchRun.metrics.runId || fetchRun.metrics.usage) && (
               <RunMetrics
                 model={fetchRun.model}

@@ -1,17 +1,33 @@
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from types import TracebackType
 from typing import Any, Never
 
 import logfire
 import pytest
-from opentelemetry.trace import SpanContext, TraceFlags, TraceState
+from logfire.types import ExceptionCallbackHelper
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanContext, Status, StatusCode, TraceFlags, TraceState
 from pydantic import SecretStr
 from pydantic_ai import Agent, InstrumentationSettings
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pytest import LogCaptureFixture, MonkeyPatch
 
 from app.core.config import Settings
-from app.observability.tracing import TraceHandle, TraceManager, configure_observability
+from app.core.errors import IntentRunFailedError
+from app.observability.tracing import (
+    TraceHandle,
+    TraceManager,
+    _PydanticInstrumentationTracer,  # pyright: ignore[reportPrivateUsage]
+    _sanitize_recorded_exception,  # pyright: ignore[reportPrivateUsage]
+    configure_observability,
+)
 
 
 class _CurrentSpan:
@@ -62,6 +78,58 @@ class _SpanManager:
 
 class _ObservabilityAbort(BaseException):
     pass
+
+
+class _StatusFailingSpan:
+    def set_status(self, status: StatusCode) -> Never:
+        del status
+        raise _ObservabilityAbort("status write failed")
+
+
+class _StatusFailingTracer:
+    @contextmanager
+    def start_as_current_span(
+        self,
+        *args: object,
+        **kwargs: object,
+    ) -> Generator[_StatusFailingSpan, None, None]:
+        del args, kwargs
+        yield _StatusFailingSpan()
+
+
+class _CallbackFailingSpan:
+    def __init__(self, failing_operation: str) -> None:
+        self.failing_operation = failing_operation
+        self.attributes: dict[str, object] = {}
+        self.status = Status(StatusCode.ERROR, "private status")
+
+    def set_attributes(self, attributes: object) -> None:
+        del attributes
+        self._fail_if("set_attributes")
+
+    def set_status(self, status: object) -> None:
+        del status
+        self._fail_if("set_status")
+
+    def add_event(self, name: str, attributes: object) -> None:
+        del name, attributes
+        self._fail_if("add_event")
+
+    def _fail_if(self, operation: str) -> None:
+        if self.failing_operation == operation:
+            raise _ObservabilityAbort(f"{operation} failed")
+
+
+_PRIVATE_EXCEPTION_MARKER = "PRIVATE_EXCEPTION_CONTEXT_MUST_NOT_EXPORT_4f9c"
+
+
+def _exported_span_text(span: ReadableSpan) -> str:
+    values = [span.name, span.status.description or ""]
+    values.extend(str(value) for value in (span.attributes or {}).values())
+    for event in span.events:
+        values.append(event.name)
+        values.extend(str(value) for value in (event.attributes or {}).values())
+    return "\n".join(values)
 
 
 def _settings(token: str | None) -> Settings:
@@ -197,8 +265,136 @@ def test_logfire_configuration_disables_content_capture(monkeypatch: MonkeyPatch
     assert captured["token"] == "top-secret-token"
     assert captured["send_to_logfire"] == "if-token-present"
     assert captured["service_name"] == "xindai-agent-demo"
+    assert isinstance(captured["advanced"], logfire.AdvancedOptions)
+    assert captured["advanced"].exception_callback is not None
     assert isinstance(captured["settings"], InstrumentationSettings)
     assert captured["settings"].include_content is False
+
+
+def test_pydantic_status_failure_does_not_replace_business_exception(
+    caplog: LogCaptureFixture,
+) -> None:
+    tracer = _PydanticInstrumentationTracer(_StatusFailingTracer())  # type: ignore[arg-type]
+    original = ValueError("business error")
+
+    with pytest.raises(ValueError) as caught, tracer.start_as_current_span(
+        "security-probe"
+    ):
+        raise original
+
+    assert caught.value is original
+    assert "status write failed" not in caplog.text
+    assert "_ObservabilityAbort" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "failing_operation",
+    ["set_attributes", "set_status", "add_event"],
+)
+def test_exception_callback_disables_default_recording_before_best_effort_writes(
+    caplog: LogCaptureFixture,
+    failing_operation: str,
+) -> None:
+    helper = ExceptionCallbackHelper(
+        span=_CallbackFailingSpan(failing_operation),  # type: ignore[arg-type]
+        exception=RuntimeError(_PRIVATE_EXCEPTION_MARKER),
+        event_attributes={},
+    )
+
+    _sanitize_recorded_exception(helper)
+
+    assert helper.create_issue is False
+    assert _PRIVATE_EXCEPTION_MARKER not in caplog.text
+    assert "_ObservabilityAbort" in caplog.text
+
+
+async def test_run_span_exports_only_sanitized_business_error_metadata(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    exporter = InMemorySpanExporter()
+    local_logfire = logfire.configure(
+        local=True,
+        send_to_logfire=False,
+        console=False,
+        additional_span_processors=[SimpleSpanProcessor(exporter)],
+    )
+    monkeypatch.setattr(logfire, "span", local_logfire.span)
+    manager = TraceManager(token="configured", url_template=None, enabled=True)
+
+    with pytest.raises(IntentRunFailedError):
+        async with manager.run_span("11111111-1111-4111-8111-111111111111"):
+            try:
+                raise RuntimeError(_PRIVATE_EXCEPTION_MARKER)
+            except RuntimeError as cause:
+                raise IntentRunFailedError() from cause
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    span = spans[0]
+    exported_text = _exported_span_text(span)
+    assert _PRIVATE_EXCEPTION_MARKER not in exported_text
+    assert (
+        span.status.description is None
+        or _PRIVATE_EXCEPTION_MARKER not in span.status.description
+    )
+    assert span.attributes is not None
+    assert span.attributes["error.type"] == "IntentRunFailedError"
+    assert span.attributes["error.code"] == "intent_run_failed"
+    assert span.attributes["error.stage"] == "intent"
+    for event in span.events:
+        assert _PRIVATE_EXCEPTION_MARKER not in str(event.attributes or {})
+
+
+async def test_pydantic_instrumentation_exports_spans_without_raw_exception_context(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    exporter = InMemorySpanExporter()
+    captured: dict[str, InstrumentationSettings] = {}
+    configure_logfire = logfire.configure
+
+    def fake_configure(**kwargs: object) -> None:
+        advanced = kwargs["advanced"]
+        assert isinstance(advanced, logfire.AdvancedOptions)
+        configure_logfire(
+            send_to_logfire=False,
+            console=False,
+            inspect_arguments=False,
+            advanced=advanced,
+            additional_span_processors=[SimpleSpanProcessor(exporter)],
+        )
+
+    def capture_instrumentation(settings: InstrumentationSettings) -> None:
+        captured["settings"] = settings
+
+    monkeypatch.setattr(logfire, "configure", fake_configure)
+    monkeypatch.setattr(Agent, "instrument_all", capture_instrumentation)
+    assert configure_observability(_settings("token")) is True
+
+    async def failing_model(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> ModelResponse:
+        del messages, info
+        raise RuntimeError(_PRIVATE_EXCEPTION_MARKER)
+
+    agent = Agent(
+        FunctionModel(function=failing_model, model_name="failing-model"),
+        name="security-probe",
+        capabilities=[Instrumentation(settings=captured["settings"])],
+    )
+    with pytest.raises(RuntimeError, match=_PRIVATE_EXCEPTION_MARKER):
+        await agent.run("safe prompt")
+
+    spans = exporter.get_finished_spans()
+    assert {span.name for span in spans} == {
+        "chat failing-model",
+        "invoke_agent security-probe",
+    }
+    assert all(_PRIVATE_EXCEPTION_MARKER not in _exported_span_text(span) for span in spans)
+    assert all(span.status.status_code is StatusCode.ERROR for span in spans)
+    assert all(span.status.description is None for span in spans)
+    assert all((span.attributes or {}).get("error.type") == "RuntimeError" for span in spans)
+    assert all(len(span.events) == 1 for span in spans)
 
 
 def test_configuration_without_token_does_not_call_logfire(monkeypatch: MonkeyPatch) -> None:
@@ -543,8 +739,14 @@ async def test_business_base_exception_is_propagated_even_if_span_suppresses_it(
             raise original
 
     assert caught.value is original
-    assert span_manager.exit_calls[0][0] is _BusinessAbort
-    assert span_manager.exit_calls[0][1] is original
+    exported_type, exported_error, exported_traceback = span_manager.exit_calls[0]
+    assert exported_type is not _BusinessAbort
+    assert exported_error is not original
+    assert exported_error is not None
+    assert str(exported_error) == "instrumented operation failed"
+    assert exported_error.__cause__ is None
+    assert exported_error.__context__ is None
+    assert exported_traceback is None
 
 
 async def test_business_exception_wins_when_span_exit_also_fails(
