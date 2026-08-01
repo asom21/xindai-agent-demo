@@ -114,6 +114,62 @@ const RESULT_KEYS = new Map<string, ReadonlySet<string>>([
     ]),
   ],
 ]);
+const MATERIAL_TYPES = new Set([
+  "Valueadded_invoice",
+  "Common_invoice",
+  "Quota_invoice",
+  "Taxi_invoice",
+  "Train_ticket",
+  "ID_Card",
+  "Business_License",
+  "Balance_Sheet",
+  "Cash_Flow_Statement",
+  "Income_Statement",
+  "Bank_Statement",
+  "Alipay_Statement",
+  "WeChatPay_Statement",
+  "other",
+]);
+const OTHER_TAGS = new Set([
+  "主体与股权信息",
+  "治理与人员信息",
+  "经营与产品信息",
+  "合作与资信信息",
+  "财务信息",
+]);
+const SOURCE_FIELD_KEYS = new Set(["name", "value", "confidence", "bbox"]);
+const AMOUNT_FIELD_KEYS = new Set([
+  "field_id",
+  "label",
+  "row_no",
+  "section",
+  "calculation_role",
+  "sign",
+  "value",
+  "confidence",
+  "bbox",
+]);
+const STATEMENT_SECTIONS = new Set([
+  "current_assets",
+  "noncurrent_assets",
+  "current_liabilities",
+  "noncurrent_liabilities",
+  "equity",
+  "balance_sheet_reconciliation",
+  "operating_cash_flow",
+  "investing_cash_flow",
+  "financing_cash_flow",
+  "cash_reconciliation",
+  "income_statement",
+  "other",
+]);
+const CALCULATION_ROLES = new Set([
+  "header",
+  "component",
+  "subtotal",
+  "total",
+  "memo",
+]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -130,6 +186,136 @@ const isNullableNonNegativeNumber = (value: unknown): boolean =>
   value === undefined ||
   value === null ||
   (typeof value === "number" && Number.isFinite(value) && value >= 0);
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+const isConfidence = (value: unknown): boolean =>
+  typeof value === "number" &&
+  Number.isInteger(value) &&
+  value >= 0 &&
+  value <= 100;
+
+const isBoundingBox = (value: unknown): boolean =>
+  Array.isArray(value) &&
+  value.length === 4 &&
+  value.every((item) => typeof item === "number" && Number.isFinite(item)) &&
+  value[2] >= value[0] &&
+  value[3] >= value[1];
+
+const isSourceField = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, SOURCE_FIELD_KEYS) &&
+  typeof value.name === "string" &&
+  value.name.length > 0 &&
+  isConfidence(value.confidence) &&
+  (value.value === undefined || value.value === null || typeof value.value === "string") &&
+  (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
+
+const isAmountField = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, AMOUNT_FIELD_KEYS) &&
+  typeof value.field_id === "string" &&
+  typeof value.label === "string" &&
+  typeof value.row_no === "string" &&
+  typeof value.section === "string" &&
+  STATEMENT_SECTIONS.has(value.section) &&
+  typeof value.calculation_role === "string" &&
+  CALCULATION_ROLES.has(value.calculation_role) &&
+  (value.sign === undefined || value.sign === -1 || value.sign === 1) &&
+  (value.value === undefined || value.value === null || typeof value.value === "string") &&
+  isConfidence(value.confidence) &&
+  (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
+
+const isStatementPeriod = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, new Set(["report_year", "report_date", "fields"])) &&
+  typeof value.report_year === "string" &&
+  /^[0-9]{4}$/.test(value.report_year) &&
+  (value.report_date === undefined ||
+    value.report_date === null ||
+    typeof value.report_date === "string") &&
+  Array.isArray(value.fields) &&
+  value.fields.every(isAmountField);
+
+const isValidationCheck = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(
+    value,
+    new Set(["name", "status", "expected", "actual", "difference", "missing_fields"]),
+  ) &&
+  typeof value.name === "string" &&
+  value.name.length > 0 &&
+  (value.status === "passed" ||
+    value.status === "failed" ||
+    value.status === "skipped") &&
+  (value.expected === undefined ||
+    value.expected === null ||
+    typeof value.expected === "string") &&
+  (value.actual === undefined ||
+    value.actual === null ||
+    typeof value.actual === "string") &&
+  (value.difference === undefined ||
+    value.difference === null ||
+    typeof value.difference === "string") &&
+  (value.missing_fields === undefined || isStringArray(value.missing_fields));
+
+const isValidationSummary = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, new Set(["status", "checks", "missing_fields"])) &&
+  (value.status === "passed" ||
+    value.status === "failed" ||
+    value.status === "partial") &&
+  Array.isArray(value.checks) &&
+  value.checks.every(isValidationCheck) &&
+  (value.missing_fields === undefined || isStringArray(value.missing_fields));
+
+const isIntentResult = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(
+    value,
+    new Set(["document_type", "tags", "confidence", "reason_summary"]),
+  ) &&
+  typeof value.document_type === "string" &&
+  MATERIAL_TYPES.has(value.document_type) &&
+  Array.isArray(value.tags) &&
+  value.tags.every((tag) => typeof tag === "string" && OTHER_TAGS.has(tag)) &&
+  typeof value.confidence === "number" &&
+  Number.isFinite(value.confidence) &&
+  value.confidence >= 0 &&
+  value.confidence <= 1 &&
+  typeof value.reason_summary === "string" &&
+  value.reason_summary.length > 0;
+
+const hasValidOptionalResultFields = (value: Record<string, unknown>): boolean =>
+  (value.validation === undefined ||
+    value.validation === null ||
+    isValidationSummary(value.validation)) &&
+  (value.error_message === undefined ||
+    value.error_message === null ||
+    typeof value.error_message === "string");
+
+const isTransactionRow = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, new Set(["row_index", "cells"])) &&
+  typeof value.row_index === "number" &&
+  Number.isInteger(value.row_index) &&
+  value.row_index > 0 &&
+  Array.isArray(value.cells) &&
+  value.cells.length > 0 &&
+  value.cells.every(isSourceField);
+
+const isExtractedSection = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, new Set(["title", "content", "confidence", "page_indexes"])) &&
+  typeof value.title === "string" &&
+  typeof value.content === "string" &&
+  isConfidence(value.confidence) &&
+  (value.page_indexes === undefined ||
+    (Array.isArray(value.page_indexes) &&
+      value.page_indexes.every(
+        (pageIndex) => typeof pageIndex === "number" && Number.isInteger(pageIndex),
+      )));
 
 const isUsageSnapshot = (value: unknown): value is UsageSnapshot =>
   isRecord(value) &&
@@ -170,25 +356,44 @@ const isBusinessResult = (value: unknown): boolean => {
   if (typeof value.document_type !== "string") {
     return false;
   }
+  if (!hasValidOptionalResultFields(value)) {
+    return false;
+  }
   if (value.result_kind === "financial_statement") {
     return (
+      (value.document_type === "Balance_Sheet" ||
+        value.document_type === "Cash_Flow_Statement" ||
+        value.document_type === "Income_Statement") &&
       Array.isArray(value.report_info) &&
+      value.report_info.every(isSourceField) &&
       Array.isArray(value.periods) &&
-      typeof value.confidence_score === "number"
+      value.periods.length > 0 &&
+      value.periods.every(isStatementPeriod) &&
+      isConfidence(value.confidence_score)
     );
   }
   if (value.result_kind === "account_statement") {
     return (
+      (value.document_type === "Bank_Statement" ||
+        value.document_type === "Alipay_Statement" ||
+        value.document_type === "WeChatPay_Statement") &&
       Array.isArray(value.metadata) &&
+      value.metadata.every(isSourceField) &&
       Array.isArray(value.columns) &&
+      value.columns.length > 0 &&
+      value.columns.every((column) => typeof column === "string") &&
       Array.isArray(value.transactions) &&
-      typeof value.confidence_score === "number"
+      value.transactions.every(isTransactionRow) &&
+      isConfidence(value.confidence_score)
     );
   }
   return (
+    value.document_type === "other" &&
     Array.isArray(value.tags) &&
+    value.tags.every((tag) => typeof tag === "string" && OTHER_TAGS.has(tag)) &&
     typeof value.summary === "string" &&
-    Array.isArray(value.sections)
+    Array.isArray(value.sections) &&
+    value.sections.every(isExtractedSection)
   );
 };
 
@@ -226,14 +431,14 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
   if (
     value.intent !== undefined &&
     value.intent !== null &&
-    !isRecord(value.intent)
+    !isIntentResult(value.intent)
   ) {
     return false;
   }
   if (
     value.validation !== undefined &&
     value.validation !== null &&
-    !isRecord(value.validation)
+    !isValidationSummary(value.validation)
   ) {
     return false;
   }
@@ -372,6 +577,13 @@ export const openFetchRun = async (
       consumeChunk(decoder.decode(value, { stream: true }));
     }
     // An unterminated final frame remains in buffer and is intentionally ignored.
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {
+      // Preserve the original cancellation, protocol, or consumer error.
+    }
+    throw error;
   } finally {
     reader.releaseLock();
   }

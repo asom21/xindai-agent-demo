@@ -215,14 +215,23 @@ describe("HTTP and fetch Agent stream client", () => {
 
   it("surfaces invalid JSON event data as a safe stream protocol error", async () => {
     const secretPayload = "secret-customer-payload";
+    const cancel = vi.fn();
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        streamResponse([
-          new TextEncoder().encode(
-            `id: event-1\nevent: run.started\ndata: {${secretPayload}}\n\n`,
-          ),
-        ]),
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  `id: event-1\nevent: run.started\ndata: {${secretPayload}}\n\n`,
+                ),
+              );
+            },
+            cancel,
+          }),
+          { headers: { "Content-Type": "text/event-stream" } },
+        ),
       ),
     );
 
@@ -239,6 +248,46 @@ describe("HTTP and fetch Agent stream client", () => {
       message: "事件流数据不是有效的 JSON",
     });
     expect(String(thrown)).not.toContain(secretPayload);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels the stream without replacing an onEvent consumer error", async () => {
+    const event: RunEvent = {
+      event_id: "event-consumer",
+      run_id: "11111111-1111-4111-8111-111111111111",
+      timestamp: "2026-08-01T08:00:00Z",
+      event_type: "stage.started",
+      stage: "intent",
+      status: "running",
+      message: "正在执行",
+    };
+    const cancel = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  `id: event-consumer\nevent: stage.started\ndata: ${JSON.stringify(event)}\n\n`,
+                ),
+              );
+            },
+            cancel,
+          }),
+          { headers: { "Content-Type": "text/event-stream" } },
+        ),
+      ),
+    );
+    const consumerError = new Error("consumer stopped");
+
+    await expect(
+      openFetchRun(validRequest, () => {
+        throw consumerError;
+      }),
+    ).rejects.toBe(consumerError);
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("safely ignores an incomplete trailing frame when the stream ends", async () => {

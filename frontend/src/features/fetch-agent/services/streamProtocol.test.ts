@@ -212,6 +212,56 @@ describe("normalizeRunEventEnvelope", () => {
         }),
       },
     },
+    {
+      name: "malformed intent",
+      envelope: {
+        id: "event-intent-malformed",
+        type: "intent.completed",
+        data: runEvent("event-intent-malformed", "intent.completed", {
+          stage: "intent",
+          status: "completed",
+          data: { intent: {} as NonNullable<RunEvent["data"]>["intent"] },
+        }),
+      },
+    },
+    {
+      name: "malformed financial statement period",
+      envelope: {
+        id: "event-period-malformed",
+        type: "run.completed",
+        data: runEvent("event-period-malformed", "run.completed", {
+          status: "completed",
+          data: {
+            result: {
+              result_kind: "financial_statement",
+              status: "success",
+              document_type: "Balance_Sheet",
+              report_info: [],
+              periods: [null],
+              confidence_score: 90,
+            } as unknown as NonNullable<RunEvent["data"]>["result"],
+          },
+        }),
+      },
+    },
+    {
+      name: "malformed validation checks",
+      envelope: {
+        id: "event-validation-malformed",
+        type: "validation.completed",
+        data: runEvent("event-validation-malformed", "validation.completed", {
+          stage: "validation",
+          status: "completed",
+          data: {
+            validation: {
+              status: "passed",
+              checks: [{}],
+              missing_fields: [],
+            } as unknown as NonNullable<RunEvent["data"]>["validation"],
+          },
+        }),
+      },
+    },
   ])("raises a safe client protocol error for $name", ({ envelope }) => {
     expect(() => normalizeRunEventEnvelope(envelope)).toThrowError(
       expect.objectContaining<Partial<StreamProtocolError>>({
