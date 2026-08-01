@@ -72,7 +72,7 @@ _LOGGER = logging.getLogger(__name__)
 type ExternalEmitter = Callable[[RunEvent], Awaitable[None] | None]
 type FetchValidator = Callable[[FetchBusinessResult, IntentResult], FetchBusinessResult]
 type UsageLimitsSource = UsageLimits | Callable[[], UsageLimits]
-type _EventPersistenceState = Literal["persisted", "absent", "unknown"]
+type _PersistenceState = Literal["persisted", "absent", "unknown"]
 
 _OTHER_TAGS_CHECK = "other.tags_match_run_one"
 _OTHER_ORIGINAL_TAGS_CHECK = "other.original_tags_match_run_one"
@@ -491,7 +491,15 @@ class FetchAgentRunner:
                         result=business_result,
                     ),
                 )
-                await self._update_completed_record(record)
+                try:
+                    completed_update_cancellation = await self._update_completed_record(
+                        record
+                    )
+                except _RunStoreReconciliationFailure as reconciliation_failure:
+                    completion_persisted = True
+                    if reconciliation_failure.cancellation is not None:
+                        raise reconciliation_failure.cancellation from None
+                    raise InternalError(stage="run") from None
                 try:
                     await self._append_event(completed)
                 except _RunStoreReconciliationFailure as reconciliation_failure:
@@ -503,6 +511,8 @@ class FetchAgentRunner:
                     completion_persisted = True
                     raise persisted_cancellation.cancellation from None
                 completion_persisted = True
+                if completed_update_cancellation is not None:
+                    raise completed_update_cancellation from None
                 await self._emit_external(emit, completed)
                 return business_result
         except asyncio.CancelledError as cancellation:
@@ -533,6 +543,10 @@ class FetchAgentRunner:
                         run_started_at=run_started_at,
                     )
                     raise
+                except _RunStoreReconciliationFailure as reconciliation_failure:
+                    if reconciliation_failure.cancellation is not None:
+                        raise reconciliation_failure.cancellation from None
+                    raise InternalError(stage="run") from None
                 except _RunStoreFailure:
                     raise InternalError(stage="run") from None
             raise
@@ -557,6 +571,10 @@ class FetchAgentRunner:
                         run_started_at=run_started_at,
                     )
                     raise
+                except _RunStoreReconciliationFailure as reconciliation_failure:
+                    if reconciliation_failure.cancellation is not None:
+                        raise reconciliation_failure.cancellation from None
+                    raise InternalError(stage="run") from None
                 except _RunStoreFailure:
                     raise InternalError(stage="run") from None
             raise public_error from None
@@ -824,7 +842,7 @@ class FetchAgentRunner:
     async def _event_persistence_state(
         self,
         expected: RunEvent,
-    ) -> _EventPersistenceState:
+    ) -> _PersistenceState:
         try:
             record = await self._run_store.get(expected.run_id)
         except asyncio.CancelledError as error:
@@ -848,41 +866,55 @@ class FetchAgentRunner:
             self._log_error_type("run store update", error)
             raise _RunStoreFailure() from error
 
-    async def _update_completed_record(self, record: RunRecord) -> None:
-        await self._update_terminal_record(record, retry_cancellation=False)
+    async def _update_completed_record(
+        self,
+        record: RunRecord,
+    ) -> asyncio.CancelledError | None:
+        return await self._update_terminal_record(record, retry_cancellation=False)
 
     async def _update_terminal_record(
         self,
         record: RunRecord,
         *,
         retry_cancellation: bool,
-    ) -> None:
+    ) -> asyncio.CancelledError | None:
         for attempt in range(2):
             try:
                 await self._update_record(record)
-                return
-            except asyncio.CancelledError:
-                if retry_cancellation and await self._terminal_record_is_persisted(record):
-                    return
+                return None
+            except asyncio.CancelledError as cancellation:
+                state = await self._terminal_record_persistence_state(record)
+                if state == "persisted":
+                    return cancellation
+                if state == "unknown":
+                    raise _RunStoreReconciliationFailure(cancellation) from None
                 if not retry_cancellation or attempt == 1:
                     raise
-            except _RunStoreFailure:
-                if await self._terminal_record_is_persisted(record):
-                    return
+            except _RunStoreFailure as update_error:
+                state = await self._terminal_record_persistence_state(record)
+                if state == "persisted":
+                    return None
+                if state == "unknown":
+                    raise _RunStoreReconciliationFailure() from update_error
                 if attempt == 1:
                     raise
+        raise RuntimeError("terminal update retry loop exhausted")
 
-    async def _terminal_record_is_persisted(self, expected: RunRecord) -> bool:
+    async def _terminal_record_persistence_state(
+        self,
+        expected: RunRecord,
+    ) -> _PersistenceState:
         try:
             record = await self._run_store.get(expected.run_id)
-        except asyncio.CancelledError:
-            raise
+        except asyncio.CancelledError as error:
+            self._log_error_type("run store terminal reconciliation", error)
+            return "unknown"
         except Exception as error:
             self._log_error_type("run store terminal reconciliation", error)
-            return False
+            return "unknown"
         if record is None:
-            return False
-        return record.model_dump(
+            return "absent"
+        persisted = record.model_dump(
             mode="python",
             exclude={"events"},
             warnings="none",
@@ -891,6 +923,7 @@ class FetchAgentRunner:
             exclude={"events"},
             warnings="none",
         )
+        return "persisted" if persisted else "absent"
 
     async def _update_cancelled_record(self, record: RunRecord) -> None:
         await self._update_terminal_record(record, retry_cancellation=True)
