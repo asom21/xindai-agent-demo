@@ -899,7 +899,6 @@ export const fetchSkillCatalog = async (
     !isRecord(payload) ||
     !hasOnlyKeys(payload, SKILL_CATALOG_KEYS) ||
     !Array.isArray(payload.items) ||
-    payload.items.length !== 6 ||
     !payload.items.every(isSkillMetadata)
   ) {
     return invalidResponse(status);

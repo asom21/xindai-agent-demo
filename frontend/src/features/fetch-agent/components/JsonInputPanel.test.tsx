@@ -124,6 +124,30 @@ describe("JsonInputPanel", () => {
     expect(signal?.aborted).toBe(true);
   });
 
+  it("aborts and ignores an in-flight load when the panel becomes disabled", async () => {
+    const user = userEvent.setup();
+    let resolveRequest!: (value: DocumentPayload) => void;
+    loadExample.mockImplementation(
+      () => new Promise((resolve) => { resolveRequest = resolve; }),
+    );
+    const { onChange, rerender } = renderPanel();
+
+    await user.click(screen.getByRole("button", { name: "载入测试数据" }));
+    const signal = loadExample.mock.calls[0]?.[0];
+    expect(screen.getByRole("button", { name: "载入测试数据" })).toHaveTextContent(
+      "正在载入",
+    );
+
+    rerender(<JsonInputPanel value="[]" onChange={onChange} disabled />);
+
+    expect(signal?.aborted).toBe(true);
+    expect(screen.getByRole("button", { name: "载入测试数据" })).toHaveTextContent(
+      "载入测试数据",
+    );
+    await act(async () => resolveRequest([{ version: 2 }]));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("uses a native spellcheck-free textarea and disables every control", () => {
     renderPanel("[]", true);
     const textarea = screen.getByRole("textbox", { name: "测试 JSON" });

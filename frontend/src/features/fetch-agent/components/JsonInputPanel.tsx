@@ -51,6 +51,8 @@ export const JsonInputPanel = ({
   const lastLoadedValue = useRef<string | null>(null);
   const activeRequest = useRef<{ id: number; controller: AbortController } | null>(null);
   const requestId = useRef(0);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const validity = useMemo(() => inspectJson(value), [value]);
@@ -58,10 +60,23 @@ export const JsonInputPanel = ({
   useEffect(
     () => () => {
       requestId.current += 1;
-      activeRequest.current?.controller.abort();
+      const request = activeRequest.current;
+      activeRequest.current = null;
+      request?.controller.abort();
     },
     [],
   );
+
+  useEffect(() => {
+    if (!disabled || !activeRequest.current) {
+      return;
+    }
+    requestId.current += 1;
+    const request = activeRequest.current;
+    activeRequest.current = null;
+    request.controller.abort();
+    setLoading(false);
+  }, [disabled]);
 
   const load = async () => {
     activeRequest.current?.controller.abort();
@@ -72,7 +87,11 @@ export const JsonInputPanel = ({
     setLoadFailed(false);
     try {
       const payload = await fetchBalanceSheetExample(controller.signal);
-      if (controller.signal.aborted || activeRequest.current?.id !== id) {
+      if (
+        disabledRef.current ||
+        controller.signal.aborted ||
+        activeRequest.current?.id !== id
+      ) {
         return;
       }
       const formatted = JSON.stringify(payload, null, 2);

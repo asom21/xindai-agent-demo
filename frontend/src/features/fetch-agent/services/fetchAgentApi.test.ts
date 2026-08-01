@@ -31,6 +31,15 @@ const skillCatalog = {
   })),
 };
 
+const futureSkill = {
+  id: "future-material-extraction",
+  description: "Future Skill",
+  enabled: true,
+  content_hash: "7".repeat(64),
+  role: "business",
+  material_types: ["other"],
+};
+
 const holeWithExtraKey = new Array(1);
 Object.defineProperty(holeWithExtraKey, "extra", {
   value: 1,
@@ -146,15 +155,19 @@ describe("fetch Agent read-only API helpers", () => {
     await expect(fetchBalanceSheetExample()).rejects.toBe(abortError);
   });
 
-  it("accepts exactly six unique read-only Skill metadata items", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(skillCatalog)));
+  it.each([
+    ["empty", []],
+    ["five items", skillCatalog.items.slice(0, 5)],
+    ["six items", skillCatalog.items],
+    ["seven items", [...skillCatalog.items, futureSkill]],
+  ])("accepts a valid dynamic Skill catalog with %s", async (_name, items) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({ items })));
 
-    await expect(fetchSkillCatalog()).resolves.toEqual(skillCatalog);
+    await expect(fetchSkillCatalog()).resolves.toEqual({ items });
   });
 
   it.each([
     ["extra catalog field", { ...skillCatalog, content: "secret" }],
-    ["wrong item count", { items: skillCatalog.items.slice(0, 5) }],
     ["duplicate id", { items: skillCatalog.items.map((item, index) => index === 5 ? { ...item, id: skillCatalog.items[0].id } : item) }],
     ["unsafe id", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, id: "../secret" } : item) }],
     ["disabled", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, enabled: false } : item) }],
