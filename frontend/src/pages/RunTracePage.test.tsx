@@ -1,0 +1,408 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ApiError } from "../api/http";
+import { appRoutes } from "../app/routes";
+import { fetchRunTrace } from "../features/fetch-agent/services/fetchAgentApi";
+import type {
+  RunEvent,
+  RunRecordResponse,
+  UsageSnapshot,
+} from "../features/fetch-agent/types";
+
+vi.mock("../features/fetch-agent/services/fetchAgentApi", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../features/fetch-agent/services/fetchAgentApi")
+  >()),
+  fetchRunTrace: vi.fn(),
+}));
+
+const loadTrace = vi.mocked(fetchRunTrace);
+
+const RUN_ID = "11111111-1111-4111-8111-111111111111";
+const SECOND_RUN_ID = "22222222-2222-4222-8222-222222222222";
+const CONVERSATION_ID = "33333333-3333-4333-8333-333333333333";
+
+const usage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
+  requests: 0,
+  tool_calls: 0,
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  total_tokens: 0,
+  ...overrides,
+});
+
+const event = (
+  eventId: string,
+  eventType: RunEvent["event_type"],
+  overrides: Partial<RunEvent> = {},
+): RunEvent => ({
+  event_id: eventId,
+  run_id: RUN_ID,
+  timestamp: "2026-08-01T08:00:00Z",
+  event_type: eventType,
+  stage: "run",
+  status: "running",
+  message: "SECRET-RAW-CHAIN-MESSAGE",
+  ...overrides,
+});
+
+const validation = {
+  status: "passed" as const,
+  checks: [
+    {
+      name: "资产 = 负债 + 所有者权益",
+      status: "passed" as const,
+      expected: "1000.00",
+      actual: "1000.00",
+      difference: "0.00",
+      missing_fields: [],
+    },
+    {
+      name: "必填字段完整性",
+      status: "skipped" as const,
+      expected: null,
+      actual: null,
+      difference: null,
+      missing_fields: ["notes_payable"],
+    },
+  ],
+  missing_fields: ["notes_payable"],
+};
+
+const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordResponse => ({
+  run_id: RUN_ID,
+  conversation_id: CONVERSATION_ID,
+  status: "completed",
+  started_at: "2026-08-01T08:00:00Z",
+  duration_ms: 1530,
+  requested_thinking: "high",
+  effective_thinking: "medium",
+  model_name: "deepseek-v4-flash",
+  intent: {
+    document_type: "Balance_Sheet",
+    tags: [],
+    confidence: 0.98,
+    reason_summary: "SECRET-INTENT-REASON",
+  },
+  selected_skill_id: "balance-sheet-extraction",
+  intent_stage: {
+    name: "intent",
+    status: "completed",
+    duration_ms: 520,
+    usage: usage({
+      requests: 2,
+      tool_calls: 1,
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_read_tokens: 10,
+      cache_write_tokens: 5,
+      total_tokens: 120,
+    }),
+  },
+  extraction_stage: {
+    name: "extraction",
+    status: "completed",
+    duration_ms: 860,
+    usage: usage({
+      requests: 2,
+      tool_calls: 1,
+      input_tokens: 150,
+      output_tokens: 30,
+      cache_read_tokens: 20,
+      cache_write_tokens: 5,
+      total_tokens: 180,
+    }),
+  },
+  events: [
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1", "run.started", {
+      data: {
+        conversation_id: CONVERSATION_ID,
+        model: "deepseek-v4-flash",
+        requested_thinking: "high",
+        effective_thinking: "medium",
+      },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2", "capability.loaded", {
+      stage: "intent",
+      status: "completed",
+      data: { capability_id: "document-type-routing" },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3", "model.request.completed", {
+      stage: "intent",
+      status: "completed",
+      usage_delta: usage({ requests: 1, input_tokens: 60, output_tokens: 10, total_tokens: 70 }),
+      data: { model_request_count: 1 },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4", "model.request.completed", {
+      stage: "intent",
+      status: "completed",
+      usage_delta: usage({ requests: 1, tool_calls: 1, input_tokens: 40, output_tokens: 10, cache_read_tokens: 10, cache_write_tokens: 5, total_tokens: 50 }),
+      data: { model_request_count: 2 },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5", "skill.selected", {
+      stage: "router",
+      status: "completed",
+      data: { skill_id: "balance-sheet-extraction" },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6", "capability.loaded", {
+      stage: "extraction",
+      status: "completed",
+      data: { capability_id: "balance-sheet-extraction" },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7", "model.request.completed", {
+      stage: "extraction",
+      status: "completed",
+      usage_delta: usage({ requests: 1, input_tokens: 90, output_tokens: 15, total_tokens: 105 }),
+      data: { model_request_count: 3 },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8", "model.request.completed", {
+      stage: "extraction",
+      status: "completed",
+      usage_delta: usage({ requests: 1, tool_calls: 1, input_tokens: 60, output_tokens: 15, cache_read_tokens: 20, cache_write_tokens: 5, total_tokens: 75 }),
+      data: { model_request_count: 4 },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9", "validation.completed", {
+      stage: "validation",
+      status: "completed",
+      data: { validation },
+    }),
+    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10", "run.completed", {
+      status: "completed",
+      usage_delta: usage({
+        requests: 4,
+        tool_calls: 2,
+        input_tokens: 250,
+        output_tokens: 50,
+        cache_read_tokens: 30,
+        cache_write_tokens: 10,
+        total_tokens: 300,
+      }),
+      data: {
+        conversation_id: CONVERSATION_ID,
+        model: "deepseek-v4-flash",
+        requested_thinking: "high",
+        effective_thinking: "medium",
+        model_request_count: 4,
+        run_count: 2,
+        duration_ms: 1530,
+        result: {
+          result_kind: "other_material",
+          status: "success",
+          document_type: "other",
+          tags: [],
+          summary: "SECRET-COMPLETE-DOCUMENT-PAYLOAD",
+          sections: [],
+        },
+      },
+    }),
+  ],
+  usage: usage({
+    requests: 4,
+    tool_calls: 2,
+    input_tokens: 250,
+    output_tokens: 50,
+    cache_read_tokens: 30,
+    cache_write_tokens: 10,
+    total_tokens: 300,
+  }),
+  validation,
+  trace_id: "1".repeat(32),
+  span_id: "2".repeat(16),
+  logfire_url: `https://logfire.example/runs/${RUN_ID}`,
+  error: null,
+  ...overrides,
+});
+
+const renderTraceRoute = (runId = RUN_ID) => {
+  const router = createMemoryRouter(appRoutes, {
+    initialEntries: [`/runs/${runId}`],
+  });
+  return {
+    router,
+    ...render(<RouterProvider router={router} />),
+  };
+};
+
+afterEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("RunTracePage", () => {
+  it("通过生产路由展示两次 Run、Python 阶段、Capability、模型请求、Usage 与校验", async () => {
+    loadTrace.mockResolvedValue(sampleTrace());
+
+    renderTraceRoute();
+
+    expect(await screen.findByRole("heading", { name: "Run 1 · 意图识别" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "运行链路" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Python Router" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Run 2 · 结构化提取" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Python validation" })).toBeInTheDocument();
+    expect(screen.getByText("document-type-routing")).toBeInTheDocument();
+    expect(screen.getAllByText("balance-sheet-extraction").length).toBeGreaterThan(0);
+    expect(screen.getByText("模型请求 1")).toBeInTheDocument();
+    expect(screen.getByText("模型请求 4")).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "输入 Token" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "输出 Token" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "总 Token" })).toBeInTheDocument();
+    expect(screen.getByText("资产 = 负债 + 所有者权益")).toBeInTheDocument();
+    expect(screen.getByText("notes_payable")).toBeInTheDocument();
+    expect(screen.getByText("deepseek-v4-flash")).toBeInTheDocument();
+    expect(screen.getByText("high")).toBeInTheDocument();
+    expect(screen.getByText("medium")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回取数页" })).toHaveAttribute("href", "/agents/fetch");
+    expect(screen.queryByText("SECRET-RAW-CHAIN-MESSAGE")).not.toBeInTheDocument();
+    expect(screen.queryByText("SECRET-INTENT-REASON")).not.toBeInTheDocument();
+    expect(screen.queryByText("SECRET-COMPLETE-DOCUMENT-PAYLOAD")).not.toBeInTheDocument();
+    expect(loadTrace).toHaveBeenCalledTimes(1);
+    expect(loadTrace).toHaveBeenCalledWith(RUN_ID, expect.any(AbortSignal));
+  });
+
+  it("仅对后端已验证的非空 Logfire URL 显示安全新窗口链接", async () => {
+    loadTrace.mockResolvedValue(sampleTrace());
+    const first = renderTraceRoute();
+
+    const link = await screen.findByRole("link", { name: "在 Logfire 中查看" });
+    expect(link).toHaveAttribute("href", `https://logfire.example/runs/${RUN_ID}`);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noreferrer"));
+    first.unmount();
+
+    loadTrace.mockResolvedValue(sampleTrace({ logfire_url: null }));
+    renderTraceRoute();
+    expect(await screen.findByText("deepseek-v4-flash")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "运行链路" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "在 Logfire 中查看" })).not.toBeInTheDocument();
+  });
+
+  it("404 run_not_found 显示内存过期文案且不重试、不新建 Run", async () => {
+    loadTrace.mockRejectedValue(new ApiError("run_not_found", "SECRET-NOT-FOUND", 404));
+
+    renderTraceRoute();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("该运行不存在或服务已重启");
+    expect(screen.queryByText("SECRET-NOT-FOUND")).not.toBeInTheDocument();
+    expect(loadTrace).toHaveBeenCalledTimes(1);
+  });
+
+  it("加载中展示状态，普通错误只展示固定安全文案与公开 code", async () => {
+    let rejectRequest!: (reason: unknown) => void;
+    loadTrace.mockReturnValue(new Promise((_resolve, reject) => {
+      rejectRequest = reject;
+    }));
+
+    renderTraceRoute();
+    expect(screen.getByRole("status")).toHaveTextContent("正在加载运行链路");
+
+    await act(async () => {
+      rejectRequest(new ApiError("temporarily_unavailable", "SECRET-EXCEPTION-PAYLOAD", 503));
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("暂时无法加载运行链路，请稍后重试");
+    expect(alert).toHaveTextContent("temporarily_unavailable");
+    expect(alert).not.toHaveTextContent("SECRET-EXCEPTION-PAYLOAD");
+  });
+
+  it("卸载时中止请求且 AbortError 不形成错误回显", async () => {
+    let signal: AbortSignal | undefined;
+    loadTrace.mockImplementation((_runId, requestSignal) => {
+      signal = requestSignal;
+      return new Promise((_resolve, reject) => {
+        requestSignal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("SECRET-ABORT", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const view = renderTraceRoute();
+    await waitFor(() => expect(signal).toBeDefined());
+    view.unmount();
+    await act(async () => Promise.resolve());
+
+    expect(signal?.aborted).toBe(true);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("SECRET-ABORT")).not.toBeInTheDocument();
+  });
+
+  it("参数切换后旧请求即使晚到也不能覆盖新 Run", async () => {
+    let resolveFirst!: (trace: RunRecordResponse) => void;
+    let resolveSecond!: (trace: RunRecordResponse) => void;
+    loadTrace
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveFirst = resolve;
+      }))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        resolveSecond = resolve;
+      }));
+    const view = renderTraceRoute();
+
+    await act(async () => {
+      await view.router.navigate(`/runs/${SECOND_RUN_ID}`);
+    });
+    await act(async () => {
+      resolveSecond(sampleTrace({ run_id: SECOND_RUN_ID, model_name: "new-model" }));
+    });
+    expect(await screen.findByText("new-model")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirst(sampleTrace({ model_name: "stale-model" }));
+    });
+    expect(screen.queryByText("stale-model")).not.toBeInTheDocument();
+    expect(loadTrace).toHaveBeenCalledTimes(2);
+  });
+
+  it("缺失或非法 UUID 路由参数进入安全错误态且不发请求", async () => {
+    renderTraceRoute("not-a-uuid");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("运行标识无效，无法加载链路");
+    expect(loadTrace).not.toHaveBeenCalled();
+  });
+
+  it("阶段 Usage 与总计逐字段不一致时显示明确警告", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      usage: usage({
+        requests: 4,
+        tool_calls: 3,
+        input_tokens: 250,
+        output_tokens: 50,
+        cache_read_tokens: 31,
+        cache_write_tokens: 10,
+        total_tokens: 300,
+      }),
+    }));
+
+    renderTraceRoute();
+
+    const warning = await screen.findByRole("alert", { name: "Usage 合计警告" });
+    expect(warning).toHaveTextContent("阶段 Usage 合计与运行总计不一致");
+    expect(warning).toHaveTextContent("工具调用");
+    expect(warning).toHaveTextContent("缓存读取 Token");
+  });
+
+  it("失败记录只展示后端公开错误字段，不展示事件原文", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      status: "failed",
+      error: {
+        code: "validation_failed",
+        message: "结构化结果未通过校验",
+        stage: "validation",
+      },
+    }));
+
+    renderTraceRoute();
+
+    const region = await screen.findByRole("region", { name: "运行错误" });
+    expect(within(region).getByText("validation_failed")).toBeInTheDocument();
+    expect(region).toHaveTextContent("结构化结果未通过校验");
+    expect(region).toHaveTextContent("validation");
+    expect(screen.queryByText("SECRET-RAW-CHAIN-MESSAGE")).not.toBeInTheDocument();
+  });
+});

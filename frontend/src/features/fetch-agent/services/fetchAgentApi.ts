@@ -14,7 +14,9 @@ import type {
   RunEvent,
   RunEventStatus,
   RunEventType,
+  RunRecordResponse,
   RunStageName,
+  StageSnapshot,
   SkillCatalogResponse,
   SkillMetadata,
   UsageSnapshot,
@@ -216,6 +218,32 @@ const HEALTH_KEYS = new Set([
   "skill_count",
   "storage",
 ]);
+const RUN_RECORD_KEYS = new Set([
+  "run_id",
+  "conversation_id",
+  "status",
+  "started_at",
+  "duration_ms",
+  "requested_thinking",
+  "effective_thinking",
+  "model_name",
+  "intent",
+  "selected_skill_id",
+  "intent_stage",
+  "extraction_stage",
+  "events",
+  "usage",
+  "validation",
+  "trace_id",
+  "span_id",
+  "logfire_url",
+  "error",
+]);
+const STAGE_SNAPSHOT_KEYS = new Set(["name", "status", "duration_ms", "usage"]);
+const RUN_STATUSES = new Set(["pending", "running", "completed", "failed", "cancelled"]);
+const STAGE_STATUSES = new Set(["pending", "running", "completed", "failed", "cancelled"]);
+const TRACE_ID_PATTERN = /^[0-9a-f]{32}$/;
+const SPAN_ID_PATTERN = /^[0-9a-f]{16}$/;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -228,6 +256,13 @@ const hasOnlyKeys = (
   value: Record<string, unknown>,
   allowed: ReadonlySet<string>,
 ): boolean => Object.keys(value).every((key) => allowed.has(key));
+
+const hasExactKeys = (
+  value: Record<string, unknown>,
+  expected: ReadonlySet<string>,
+): boolean =>
+  Object.keys(value).length === expected.size &&
+  [...expected].every((key) => Object.prototype.hasOwnProperty.call(value, key));
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
@@ -631,6 +666,43 @@ const isPublicError = (value: unknown): value is PublicError =>
     (typeof value.stage === "string" &&
       RUN_STAGES.has(value.stage as RunStageName)));
 
+const isStageSnapshot = (
+  value: unknown,
+  expectedName: StageSnapshot["name"],
+): value is StageSnapshot =>
+  isRecord(value) &&
+  hasExactKeys(value, STAGE_SNAPSHOT_KEYS) &&
+  value.name === expectedName &&
+  typeof value.status === "string" &&
+  STAGE_STATUSES.has(value.status) &&
+  (value.duration_ms === null ||
+    (typeof value.duration_ms === "number" &&
+      Number.isFinite(value.duration_ms) &&
+      value.duration_ms >= 0)) &&
+  isUsageSnapshot(value.usage);
+
+const isSafeHttpUrl = (value: unknown): value is string => {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 2_083 ||
+    value.trim() !== value
+  ) {
+    return false;
+  }
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.hostname.length > 0 &&
+      url.username === "" &&
+      url.password === ""
+    );
+  } catch {
+    return false;
+  }
+};
+
 const isBusinessResult = (value: unknown): boolean => {
   if (!isRecord(value) || typeof value.result_kind !== "string") {
     return false;
@@ -811,6 +883,72 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     event.error != null,
 };
 
+const isRunRecordEvent = (value: unknown, runId: string): value is RunEvent => {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, RUN_EVENT_KEYS) ||
+    !isUuid(value.event_id) ||
+    value.run_id !== runId ||
+    !isTimezoneAwareIsoTimestamp(value.timestamp) ||
+    typeof value.event_type !== "string" ||
+    !isPublicRunEventType(value.event_type) ||
+    typeof value.stage !== "string" ||
+    !RUN_STAGES.has(value.stage as RunStageName) ||
+    typeof value.status !== "string" ||
+    !RUN_EVENT_STATUSES.has(value.status as RunEventStatus) ||
+    !isBoundedString(value.message, 1, 500) ||
+    (value.usage_delta !== undefined &&
+      value.usage_delta !== null &&
+      !isUsageSnapshot(value.usage_delta)) ||
+    (value.error !== undefined && value.error !== null && !isPublicError(value.error)) ||
+    (value.data !== undefined && value.data !== null && !isPublicEventData(value.data))
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const isRunRecordResponse = (value: unknown): value is RunRecordResponse => {
+  if (!isRecord(value) || !hasExactKeys(value, RUN_RECORD_KEYS)) {
+    return false;
+  }
+  const runId = value.run_id;
+  if (
+    !isUuid(runId) ||
+    !isUuid(value.conversation_id) ||
+    typeof value.status !== "string" ||
+    !RUN_STATUSES.has(value.status) ||
+    !isTimezoneAwareIsoTimestamp(value.started_at) ||
+    (value.duration_ms !== null &&
+      (typeof value.duration_ms !== "number" ||
+        !Number.isFinite(value.duration_ms) ||
+        value.duration_ms < 0)) ||
+    typeof value.requested_thinking !== "string" ||
+    !THINKING_LEVELS.has(value.requested_thinking) ||
+    (value.effective_thinking !== null &&
+      (typeof value.effective_thinking !== "string" ||
+        !EFFECTIVE_THINKING_LEVELS.has(value.effective_thinking))) ||
+    !isBoundedString(value.model_name, 1, 200) ||
+    (value.intent !== null && !isIntentResult(value.intent)) ||
+    (value.selected_skill_id !== null &&
+      !isBoundedString(value.selected_skill_id, 1, 200)) ||
+    (value.intent_stage !== null && !isStageSnapshot(value.intent_stage, "intent")) ||
+    (value.extraction_stage !== null &&
+      !isStageSnapshot(value.extraction_stage, "extraction")) ||
+    !Array.isArray(value.events) ||
+    !value.events.every((event) => isRunRecordEvent(event, runId)) ||
+    !isUsageSnapshot(value.usage) ||
+    (value.validation !== null && !isValidationSummary(value.validation)) ||
+    (value.trace_id !== null && !isPatternString(value.trace_id, TRACE_ID_PATTERN)) ||
+    (value.span_id !== null && !isPatternString(value.span_id, SPAN_ID_PATTERN)) ||
+    (value.logfire_url !== null && !isSafeHttpUrl(value.logfire_url)) ||
+    (value.error !== null && !isPublicError(value.error))
+  ) {
+    return false;
+  }
+  return true;
+};
+
 const invalidRunEvent = (): never => {
   throw new StreamProtocolError(
     "invalid_run_event",
@@ -915,6 +1053,24 @@ export const fetchHealthStatus = async (
 ): Promise<HealthStatus> => {
   const { payload, status } = await fetchJson("/health", signal);
   if (!isHealthStatus(payload)) {
+    return invalidResponse(status);
+  }
+  return payload;
+};
+
+export const fetchRunTrace = async (
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunRecordResponse> => {
+  const { payload, status } = await fetchJson(
+    `/runs/${encodeURIComponent(runId)}`,
+    signal,
+  );
+  try {
+    if (!isRunRecordResponse(payload)) {
+      return invalidResponse(status);
+    }
+  } catch {
     return invalidResponse(status);
   }
   return payload;

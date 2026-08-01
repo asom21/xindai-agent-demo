@@ -290,7 +290,7 @@ describe("AgentHomePage", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("使用生产应用的同一份路由配置挂载首页、真实取数页和保留其它占位路由", async () => {
+  it("使用生产应用的同一份路由配置挂载首页、真实取数页和真实链路页", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(catalog)));
 
     const home = renderRoute("/");
@@ -306,8 +306,9 @@ describe("AgentHomePage", () => {
     fetchRoute.unmount();
 
     const runRoute = renderRoute("/runs/run-1");
-    expect(screen.getByRole("heading", { name: "运行记录" })).toBeInTheDocument();
-    expect(screen.getByText("运行详情将在后续任务中接入。")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "运行链路" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("运行标识无效，无法加载链路");
+    expect(screen.queryByText("运行详情将在后续任务中接入。")).not.toBeInTheDocument();
     runRoute.unmount();
 
     const fallback = renderRoute("/missing-route");
