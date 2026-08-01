@@ -26,7 +26,7 @@ from app.agents.fetch.router import UnsupportedMaterialTypeError as RouteUnsuppo
 from app.agents.fetch.runner import FetchAgentRunner
 from app.core.errors import AppError, InternalError, ModelNotConfiguredError, RunNotFoundError
 from app.core.services import AppServices
-from app.runtime.events import RunEvent, encode_sse
+from app.runtime.events import PublicEventData, RunEvent, encode_sse
 
 _LOGGER = logging.getLogger(__name__)
 _EXAMPLE_PATH = (
@@ -166,6 +166,7 @@ async def stream_fetch_run(
     runner_task = asyncio.create_task(runner.run(request, emit=queue.put))
     terminal_received = False
     last_run_id: UUID | None = None
+    trace_available = False
     event_task: asyncio.Task[RunEvent] | None = None
     runner_result_retrieved = False
 
@@ -180,6 +181,9 @@ async def stream_fetch_run(
                 event = event_task.result()
                 event_task = None
                 last_run_id = event.run_id
+                trace_available = trace_available or (
+                    event.data is not None and event.data.trace_available is True
+                )
                 terminal_received = event.event_type in _TERMINAL_EVENT_TYPES
                 yield encode_sse(event)
                 continue
@@ -194,6 +198,9 @@ async def stream_fetch_run(
             while not queue.empty() and not terminal_received:
                 event = queue.get_nowait()
                 last_run_id = event.run_id
+                trace_available = trace_available or (
+                    event.data is not None and event.data.trace_available is True
+                )
                 terminal_received = event.event_type in _TERMINAL_EVENT_TYPES
                 yield encode_sse(event)
 
@@ -209,6 +216,7 @@ async def stream_fetch_run(
                         status="failed",
                         message=public_error.message,
                         error=public_error.to_public_error(),
+                        data=PublicEventData(trace_available=trace_available),
                     )
                 )
                 terminal_received = True

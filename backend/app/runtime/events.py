@@ -132,6 +132,7 @@ class StageSnapshot(BaseModel):
 class PublicEventData(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
+    trace_available: bool | None = None
     conversation_id: UUID | None = None
     model: str | None = Field(
         default=None,

@@ -258,6 +258,7 @@ describe("RunMetrics", () => {
     render(
       <MemoryRouter>
         <RunMetrics
+          traceRunId="11111111-1111-4111-8111-111111111111"
           model="deepseek-v4-flash"
           requestedThinking="medium"
           effectiveThinking="high"
@@ -288,5 +289,17 @@ describe("RunMetrics", () => {
       "href",
       "/runs/11111111-1111-4111-8111-111111111111",
     );
+  });
+
+  it("does not link terminal metrics without persisted trace identity", () => {
+    render(
+      <MemoryRouter>
+        <RunMetrics
+          metrics={{ runId: "55555555-5555-4555-8555-555555555555" }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("link", { name: "查看链路" })).not.toBeInTheDocument();
   });
 });

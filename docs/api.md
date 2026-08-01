@@ -223,7 +223,7 @@ Accept: text/event-stream
 ```text
 id: 22222222-2222-4222-8222-222222222222
 event: run.started
-data: {"event_id":"22222222-2222-4222-8222-222222222222","run_id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-08-01T08:00:00Z","event_type":"run.started","stage":"run","status":"running","message":"正在执行意图识别","data":{"conversation_id":"11111111-1111-4111-8111-111111111111","model":"deepseek-v4-flash","requested_thinking":"medium","effective_thinking":"medium"}}
+data: {"event_id":"22222222-2222-4222-8222-222222222222","run_id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-08-01T08:00:00Z","event_type":"run.started","stage":"run","status":"running","message":"正在执行意图识别","data":{"trace_available":true,"conversation_id":"11111111-1111-4111-8111-111111111111","model":"deepseek-v4-flash","requested_thinking":"medium","effective_thinking":"medium"}}
 
 ```
 
@@ -231,7 +231,7 @@ data: {"event_id":"22222222-2222-4222-8222-222222222222","run_id":"33333333-3333
 
 ```text
 event: run.completed
-data: {"event_id":"44444444-4444-4444-8444-444444444444","run_id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-08-01T08:00:02Z","event_type":"run.completed","stage":"run","status":"completed","message":"处理完成","usage_delta":{"requests":4,"tool_calls":2,"input_tokens":1200,"output_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1500},"data":{"conversation_id":"11111111-1111-4111-8111-111111111111","model":"deepseek-v4-flash","requested_thinking":"medium","effective_thinking":"medium","model_request_count":4,"run_count":2,"duration_ms":1850.5,"validation":{"status":"passed","checks":[],"missing_fields":[]},"result":{"result_kind":"other_material","status":"success","document_type":"other","tags":["经营与产品信息"],"summary":"示例材料摘要","sections":[{"title":"业务概况","content":"示例内容","confidence":95,"page_indexes":[0]}],"validation":{"status":"passed","checks":[],"missing_fields":[]}}}}
+data: {"event_id":"44444444-4444-4444-8444-444444444444","run_id":"33333333-3333-4333-8333-333333333333","timestamp":"2026-08-01T08:00:02Z","event_type":"run.completed","stage":"run","status":"completed","message":"处理完成","usage_delta":{"requests":4,"tool_calls":2,"input_tokens":1200,"output_tokens":300,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1500},"data":{"trace_available":true,"conversation_id":"11111111-1111-4111-8111-111111111111","model":"deepseek-v4-flash","requested_thinking":"medium","effective_thinking":"medium","model_request_count":4,"run_count":2,"duration_ms":1850.5,"validation":{"status":"passed","checks":[],"missing_fields":[]},"result":{"result_kind":"other_material","status":"success","document_type":"other","tags":["经营与产品信息"],"summary":"示例材料摘要","sections":[{"title":"业务概况","content":"示例内容","confidence":95,"page_indexes":[0]}],"validation":{"status":"passed","checks":[],"missing_fields":[]}}}}
 
 ```
 
@@ -312,6 +312,7 @@ SSE 由 `encode_sse(..., exclude_none=True)` 编码，因此值为 `None` 的可
         "stage": "intent"
       },
       "data": {
+        "trace_available": true,
         "conversation_id": null,
         "model": "deepseek-v4-flash",
         "requested_thinking": "medium",
@@ -358,7 +359,7 @@ Trace endpoint 不返回请求 Prompt、完整 `document_payload`、Skill 正文
 
 | 事件 | 含义与常用数据 |
 | --- | --- |
-| `run.started` | Run 建立；`conversation_id`、模型、requested/effective Thinking |
+| `run.started` | RunRecord 已建立；`data.trace_available=true`，顶层 `run_id` 可用于 Trace 查询；另含 `conversation_id`、模型、requested/effective Thinking |
 | `stage.started` | 某阶段开始；阶段由 `stage` 标识 |
 | `intent.completed` | 意图识别完成；`data.intent` |
 | `skill.selected` | Python Router 选出业务 Skill；`data.skill_id` |
@@ -366,8 +367,8 @@ Trace endpoint 不返回请求 Prompt、完整 `document_payload`、Skill 正文
 | `model.request.completed` | 一次模型请求完成；`usage_delta`、当前阶段内累计 `model_request_count` |
 | `validation.completed` | 校验完成；`data.validation` |
 | `stage.completed` | `intent` 或 `extraction` 阶段完成 |
-| `run.completed` | 成功终态；Usage、两类计数、耗时、校验和业务 result |
-| `run.failed` | 失败或取消终态；安全 `error` 与已用 Usage |
+| `run.completed` | 成功终态；`data.trace_available=true`，另含 Usage、两类计数、耗时、校验和业务 result |
+| `run.failed` | 失败或取消终态；`data.trace_available` 明确顶层 `run_id` 是否可查询，另含安全 `error` 与已用 Usage |
 
 `model.request.completed.data.model_request_count` 只在当前阶段、单次 `agent.run()` 内累计。意图 Run
 结束后，Run 2 的提取阶段会重新计数。只有终态
@@ -382,8 +383,18 @@ Trace endpoint 不返回请求 Prompt、完整 `document_payload`、Skill 正文
 
 稳定 JSON 顶层字段是：`event_id`、`run_id`、`timestamp`、`event_type`、`stage`、`status`、
 `message`，以及按事件出现的 `usage_delta`、`error`、`data`。`data` 的公开可选字段包括
-`conversation_id`、`model`、`requested_thinking`、`effective_thinking`、`intent`、`skill_id`、
+`trace_available`、`conversation_id`、`model`、`requested_thinking`、`effective_thinking`、`intent`、`skill_id`、
 `capability_id`、`model_request_count`、`run_count`、`duration_ms`、`validation`、`result`。
+
+顶层 `run_id` 是事件流的运行身份；只有 `data.trace_available=true` 时，它才同时表示当前内存
+RunStore 中可由 `GET /api/runs/{run_id}` 查询的持久化 Run 身份。真实 runner 会先创建 RunRecord，随后
+发送带该标记的 `run.started`；正常 `run.completed` 和已持久化的 `run.failed` 也保留该标记。因此客户端
+在收到真实 `run.started` 后即使立即 Abort、收不到服务端终态，仍可保留链路入口。
+
+若 runner 在任何真实事件前失败，API 层会生成一个 `synthetic` `run.failed` 以安全结束 SSE。该事件仍有
+满足事件模型的顶层 `run_id`，但 `data.trace_available=false`，这个 ID 不可查询，客户端不得生成 Trace
+链接。若 API 是在已收到真实可查询 Run 事件后补终态，则沿用同一个 `run_id` 和可用标记。
+`event_id` 只用于 SSE frame 去重与一致性校验，绝不能当成 RunStore ID。
 
 `message` 是安全、可本地化的人类提示，不是稳定的程序分支键。消费者必须用 `event_type`、`status`、
 `stage`、`data` 和 `error.code` 判断状态；不要解析中文 message，也不要把 message 当原始模型输出。

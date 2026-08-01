@@ -238,6 +238,7 @@ export interface PublicError {
 }
 
 export interface PublicEventData {
+  trace_available?: boolean | null;
   conversation_id?: string | null;
   model?: string | null;
   requested_thinking?: ThinkingLevel | null;

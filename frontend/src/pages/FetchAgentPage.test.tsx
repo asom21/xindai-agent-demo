@@ -85,6 +85,7 @@ const runEvent = (
 const startedEvent = (): RunEvent =>
   runEvent("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "run.started", {
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: onlineHealth.model,
       requested_thinking: "medium",
@@ -97,6 +98,7 @@ const completedEvent = (): RunEvent =>
     status: "completed",
     usage_delta: usage(),
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: onlineHealth.model,
       requested_thinking: "medium",
@@ -300,8 +302,65 @@ describe("FetchAgentPage", () => {
     await user.click(await screen.findByRole("button", { name: "停止" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("本次运行已取消");
+    expect(screen.getByRole("link", { name: "查看链路" })).toHaveAttribute(
+      "href",
+      `/runs/${RUN_ID}`,
+    );
     expect(screen.queryByText("secret abort body")).not.toBeInTheDocument();
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not link a synthetic terminal run identity or event id", async () => {
+    const user = userEvent.setup();
+    const syntheticRunId = "55555555-5555-4555-8555-555555555555";
+    const syntheticEventId = "66666666-6666-4666-8666-666666666666";
+    health.mockResolvedValue(onlineHealth);
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(
+        runEvent(syntheticEventId, "run.failed", {
+          run_id: syntheticRunId,
+          status: "failed",
+          error: { code: "internal_error", message: "运行失败", stage: "run" },
+          data: { trace_available: false },
+        }),
+      );
+    });
+    renderPage();
+
+    await screen.findByText("服务在线");
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "触发前置失败");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("运行失败");
+    expect(screen.queryByRole("link", { name: "查看链路" })).not.toBeInTheDocument();
+    expect(screen.queryByText(syntheticRunId)).not.toBeInTheDocument();
+    expect(screen.queryByText(syntheticEventId)).not.toBeInTheDocument();
+  });
+
+  it("keeps a trace link for a persisted failed Run", async () => {
+    const user = userEvent.setup();
+    health.mockResolvedValue(onlineHealth);
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(startedEvent());
+      onEvent(
+        runEvent("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "run.failed", {
+          status: "failed",
+          error: { code: "internal_error", message: "运行失败", stage: "run" },
+          data: { trace_available: true },
+        }),
+      );
+    });
+    renderPage();
+
+    await screen.findByText("服务在线");
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "触发运行失败");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("运行失败");
+    expect(screen.getByRole("link", { name: "查看链路" })).toHaveAttribute(
+      "href",
+      `/runs/${RUN_ID}`,
+    );
   });
 
   it("opens the read-only Skill drawer from the page", async () => {

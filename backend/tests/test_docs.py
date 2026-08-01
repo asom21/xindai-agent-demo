@@ -1,10 +1,12 @@
 import json
 import re
 from pathlib import Path
+from typing import cast
 
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from app.agents.contracts import SkillCatalog
 from app.agents.fetch.router import FetchRouteTable
 from app.agents.registry import AgentRegistry
 from app.api.routes import create_api_router
@@ -136,10 +138,10 @@ def _markdown_section(content: str, heading: str) -> str:
 def _first_json_block(content: str) -> object:
     match = re.search(r"```json\r?\n(.*?)\r?\n```", content, flags=re.DOTALL)
     assert match is not None, "missing JSON example block"
-    return json.loads(match.group(1))
+    return cast(object, json.loads(match.group(1)))
 
 
-def _actual_skill_catalog() -> dict[str, object]:
+def _actual_skill_catalog() -> SkillCatalog:
     settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
     skill_registry = SkillRegistry(BACKEND_ROOT / "skills" / "fetch")
     services = AppServices(
@@ -157,9 +159,7 @@ def _actual_skill_catalog() -> dict[str, object]:
     with TestClient(create_app(services=services)) as client:
         response = client.get("/api/agents/fetch/skills")
     assert response.status_code == 200
-    payload = response.json()
-    assert isinstance(payload, dict)
-    return payload
+    return SkillCatalog.model_validate(cast(object, response.json()))
 
 
 def _public_api_routes() -> set[tuple[str, str]]:
@@ -167,7 +167,7 @@ def _public_api_routes() -> set[tuple[str, str]]:
     for route in create_api_router().routes:
         if not isinstance(route, APIRoute):
             continue
-        for method in route.methods:
+        for method in route.methods or set():
             if method in {"GET", "POST"}:
                 routes.add((method, route.path))
     return routes
@@ -407,6 +407,35 @@ def test_api_document_distinguishes_stage_and_whole_run_model_request_counts() -
         assert token in event_section
 
 
+def test_api_document_distinguishes_stream_identity_from_queryable_trace_identity() -> None:
+    content = _read_utf8(PROJECT_ROOT / "docs" / "api.md")
+    event_section = _markdown_section(content, "## 公开事件合同")
+
+    for token in (
+        "data.trace_available",
+        "event_id",
+        "synthetic",
+        "不可查询",
+        "GET /api/runs/{run_id}",
+        "run.started",
+    ):
+        assert token in event_section
+
+
+def test_skill_document_keeps_yaml_as_the_only_business_route_source() -> None:
+    content = _read_utf8(PROJECT_ROOT / "docs" / "skills.md")
+    route_section = _markdown_section(content, "## 材料类型路由")
+
+    for token in (
+        "source of truth",
+        "不在 Python 中复制",
+        "SkillRegistry",
+        "validator registry",
+        "无模型 Key",
+    ):
+        assert token in route_section
+
+
 def test_post_sse_example_omits_none_fields_and_explains_trace_nulls() -> None:
     content = _read_utf8(PROJECT_ROOT / "docs" / "api.md")
     post_section = _markdown_section(content, "## POST /api/agents/fetch/runs")
@@ -420,22 +449,20 @@ def test_post_sse_example_omits_none_fields_and_explains_trace_nulls() -> None:
 def test_api_skill_catalog_example_matches_the_actual_read_only_endpoint() -> None:
     content = _read_utf8(PROJECT_ROOT / "docs" / "api.md")
     section = _markdown_section(content, "## GET /api/agents/fetch/skills")
-    documented = _first_json_block(section)
+    documented = SkillCatalog.model_validate(_first_json_block(section))
     actual = _actual_skill_catalog()
 
-    assert isinstance(documented, dict)
-    documented_items = documented.get("items")
-    actual_items = actual.get("items")
-    assert isinstance(documented_items, list)
-    assert isinstance(actual_items, list)
+    documented_items = documented.items
+    actual_items = actual.items
     assert len(documented_items) == len(actual_items)
 
     for documented_item, actual_item in zip(documented_items, actual_items, strict=True):
-        assert isinstance(documented_item, dict)
-        assert isinstance(actual_item, dict)
-        for field in ("id", "description", "enabled", "role", "material_types"):
-            assert documented_item.get(field) == actual_item.get(field)
-        assert documented_item.get("content_hash") == "0" * 64
+        assert documented_item.id == actual_item.id
+        assert documented_item.description == actual_item.description
+        assert documented_item.enabled == actual_item.enabled
+        assert documented_item.role == actual_item.role
+        assert documented_item.material_types == actual_item.material_types
+        assert documented_item.content_hash == "0" * 64
 
 
 def test_readme_contains_runnable_commands_and_public_entry_points() -> None:
@@ -446,7 +473,7 @@ def test_readme_contains_runnable_commands_and_public_entry_points() -> None:
         "uv run uvicorn app.main:create_app --factory --reload --host 127.0.0.1 --port 8000",
         "uv run pytest -q",
         "uv run ruff check app tests",
-        "uv run pyright app",
+        "uv run pyright",
         "pnpm dev",
         "pnpm test",
         "pnpm lint",
@@ -454,6 +481,7 @@ def test_readme_contains_runnable_commands_and_public_entry_points() -> None:
         "pnpm build",
     ):
         assert command in content
+    assert "uv run pyright app" not in content
 
     for entry_point in ("/", "/agents/fetch", "/runs/:runId", "/api/health"):
         assert entry_point in content

@@ -627,9 +627,35 @@ async def test_unknown_or_mismatched_route_fails_before_model_execution(
             usage_limits=UsageLimits(request_limit=8),
             emit=AsyncMock(),
         )
-
     assert runtime_with_function_model.model_request_count == [0]
 
+
+def test_runtime_defensively_rejects_one_skill_with_multiple_output_kinds() -> None:
+    class ConflictingRouteTable:
+        intent_skill = "document-type-routing"
+        covered_types = {
+            MaterialType.BALANCE_SHEET,
+            MaterialType.BANK_STATEMENT,
+        }
+
+        def select(self, material_type: MaterialType) -> FetchRoute:
+            output_kind = (
+                "financial_statement"
+                if material_type is MaterialType.BALANCE_SHEET
+                else "account_statement"
+            )
+            return FetchRoute(
+                skill_id="balance-sheet-extraction",
+                output_kind=output_kind,
+                validator="balance_sheet",
+            )
+
+    with pytest.raises(ValueError, match="multiple output kinds"):
+        PydanticFetchRuntime(
+            model=_function_model([], [0]),
+            skill_registry=SkillRegistry(SKILL_ROOT),
+            route_table=cast(FetchRouteTable, ConflictingRouteTable()),
+        )
 
 async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
     runtime_with_function_model: RuntimeFixture,

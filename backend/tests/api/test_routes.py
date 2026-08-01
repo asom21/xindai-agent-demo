@@ -420,14 +420,27 @@ def test_default_builder_uses_required_order_once(
             calls.append("skills")
 
         def list_metadata(self) -> tuple[object, ...]:
-            return (object(),) * 6
+            class Metadata:
+                id = "registered-skill"
+
+            return (Metadata(),)
 
     class FakeRoutes:
         @classmethod
         def load(cls, path: Path) -> object:
             assert path.is_absolute()
             calls.append("routes")
-            return object()
+            return cls()
+
+        def validate_references(
+            self,
+            *,
+            skill_ids: set[str],
+            validator_ids: object,
+        ) -> None:
+            assert skill_ids == {"registered-skill"}
+            assert validator_ids is DEFAULT_FETCH_VALIDATORS
+            calls.append("references")
 
     class FakeConversations:
         def __init__(self) -> None:
@@ -471,6 +484,7 @@ def test_default_builder_uses_required_order_once(
         "settings",
         "skills",
         "routes",
+        "references",
         "conversations",
         "runs",
         "observability",

@@ -383,6 +383,8 @@ async def test_unsupported_type_never_calls_second_run(
     assert record.error is not None
     assert record.error.code == "unsupported_material_type"
     assert record.events[-1].event_type == "run.failed"
+    assert record.events[-1].data is not None
+    assert record.events[-1].data.trace_available is True
 
 
 async def test_financial_validation_warning_keeps_extracted_data(
@@ -419,6 +421,14 @@ async def test_stage_messages_match_public_contract(
         "正在校验输出",
         "处理完成",
     ]
+    started = emitted_events[0]
+    completed = emitted_events[-1]
+    assert started.event_type == "run.started"
+    assert started.data is not None
+    assert started.data.trace_available is True
+    assert completed.event_type == "run.completed"
+    assert completed.data is not None
+    assert completed.data.trace_available is True
 
 
 async def test_shared_usage_and_stage_deltas_equal_record_total(

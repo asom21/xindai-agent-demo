@@ -153,6 +153,7 @@ def test_run_event_constructor_rejects_untyped_event_data(invalid_data: object) 
 
 def test_public_event_data_has_only_planned_typed_fields() -> None:
     expected_fields = {
+        "trace_available",
         "conversation_id",
         "model",
         "requested_thinking",
@@ -175,6 +176,7 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
     result = _financial_result()
 
     data = PublicEventData(
+        trace_available=True,
         conversation_id=uuid4(),
         model="deepseek-v4-flash",
         requested_thinking=ThinkingLevel.HIGH,
@@ -190,6 +192,7 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
     )
 
     assert set(PublicEventData.model_fields) == expected_fields
+    assert data.trace_available is True
     assert data.intent is intent
     assert data.validation is validation
     assert data.result is result
@@ -369,6 +372,15 @@ def test_run_record_reuses_business_models_and_only_accepts_public_statuses() ->
             requested_thinking=ThinkingLevel.MEDIUM,
             model_name="deepseek-v4-flash",
         )
+
+
+def test_public_event_data_exposes_trace_availability_without_a_second_run_id() -> None:
+    assert "trace_available" in PublicEventData.model_fields
+    assert "persisted_run_id" not in PublicEventData.model_fields
+
+    data = PublicEventData.model_validate({"trace_available": True})
+
+    assert data.model_dump(exclude_none=True) == {"trace_available": True}
 
 
 def test_stage_duration_cannot_be_negative() -> None:

@@ -183,8 +183,9 @@ export const FetchAgentPage = () => {
                 resultIdentity={fetchRun.metrics.runId}
               />
             )}
-            {(fetchRun.metrics.runId || fetchRun.metrics.usage) && (
+            {(fetchRun.traceRunId || fetchRun.metrics.runId || fetchRun.metrics.usage) && (
               <RunMetrics
+                traceRunId={fetchRun.traceRunId}
                 model={fetchRun.model}
                 requestedThinking={fetchRun.requestedThinking}
                 effectiveThinking={fetchRun.effectiveThinking}

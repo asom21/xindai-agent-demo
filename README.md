@@ -125,7 +125,7 @@ Vite 默认页面地址为 `http://localhost:5173`。如后端不在默认地址
 Set-Location backend
 uv run pytest -q
 uv run ruff check app tests
-uv run pyright app
+uv run pyright
 ```
 
 前端：

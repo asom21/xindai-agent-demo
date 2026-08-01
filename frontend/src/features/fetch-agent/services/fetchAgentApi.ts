@@ -63,6 +63,7 @@ const RUN_EVENT_KEYS = new Set([
   "data",
 ]);
 const PUBLIC_EVENT_DATA_KEYS = new Set([
+  "trace_available",
   "conversation_id",
   "model",
   "requested_thinking",
@@ -489,6 +490,9 @@ const isTimezoneAwareIsoTimestamp = (value: unknown): value is string => {
 const isNullableUuid = (value: unknown): boolean =>
   value === undefined || value === null || isUuid(value);
 
+const isNullableBoolean = (value: unknown): boolean =>
+  value === undefined || value === null || typeof value === "boolean";
+
 const isNullableBoundedString = (
   value: unknown,
   minLength: number,
@@ -766,6 +770,7 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
     return false;
   }
   if (
+    !isNullableBoolean(value.trace_available) ||
     !isNullableUuid(value.conversation_id) ||
     !isNullableBoundedString(value.model, 1, 200, MODEL_PATTERN) ||
     !isNullableBoundedString(
@@ -838,6 +843,7 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
   "run.started": (event) =>
     event.stage === "run" &&
     event.status === "running" &&
+    event.data?.trace_available === true &&
     hasRequiredString(event.data?.conversation_id) &&
     hasRequiredString(event.data?.model) &&
     hasRequiredString(event.data?.requested_thinking),
@@ -870,6 +876,7 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
   "run.completed": (event) =>
     event.stage === "run" &&
     event.status === "completed" &&
+    event.data?.trace_available === true &&
     event.usage_delta != null &&
     hasRequiredString(event.data?.conversation_id) &&
     hasRequiredString(event.data?.model) &&
@@ -880,6 +887,7 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     event.data?.result != null,
   "run.failed": (event) =>
     (event.status === "failed" || event.status === "cancelled") &&
+    typeof event.data?.trace_available === "boolean" &&
     event.error != null,
 };
 

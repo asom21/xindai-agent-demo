@@ -31,6 +31,7 @@ const runStartedEvent = (): RunEvent => ({
   status: "running",
   message: "运行开始",
   data: {
+    trace_available: true,
     conversation_id: CONVERSATION_ID,
     model: "deepseek-chat",
     requested_thinking: "medium",
@@ -50,6 +51,7 @@ const runFailedEvent = (): RunEvent => ({
     message: "运行失败",
     stage: "run",
   },
+  data: { trace_available: true },
 });
 
 const streamResponse = (

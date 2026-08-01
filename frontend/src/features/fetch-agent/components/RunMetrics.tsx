@@ -5,6 +5,7 @@ import type { RunMetrics as RunMetricsValue } from "../services/streamProtocol";
 import type { EffectiveThinking, ThinkingLevel } from "../types";
 
 interface RunMetricsProps {
+  traceRunId?: string;
   model?: string;
   requestedThinking?: ThinkingLevel;
   effectiveThinking?: EffectiveThinking;
@@ -15,6 +16,7 @@ const formatDuration = (durationMs: number | undefined): string =>
   durationMs === undefined ? "—" : `${(durationMs / 1000).toFixed(2)} 秒`;
 
 export const RunMetrics = ({
+  traceRunId,
   model,
   requestedThinking,
   effectiveThinking,
@@ -28,14 +30,14 @@ export const RunMetrics = ({
           <p>平台指标</p>
           <h2>运行信息</h2>
         </div>
-        {metrics.runId && (
-          <Link to={`/runs/${metrics.runId}`}>
+        {traceRunId && (
+          <Link to={`/runs/${traceRunId}`}>
             查看链路 <ExternalLink size={14} aria-hidden="true" />
           </Link>
         )}
       </header>
       <dl>
-        <div><dt>run_id</dt><dd>{metrics.runId ?? "—"}</dd></div>
+        <div><dt>run_id</dt><dd>{traceRunId ?? metrics.runId ?? "—"}</dd></div>
         <div><dt>模型</dt><dd>{model ?? "—"}</dd></div>
         <div><dt>Requested / Effective Thinking</dt><dd>{requestedThinking ?? "—"} / {effectiveThinking ?? "—"}</dd></div>
         <div><dt>Run 数</dt><dd>{metrics.runCount ?? "—"}</dd></div>

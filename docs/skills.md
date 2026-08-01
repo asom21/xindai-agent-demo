@@ -88,8 +88,9 @@ Skill 加载与 Tool 预注册/权限分离。Skill 只提供按需 instructions
 
 ## 材料类型路由
 
-`backend/config/fetch-routes.yml` 是当前受控路由来源。Run 1 返回 `MaterialType`，Python Router 再选择
-业务 Skill、结果种类和 validator：
+`backend/config/fetch-routes.yml` 是当前业务路由的唯一 source of truth。Run 1 返回 `MaterialType`，
+Python Router 只执行通用结构与安全校验后，按该 YAML 选择业务 Skill、结果种类和 validator；这些
+MaterialType→Skill/validator 定义不在 Python 中复制。下表只是当前 YAML 内容的可读快照：
 
 | MaterialType | 业务 Skill | `output_kind` | validator |
 | --- | --- | --- | --- |
@@ -121,6 +122,12 @@ Business_License
 虚构“disabled 自动换另一个 Skill”或“ambiguous 自动选最像类型”的行为。若未来引入 disabled 或
 ambiguous 状态，必须先扩展明确合同、错误码和测试，然后停止运行并返回受控错误；在合同存在前一律
 不猜测 fallback。未知枚举、YAML 覆盖缺口、重复/冲突路由同样在启动或校验阶段失败。
+
+应用启动时会把 YAML 引用与实际 `SkillRegistry` 和 validator registry 对账：intent Skill、每个可执行
+业务 Skill、每个 validator ID 都必须存在。该检查在创建模型 Runtime 之前执行，因此即使无模型 Key
+也不会掩盖坏配置。对账只验证通用引用存在性，不建立静态 Skill→Tool 表，也不把业务路由重新硬编码
+回 Python。路由结构校验会直接拒绝同一 Skill 映射到多个 `output_kind`，因此该约束不依赖模型 Key；
+Pydantic Runtime 中的同类检查仍作为防御性校验保留。
 
 ## 三类业务结果
 

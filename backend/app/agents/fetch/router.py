@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping
+from collections.abc import Collection, Hashable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -13,6 +13,7 @@ from yaml.nodes import MappingNode, Node, SequenceNode
 from app.agents.fetch.models import MaterialType
 
 _STABLE_ID_PATTERN: Final = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+_STABLE_VALIDATOR_ID_PATTERN: Final = r"^[a-z0-9]+(?:_[a-z0-9]+)*$"
 _YAML_MERGE_TAG: Final = "tag:yaml.org,2002:merge"
 _ALLOWED_ERROR_PATH_SEGMENTS: Final = frozenset(
     {
@@ -57,17 +58,14 @@ class FetchRoute(BaseModel):
         pattern=r"^(financial_statement|account_statement|other_material)$"
     )
     validator: str = Field(
-        pattern=(
-            r"^(balance_sheet|cash_flow_statement|income_statement|"
-            r"account_statement|other_material)$"
-        )
+        pattern=_STABLE_VALIDATOR_ID_PATTERN,
     )
 
 
 class _FetchRouteConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    intent_skill: Literal["document-type-routing"]
+    intent_skill: str = Field(pattern=_STABLE_ID_PATTERN)
     routes: dict[MaterialType, FetchRoute]
     unsupported_types: list[MaterialType]
 
@@ -84,49 +82,6 @@ class _FetchRouteConfig(BaseModel):
             joined = ", ".join(duplicates)
             raise ValueError(f"duplicate unsupported material type(s): {joined}")
         return values
-
-
-_EXPECTED_ROUTE_DEFINITIONS: Final[
-    Mapping[MaterialType, tuple[str, str, str]]
-] = MappingProxyType(
-    {
-        MaterialType.BALANCE_SHEET: (
-            "balance-sheet-extraction",
-            OutputKind.FINANCIAL_STATEMENT,
-            ValidatorId.BALANCE_SHEET,
-        ),
-        MaterialType.CASH_FLOW_STATEMENT: (
-            "cash-flow-statement-extraction",
-            OutputKind.FINANCIAL_STATEMENT,
-            ValidatorId.CASH_FLOW_STATEMENT,
-        ),
-        MaterialType.INCOME_STATEMENT: (
-            "income-statement-extraction",
-            OutputKind.FINANCIAL_STATEMENT,
-            ValidatorId.INCOME_STATEMENT,
-        ),
-        MaterialType.BANK_STATEMENT: (
-            "account-statement-extraction",
-            OutputKind.ACCOUNT_STATEMENT,
-            ValidatorId.ACCOUNT_STATEMENT,
-        ),
-        MaterialType.ALIPAY_STATEMENT: (
-            "account-statement-extraction",
-            OutputKind.ACCOUNT_STATEMENT,
-            ValidatorId.ACCOUNT_STATEMENT,
-        ),
-        MaterialType.WECHAT_PAY_STATEMENT: (
-            "account-statement-extraction",
-            OutputKind.ACCOUNT_STATEMENT,
-            ValidatorId.ACCOUNT_STATEMENT,
-        ),
-        MaterialType.OTHER: (
-            "other-material-handling",
-            OutputKind.OTHER_MATERIAL,
-            ValidatorId.OTHER_MATERIAL,
-        ),
-    }
-)
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -349,34 +304,37 @@ class FetchRouteTable:
                 )
             raise FetchRouteConfigError("; ".join(details))
 
-        expected_route_types = set(_EXPECTED_ROUTE_DEFINITIONS)
-        if route_types != expected_route_types:
-            missing_routes = expected_route_types - route_types
-            unexpected_routes = route_types - expected_route_types
-            details = []
-            if missing_routes:
-                details.append(
-                    "missing route(s): "
-                    + ", ".join(sorted(material_type.value for material_type in missing_routes))
+        output_kinds_by_skill: dict[str, str] = {}
+        for route in config.routes.values():
+            existing_output_kind = output_kinds_by_skill.get(route.skill_id)
+            if (
+                existing_output_kind is not None
+                and existing_output_kind != route.output_kind
+            ):
+                raise FetchRouteConfigError(
+                    "business Skill is mapped to multiple output kinds"
                 )
-            if unexpected_routes:
-                details.append(
-                    "unexpected route(s): "
-                    + ", ".join(sorted(material_type.value for material_type in unexpected_routes))
-                )
-            raise FetchRouteConfigError("route set mismatch: " + "; ".join(details))
+            output_kinds_by_skill[route.skill_id] = route.output_kind
 
-        for material_type, route in config.routes.items():
-            expected_definition = _EXPECTED_ROUTE_DEFINITIONS.get(material_type)
-            if expected_definition is None:
-                raise FetchRouteConfigError(
-                    f"material type {material_type.value} must not have an executable route"
-                )
-            actual_definition = (route.skill_id, route.output_kind, route.validator)
-            if actual_definition != expected_definition:
-                raise FetchRouteConfigError(
-                    f"route definition mismatch for {material_type.value}"
-                )
+    def validate_references(
+        self,
+        *,
+        skill_ids: Collection[str],
+        validator_ids: Collection[str],
+    ) -> None:
+        registered_skill_ids = set(skill_ids)
+        if self._intent_skill not in registered_skill_ids:
+            raise FetchRouteConfigError("intent Skill reference is not registered")
+
+        if any(route.skill_id not in registered_skill_ids for route in self._routes.values()):
+            raise FetchRouteConfigError("business Skill reference is not registered")
+
+        registered_validator_ids = set(validator_ids)
+        if any(
+            route.validator not in registered_validator_ids
+            for route in self._routes.values()
+        ):
+            raise FetchRouteConfigError("validator reference is not registered")
 
     def select(self, material_type: MaterialType) -> FetchRoute:
         material_type = _require_material_type(material_type)

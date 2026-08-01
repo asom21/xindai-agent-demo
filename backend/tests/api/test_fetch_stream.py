@@ -22,7 +22,7 @@ from app.core.errors import (
 )
 from app.core.services import AppServices
 from app.main import create_app
-from app.runtime.events import RunEvent
+from app.runtime.events import PublicEventData, RunEvent
 
 
 class FakeRunner:
@@ -298,6 +298,8 @@ async def test_runner_exception_before_terminal_emits_safe_internal_failure(
     payload = _event_payload(frame)
     assert "event: run.failed" in frame
     assert cast(dict[str, object], payload["error"])["code"] == "internal_error"
+    assert cast(dict[str, object], payload["data"])["trace_available"] is False
+    assert payload["run_id"] != payload["event_id"]
     assert "SECRET" not in frame
     assert "SECRET" not in caplog.text
     assert caplog.text.count("RuntimeError") == 1
@@ -380,6 +382,7 @@ async def test_runner_self_cancel_after_nonterminal_adds_one_internal_terminal()
         stage="run",
         status="running",
         message="开始",
+        data=PublicEventData(trace_available=True),
     )
     stream = stream_fetch_run(
         cast(FetchAgentRunner, SelfCancellingRunner((started,))),
@@ -394,6 +397,7 @@ async def test_runner_self_cancel_after_nonterminal_adds_one_internal_terminal()
     ]
     terminal = _event_payload(frames[-1])
     assert terminal["run_id"] == str(run_id)
+    assert cast(dict[str, object], terminal["data"])["trace_available"] is True
     assert cast(dict[str, object], terminal["error"])["code"] == "internal_error"
 
 

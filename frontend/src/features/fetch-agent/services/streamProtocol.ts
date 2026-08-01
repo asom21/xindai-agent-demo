@@ -158,6 +158,7 @@ export interface FetchRunState {
   process: RunProcessItem[];
   status: FetchRunUiStatus;
   runId?: string;
+  traceRunId?: string;
   conversationId?: string;
   model?: string;
   requestedThinking?: ThinkingLevel;
@@ -199,7 +200,10 @@ const terminalMetrics = (
   event: RunEvent,
   previous: RunMetrics,
 ): RunMetrics => {
-  const metrics: RunMetrics = { ...previous, runId: event.run_id };
+  const metrics: RunMetrics = { ...previous };
+  if (event.data?.trace_available === true) {
+    metrics.runId = event.run_id;
+  }
   if (event.data?.duration_ms != null) {
     metrics.durationMs = event.data.duration_ms;
   }
@@ -269,6 +273,9 @@ export const consumeRunEvent = (
       : state.process,
     metrics: { ...state.metrics },
     runId: activeRunId ?? event.run_id,
+    traceRunId:
+      state.traceRunId ??
+      (event.data?.trace_available === true ? event.run_id : undefined),
   };
 
   if (

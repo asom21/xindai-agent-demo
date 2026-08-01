@@ -55,6 +55,7 @@ const started = (runId = RUN_ID): RunEvent =>
   event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "run.started", {
     run_id: runId,
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: "deepseek-v4-flash",
       requested_thinking: "high",
@@ -71,6 +72,7 @@ const completed = (
     status: "completed",
     usage_delta: usage(),
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: "deepseek-v4-flash",
       requested_thinking: "high",
@@ -352,9 +354,10 @@ describe("useFetchRun", () => {
   it("cancels without retry and exposes an explicit cancellation message", async () => {
     let signal: AbortSignal | undefined;
     run.mockImplementation(
-      (_request, _onEvent, currentSignal) =>
+      (_request, onEvent, currentSignal) =>
         new Promise<void>((_resolve, reject) => {
           signal = currentSignal;
+          onEvent(started());
           currentSignal?.addEventListener("abort", () => reject(abortError()), { once: true });
         }),
     );
@@ -368,6 +371,7 @@ describe("useFetchRun", () => {
 
     expect(signal?.aborted).toBe(true);
     expect(result.current.status).toBe("cancelled");
+    expect(result.current.traceRunId).toBe(RUN_ID);
     expect(result.current.error?.message).toBe("本次运行已取消");
     expect(run).toHaveBeenCalledTimes(1);
   });

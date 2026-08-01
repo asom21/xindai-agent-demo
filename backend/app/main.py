@@ -95,6 +95,10 @@ def create_app(*, services: AppServices | None = None) -> FastAPI:
 async def _build_default_services(settings: Settings) -> AppServices:
     skill_registry = SkillRegistry(_BACKEND_ROOT / "skills" / "fetch")
     route_table = FetchRouteTable.load(_BACKEND_ROOT / "config" / "fetch-routes.yml")
+    route_table.validate_references(
+        skill_ids={metadata.id for metadata in skill_registry.list_metadata()},
+        validator_ids=DEFAULT_FETCH_VALIDATORS,
+    )
     conversation_store = InMemoryConversationStore()
     run_store = InMemoryRunStore()
     observability_enabled = configure_observability(settings)

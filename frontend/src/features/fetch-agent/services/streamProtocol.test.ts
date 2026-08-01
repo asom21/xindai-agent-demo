@@ -102,6 +102,7 @@ const completedWithResult = (
     status: "completed",
     usage_delta: emptyUsage(),
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: "deepseek-chat",
       requested_thinking: "medium",
@@ -117,6 +118,7 @@ const validKnownEvents = (): RunEvent[] => [
     stage: "run",
     status: "running",
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: "deepseek-chat",
       requested_thinking: "medium",
@@ -170,6 +172,7 @@ const validKnownEvents = (): RunEvent[] => [
     status: "completed",
     usage_delta: { ...emptyUsage(), requests: 2 },
     data: {
+      trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: "deepseek-chat",
       requested_thinking: "medium",
@@ -183,6 +186,7 @@ const validKnownEvents = (): RunEvent[] => [
     stage: "run",
     status: "failed",
     error: { code: "internal_error", message: "执行失败", stage: "run" },
+    data: { trace_available: true },
   }),
 ];
 
@@ -1176,6 +1180,7 @@ describe("consumeRunEvent", () => {
   it("initializes run identity, model, and requested Thinking from run.started", () => {
     const started = runEvent("event-started", "run.started", {
       data: {
+        trace_available: true,
         conversation_id: CONVERSATION_ID,
         model: "deepseek-chat",
         requested_thinking: "high",
@@ -1188,6 +1193,7 @@ describe("consumeRunEvent", () => {
     expect(state).toMatchObject({
       status: "running",
       runId: RUN_ID,
+      traceRunId: RUN_ID,
       conversationId: CONVERSATION_ID,
       model: "deepseek-chat",
       requestedThinking: "high",
@@ -1273,6 +1279,7 @@ describe("consumeRunEvent", () => {
         total_tokens: 40,
       },
       data: {
+        trace_available: true,
         conversation_id: CONVERSATION_ID,
         model: "deepseek-chat",
         requested_thinking: "medium",
@@ -1303,6 +1310,7 @@ describe("consumeRunEvent", () => {
       runCount: 2,
       usage: completed.usage_delta,
     });
+    expect(state.traceRunId).toBe(RUN_ID);
   });
 
   it("sets a failure error while preserving accumulated process", () => {
@@ -1324,7 +1332,7 @@ describe("consumeRunEvent", () => {
         stage: "validation",
       },
       usage_delta: { ...emptyUsage(), total_tokens: 8 },
-      data: { duration_ms: 50 },
+      data: { trace_available: true, duration_ms: 50 },
     });
 
     const state = consumeRunEvent(progressed, failed);
@@ -1339,6 +1347,26 @@ describe("consumeRunEvent", () => {
       modelRequestCount: 1,
       usage: { total_tokens: 8 },
     });
+    expect(state.traceRunId).toBe(RUN_ID);
+  });
+
+  it("does not treat a synthetic terminal identity or event id as a persisted Run", () => {
+    const syntheticRunId = "55555555-5555-4555-8555-555555555555";
+    const syntheticEventId = "66666666-6666-4666-8666-666666666666";
+    const failed = runEvent(syntheticEventId, "run.failed", {
+      run_id: syntheticRunId,
+      status: "failed",
+      error: { code: "internal_error", message: "运行失败", stage: "run" },
+      data: { trace_available: false },
+    });
+
+    const state = consumeRunEvent(initialRunState(), failed);
+
+    expect(state.runId).toBe(syntheticRunId);
+    expect(state.traceRunId).toBeUndefined();
+    expect(state.metrics.runId).toBeUndefined();
+    expect(state.events[0]?.event_id).toBe(syntheticEventId);
+    expect(state.events[0]?.event_id).not.toBe(state.traceRunId);
   });
 
   it("does not accumulate duplicate event ids and safely ignores unknown events", () => {

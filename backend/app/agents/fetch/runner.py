@@ -369,6 +369,7 @@ class FetchAgentRunner:
                         status="running",
                         message="正在执行意图识别",
                         data=PublicEventData(
+                            trace_available=True,
                             conversation_id=conversation.id,
                             model=self._model_name,
                             requested_thinking=request.thinking_level,
@@ -480,6 +481,7 @@ class FetchAgentRunner:
                     message="处理完成",
                     usage_delta=total_usage,
                     data=PublicEventData(
+                        trace_available=True,
                         conversation_id=conversation.id,
                         model=self._model_name,
                         requested_thinking=request.thinking_level,
@@ -974,6 +976,7 @@ class FetchAgentRunner:
             error=public_error,
             usage_delta=record.usage,
             data=PublicEventData(
+                trace_available=True,
                 model=self._model_name,
                 requested_thinking=record.requested_thinking,
                 effective_thinking=record.effective_thinking,

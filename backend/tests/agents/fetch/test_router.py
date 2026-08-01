@@ -294,16 +294,9 @@ def test_single_merge_sequence_with_two_sources_is_supported(tmp_path: Path) -> 
     }
 
 
-@pytest.mark.parametrize(
-    "material_type",
-    ["Bank_Statement", "Alipay_Statement", "WeChatPay_Statement"],
-)
-def test_account_route_skill_id_drift_is_rejected(
-    tmp_path: Path,
-    material_type: str,
-) -> None:
+def test_business_skill_id_can_be_changed_by_configuration(tmp_path: Path) -> None:
     original = (
-        f"  {material_type}:\n"
+        "  Bank_Statement:\n"
         "    skill_id: account-statement-extraction\n"
         "    output_kind: account_statement\n"
         "    validator: account_statement\n"
@@ -312,11 +305,12 @@ def test_account_route_skill_id_drift_is_rejected(
         "skill_id: account-statement-extraction",
         "skill_id: alternate-statement-extraction",
     )
-    contents = VALID_CONFIG.replace(original, mutated)
-    message = _load_error(tmp_path, contents)
-    assert message == f"route definition mismatch for {material_type}"
-    assert "alternate-statement-extraction" not in message
-    assert "account_statement" not in message
+    route_table = _load_config(tmp_path, VALID_CONFIG.replace(original, mutated))
+
+    assert (
+        route_table.select(MaterialType.BANK_STATEMENT).skill_id
+        == "alternate-statement-extraction"
+    )
 
 
 def test_known_but_unconfigured_type_stops_after_intent(
@@ -402,7 +396,7 @@ def test_missing_material_type_is_rejected(tmp_path: Path) -> None:
         _load_config(tmp_path, contents)
 
 
-def test_supported_type_cannot_be_reclassified_as_unsupported(tmp_path: Path) -> None:
+def test_configuration_can_mark_a_type_unsupported_without_fallback(tmp_path: Path) -> None:
     balance_route = """\
   Balance_Sheet:
     skill_id: balance-sheet-extraction
@@ -413,8 +407,10 @@ def test_supported_type_cannot_be_reclassified_as_unsupported(tmp_path: Path) ->
         "unsupported_types:\n",
         "unsupported_types:\n  - Balance_Sheet\n",
     )
-    with pytest.raises(FetchRouteConfigError, match="route set.*Balance_Sheet"):
-        _load_config(tmp_path, contents)
+    route_table = _load_config(tmp_path, contents)
+
+    with pytest.raises(UnsupportedMaterialTypeError, match="Balance_Sheet"):
+        route_table.select(MaterialType.BALANCE_SHEET)
 
 
 def test_unknown_output_kind_is_rejected(tmp_path: Path) -> None:
@@ -429,16 +425,16 @@ def test_unknown_output_kind_is_rejected(tmp_path: Path) -> None:
     assert "executable_path" not in message
 
 
-def test_unknown_validator_is_rejected(tmp_path: Path) -> None:
+def test_validator_id_rejects_path_like_values(tmp_path: Path) -> None:
     contents = VALID_CONFIG.replace(
         "    validator: balance_sheet\n",
-        "    validator: dynamic_import\n",
+        "    validator: ../../dynamic-import\n",
         1,
     )
     message = _load_error(tmp_path, contents)
     assert "string_pattern_mismatch" in message
     assert "routes.Balance_Sheet.validator" in message
-    assert "dynamic_import" not in message
+    assert "../../dynamic-import" not in message
 
 
 def test_duplicate_unsupported_type_is_rejected(tmp_path: Path) -> None:
@@ -456,19 +452,101 @@ def test_empty_intent_skill_is_rejected(tmp_path: Path, intent_skill: str) -> No
         f"intent_skill: {intent_skill}",
     )
     message = _load_error(tmp_path, contents)
-    assert "literal_error" in message
+    assert "string_pattern_mismatch" in message
     assert "intent_skill" in message
 
 
-def test_legal_but_wrong_intent_skill_is_rejected(tmp_path: Path) -> None:
+def test_intent_skill_can_be_changed_by_configuration(tmp_path: Path) -> None:
     contents = VALID_CONFIG.replace(
         "intent_skill: document-type-routing",
-        "intent_skill: legal-but-wrong",
+        "intent_skill: alternate-document-routing",
     )
-    message = _load_error(tmp_path, contents)
-    assert "intent_skill" in message
-    assert "literal_error" in message
-    assert "legal-but-wrong" not in message
+    route_table = _load_config(tmp_path, contents)
+
+    assert route_table.intent_skill == "alternate-document-routing"
+
+
+@pytest.mark.parametrize(
+    ("missing_skill_ids", "missing_validator_ids", "expected"),
+    [
+        ({"document-type-routing"}, set[str](), "intent Skill"),
+        ({"balance-sheet-extraction"}, set[str](), "business Skill"),
+        (set[str](), {"balance_sheet"}, "validator"),
+    ],
+)
+def test_route_references_must_exist_in_runtime_registries(
+    route_table: FetchRouteTable,
+    missing_skill_ids: set[str],
+    missing_validator_ids: set[str],
+    expected: str,
+) -> None:
+    skill_ids = {
+        "document-type-routing",
+        "balance-sheet-extraction",
+        "cash-flow-statement-extraction",
+        "income-statement-extraction",
+        "account-statement-extraction",
+        "other-material-handling",
+    } - missing_skill_ids
+    validator_ids = {
+        "balance_sheet",
+        "cash_flow_statement",
+        "income_statement",
+        "account_statement",
+        "other_material",
+    } - missing_validator_ids
+
+    with pytest.raises(FetchRouteConfigError, match=expected):
+        route_table.validate_references(
+            skill_ids=skill_ids,
+            validator_ids=validator_ids,
+        )
+
+
+def test_route_references_accept_registered_configured_ids(tmp_path: Path) -> None:
+    contents = VALID_CONFIG.replace(
+        "intent_skill: document-type-routing",
+        "intent_skill: alternate-document-routing",
+    ).replace(
+        "skill_id: balance-sheet-extraction",
+        "skill_id: alternate-balance-extraction",
+        1,
+    ).replace(
+        "validator: balance_sheet",
+        "validator: alternate_balance_validator",
+        1,
+    )
+    route_table = _load_config(tmp_path, contents)
+
+    route_table.validate_references(
+        skill_ids={
+            "alternate-document-routing",
+            "alternate-balance-extraction",
+            "cash-flow-statement-extraction",
+            "income-statement-extraction",
+            "account-statement-extraction",
+            "other-material-handling",
+        },
+        validator_ids={
+            "alternate_balance_validator",
+            "cash_flow_statement",
+            "income_statement",
+            "account_statement",
+            "other_material",
+        },
+    )
+
+
+def test_one_business_skill_cannot_declare_multiple_output_kinds(
+    tmp_path: Path,
+) -> None:
+    contents = VALID_CONFIG.replace(
+        "  Bank_Statement:\n    skill_id: account-statement-extraction\n",
+        "  Bank_Statement:\n    skill_id: balance-sheet-extraction\n",
+    )
+
+    with pytest.raises(FetchRouteConfigError, match="multiple output kinds"):
+        _load_config(tmp_path, contents)
 
 
 def test_unhashable_yaml_mapping_key_is_wrapped_without_echoing_content(
