@@ -1,0 +1,15 @@
+:root {
+  --color-background: #eef4f9;
+  --color-surface: #ffffff;
+  --color-primary: #155eef;
+  --color-accent: #0ea5a8;
+  --color-text: #172033;
+  --color-muted: #66758c;
+  --color-border: #d7e1ec;
+  --color-success: #138a5b;
+  --color-warning: #b76b00;
+  --color-danger: #c43d4b;
+  --shadow-surface: 0 18px 50px rgb(33 63 96 / 12%);
+  --radius-surface: 18px;
+  --font-sans: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
