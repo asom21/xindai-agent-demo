@@ -1,8 +1,13 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  RouterProvider,
+} from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { API_BASE_URL } from "../api/http";
+import { appRoutes } from "../app/routes";
 import { AgentHomePage } from "./AgentHomePage";
 
 const catalog = {
@@ -41,6 +46,35 @@ const renderPage = () =>
       <AgentHomePage />
     </MemoryRouter>,
   );
+
+const renderRoute = (initialEntry: string) => {
+  const router = createMemoryRouter(appRoutes, { initialEntries: [initialEntry] });
+  return render(<RouterProvider router={router} />);
+};
+
+const rgb = (hex: string): [number, number, number] => [
+  Number.parseInt(hex.slice(1, 3), 16),
+  Number.parseInt(hex.slice(3, 5), 16),
+  Number.parseInt(hex.slice(5, 7), 16),
+];
+
+const relativeLuminance = (hex: string): number => {
+  const channels = rgb(hex).map((value) => {
+    const normalized = value / 255;
+    return normalized <= 0.04045
+      ? normalized / 12.92
+      : ((normalized + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+};
+
+const contrastRatio = (foreground: string, background: string): number => {
+  const first = relativeLuminance(foreground);
+  const second = relativeLuminance(background);
+  const lighter = Math.max(first, second);
+  const darker = Math.min(first, second);
+  return (lighter + 0.05) / (darker + 0.05);
+};
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -144,6 +178,10 @@ describe("AgentHomePage", () => {
       () => Promise.resolve(jsonResponse({ ...catalog, model: 42 })),
     ],
     [
+      "目录 model 只有空白字符",
+      () => Promise.resolve(jsonResponse({ ...catalog, model: "   " })),
+    ],
+    [
       "目录没有恰好包含三个唯一 Agent",
       () =>
         Promise.resolve(
@@ -161,6 +199,50 @@ describe("AgentHomePage", () => {
             ...catalog,
             items: catalog.items.map((item) =>
               item.id === "analysis" ? { ...item, status: "available" } : item,
+            ),
+          }),
+        ),
+    ],
+    [
+      "目录包含错误的固定 Agent 名称",
+      () =>
+        Promise.resolve(
+          jsonResponse({
+            ...catalog,
+            items: catalog.items.map((item) =>
+              item.id === "fetch" ? { ...item, name: "任意 Agent" } : item,
+            ),
+          }),
+        ),
+    ],
+    [
+      "目录包含额外字段",
+      () => Promise.resolve(jsonResponse({ ...catalog, unexpected: true })),
+    ],
+    [
+      "Agent 描述包含额外字段",
+      () =>
+        Promise.resolve(
+          jsonResponse({
+            ...catalog,
+            items: catalog.items.map((item) =>
+              item.id === "analysis" ? { ...item, unexpected: true } : item,
+            ),
+          }),
+        ),
+    ],
+    [
+      "model 超出公开长度限制",
+      () => Promise.resolve(jsonResponse({ ...catalog, model: "模".repeat(201) })),
+    ],
+    [
+      "Agent 名称超出公开长度限制",
+      () =>
+        Promise.resolve(
+          jsonResponse({
+            ...catalog,
+            items: catalog.items.map((item) =>
+              item.id === "report" ? { ...item, name: "报".repeat(101) } : item,
             ),
           }),
         ),
@@ -206,5 +288,58 @@ describe("AgentHomePage", () => {
 
     expect(requestSignal?.aborted).toBe(true);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("使用生产应用的同一份路由配置挂载首页和保留其它占位路由", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(catalog)));
+
+    const home = renderRoute("/");
+    expect(
+      await screen.findByRole("heading", { name: "选择一个独立 Agent 开始工作" }),
+    ).toBeInTheDocument();
+    home.unmount();
+
+    const fetchRoute = renderRoute("/agents/fetch");
+    expect(screen.getByRole("heading", { name: "取数 Agent" })).toBeInTheDocument();
+    expect(screen.getByText("取数交互将在后续任务中接入。")).toBeInTheDocument();
+    fetchRoute.unmount();
+
+    const runRoute = renderRoute("/runs/run-1");
+    expect(screen.getByRole("heading", { name: "运行记录" })).toBeInTheDocument();
+    expect(screen.getByText("运行详情将在后续任务中接入。")).toBeInTheDocument();
+    runRoute.unmount();
+
+    const fallback = renderRoute("/missing-route");
+    expect(
+      await screen.findByRole("heading", { name: "选择一个独立 Agent 开始工作" }),
+    ).toBeInTheDocument();
+    fallback.unmount();
+  });
+
+  it("小字号服务状态和可用徽章在实际背景上达到 WCAG AA 对比度", () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(catalog)));
+    const view = renderPage();
+    const root = view.container.querySelector<HTMLElement>(".agent-home");
+    expect(root).not.toBeNull();
+    const styleVariable = (name: string) =>
+      root?.style.getPropertyValue(`--${name}`).trim() ?? "";
+    const serviceBackground = styleVariable("agent-service-background");
+
+    for (const variableName of [
+      "agent-status-loading",
+      "agent-status-online",
+      "agent-status-offline",
+    ]) {
+      expect(contrastRatio(styleVariable(variableName), serviceBackground)).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    }
+
+    expect(
+      contrastRatio(
+        styleVariable("agent-badge-available-text"),
+        styleVariable("agent-badge-available-background"),
+      ),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 });

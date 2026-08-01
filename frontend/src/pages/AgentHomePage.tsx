@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { motion, useReducedMotion } from "framer-motion";
 import { ChartNoAxesCombined, DatabaseZap, FileText } from "lucide-react";
@@ -15,6 +15,21 @@ import "../styles/agent-home.css";
 const FETCH_ROUTE = "/agents/fetch";
 const AGENT_IDS: AgentId[] = ["fetch", "analysis", "report"];
 const AGENT_STATUSES: AgentStatus[] = ["available", "coming_soon"];
+const CATALOG_KEYS = new Set(["model", "items"]);
+const DESCRIPTOR_KEYS = new Set(["id", "name", "status", "route"]);
+const EXPECTED_AGENT_NAMES: Record<AgentId, string> = {
+  fetch: "取数 Agent",
+  analysis: "分析 Agent",
+  report: "报告 Agent",
+};
+const AGENT_HOME_STYLE = {
+  "--agent-service-background": "#fafcfd",
+  "--agent-status-loading": "#744400",
+  "--agent-status-online": "#08643f",
+  "--agent-status-offline": "#a8293a",
+  "--agent-badge-available-text": "#075d39",
+  "--agent-badge-available-background": "#e3f2e9",
+} as CSSProperties;
 
 const AGENT_PRODUCTS = [
   {
@@ -51,6 +66,27 @@ type CatalogState =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const hasOnlyKeys = (
+  value: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+): boolean => Object.keys(value).every((key) => allowedKeys.has(key));
+
+const isBoundedString = (
+  value: unknown,
+  minLength: number,
+  maxLength: number,
+): value is string => {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const codePointLength = Array.from(value).length;
+  return (
+    value.trim().length >= minLength &&
+    codePointLength >= minLength &&
+    codePointLength <= maxLength
+  );
+};
+
 const isAgentId = (value: unknown): value is AgentId =>
   typeof value === "string" && AGENT_IDS.includes(value as AgentId);
 
@@ -60,17 +96,17 @@ const isAgentStatus = (value: unknown): value is AgentStatus =>
 
 const isDescriptor = (value: unknown): value is AgentDescriptor =>
   isRecord(value) &&
+  hasOnlyKeys(value, DESCRIPTOR_KEYS) &&
   isAgentId(value.id) &&
-  typeof value.name === "string" &&
-  value.name.trim().length > 0 &&
+  isBoundedString(value.name, 1, 100) &&
   isAgentStatus(value.status) &&
   (typeof value.route === "string" || value.route === null);
 
 const parseCatalog = (value: unknown): AgentCatalogResponse | null => {
   if (
     !isRecord(value) ||
-    typeof value.model !== "string" ||
-    value.model.trim().length === 0 ||
+    !hasOnlyKeys(value, CATALOG_KEYS) ||
+    !isBoundedString(value.model, 1, 200) ||
     !Array.isArray(value.items) ||
     value.items.length !== AGENT_IDS.length ||
     !value.items.every(isDescriptor)
@@ -91,6 +127,9 @@ const parseCatalog = (value: unknown): AgentCatalogResponse | null => {
     !fetchAgent ||
     !analysisAgent ||
     !reportAgent ||
+    fetchAgent.name !== EXPECTED_AGENT_NAMES.fetch ||
+    analysisAgent.name !== EXPECTED_AGENT_NAMES.analysis ||
+    reportAgent.name !== EXPECTED_AGENT_NAMES.report ||
     (fetchAgent.status === "available"
       ? fetchAgent.route !== FETCH_ROUTE
       : fetchAgent.route !== null) ||
@@ -158,7 +197,7 @@ export const AgentHomePage = () => {
     catalogState.kind === "ready" && catalogState.fetchAvailable;
 
   return (
-    <main className="agent-home">
+    <main className="agent-home" style={AGENT_HOME_STYLE}>
       <section className="agent-home__intro" aria-labelledby="agent-home-title">
         <p className="agent-home__eyebrow">信贷智能工作台</p>
         <h1 id="agent-home-title">选择一个独立 Agent 开始工作</h1>

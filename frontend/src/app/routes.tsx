@@ -1,4 +1,4 @@
-import { Navigate, createBrowserRouter } from "react-router-dom";
+import { Navigate, createBrowserRouter, type RouteObject } from "react-router-dom";
 
 import { AgentHomePage } from "../pages/AgentHomePage";
 
@@ -17,7 +17,7 @@ const placeholderPage = ({ title, description }: PlaceholderPageOptions) => (
   </main>
 );
 
-export const appRouter = createBrowserRouter([
+export const appRoutes: RouteObject[] = [
   {
     path: "/",
     element: <AgentHomePage />,
@@ -37,4 +37,6 @@ export const appRouter = createBrowserRouter([
     }),
   },
   { path: "*", element: <Navigate to="/" replace /> },
-]);
+];
+
+export const appRouter = createBrowserRouter(appRoutes);
