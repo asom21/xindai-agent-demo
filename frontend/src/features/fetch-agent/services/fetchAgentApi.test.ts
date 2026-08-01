@@ -55,6 +55,7 @@ const runUsage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
 
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const RETURNED_RUN_ID = "33333333-3333-4333-8333-333333333333";
+const CASED_RUN_ID = "abcdefab-cdef-4abc-8def-abcdefabcdef";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
 
 const runTrace = (): RunRecordResponse => ({
@@ -427,6 +428,23 @@ describe("fetch Agent read-only API helpers", () => {
         headers: { Accept: "application/json" },
         signal: controller.signal,
       }),
+    );
+  });
+
+  it("accepts the same UUID when the request uses uppercase and the response is canonical lowercase", async () => {
+    const payload = runTrace();
+    payload.run_id = CASED_RUN_ID;
+    payload.events = payload.events.map((event) => ({
+      ...event,
+      run_id: CASED_RUN_ID,
+    }));
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchRunTrace(CASED_RUN_ID.toUpperCase())).resolves.toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${API_BASE_URL}/runs/${CASED_RUN_ID.toUpperCase()}`,
+      expect.objectContaining({ method: "GET" }),
     );
   });
 

@@ -918,7 +918,8 @@ const isRunRecordResponse = (
   const runId = value.run_id;
   if (
     !isUuid(runId) ||
-    runId !== expectedRunId ||
+    !isUuid(expectedRunId) ||
+    runId.toLowerCase() !== expectedRunId.toLowerCase() ||
     !isUuid(value.conversation_id) ||
     typeof value.status !== "string" ||
     !RUN_STATUSES.has(value.status) ||
