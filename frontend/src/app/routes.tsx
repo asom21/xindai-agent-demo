@@ -1,6 +1,7 @@
 import { Navigate, createBrowserRouter, type RouteObject } from "react-router-dom";
 
 import { AgentHomePage } from "../pages/AgentHomePage";
+import { FetchAgentPage } from "../pages/FetchAgentPage";
 
 interface PlaceholderPageOptions {
   title: string;
@@ -24,10 +25,7 @@ export const appRoutes: RouteObject[] = [
   },
   {
     path: "/agents/fetch",
-    element: placeholderPage({
-      title: "取数 Agent",
-      description: "取数交互将在后续任务中接入。",
-    }),
+    element: <FetchAgentPage />,
   },
   {
     path: "/runs/:runId",

@@ -59,6 +59,14 @@ export interface SkillCatalogResponse {
   items: SkillMetadata[];
 }
 
+export interface HealthStatus {
+  status: "ok";
+  model_configured: boolean;
+  model: string;
+  skill_count: number;
+  storage: "memory";
+}
+
 export interface FetchRunRequest {
   conversation_id?: string | null;
   message: string;

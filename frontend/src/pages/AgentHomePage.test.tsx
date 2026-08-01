@@ -290,7 +290,7 @@ describe("AgentHomePage", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("使用生产应用的同一份路由配置挂载首页和保留其它占位路由", async () => {
+  it("使用生产应用的同一份路由配置挂载首页、真实取数页和保留其它占位路由", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(catalog)));
 
     const home = renderRoute("/");
@@ -301,7 +301,8 @@ describe("AgentHomePage", () => {
 
     const fetchRoute = renderRoute("/agents/fetch");
     expect(screen.getByRole("heading", { name: "取数 Agent" })).toBeInTheDocument();
-    expect(screen.getByText("取数交互将在后续任务中接入。")).toBeInTheDocument();
+    expect(screen.getByLabelText("取数对话区")).toBeInTheDocument();
+    expect(screen.queryByText("取数交互将在后续任务中接入。")).not.toBeInTheDocument();
     fetchRoute.unmount();
 
     const runRoute = renderRoute("/runs/run-1");

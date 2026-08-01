@@ -6,13 +6,17 @@ import {
   responseMimeType,
 } from "../../../api/http";
 import type {
+  DocumentPayload,
   FetchRunRequest,
+  HealthStatus,
   PublicEventData,
   PublicError,
   RunEvent,
   RunEventStatus,
   RunEventType,
   RunStageName,
+  SkillCatalogResponse,
+  SkillMetadata,
   UsageSnapshot,
 } from "../types";
 import {
@@ -193,9 +197,32 @@ const AMOUNT_FIELD_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 const ROW_NUMBER_PATTERN = /^(|[0-9]{4,})$/;
 const FINITE_DECIMAL_PATTERN =
   /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const SKILL_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const SKILL_HASH_PATTERN = /^[0-9a-f]{64}$/;
+const SKILL_ROLES = new Set(["intent", "business"]);
+const SKILL_CATALOG_KEYS = new Set(["items"]);
+const SKILL_ITEM_KEYS = new Set([
+  "id",
+  "description",
+  "enabled",
+  "content_hash",
+  "role",
+  "material_types",
+]);
+const HEALTH_KEYS = new Set([
+  "status",
+  "model_configured",
+  "model",
+  "skill_count",
+  "storage",
+]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isAbortError = (value: unknown): boolean =>
+  (value instanceof DOMException && value.name === "AbortError") ||
+  (isRecord(value) && value.name === "AbortError");
 
 const hasOnlyKeys = (
   value: Record<string, unknown>,
@@ -224,6 +251,108 @@ const isBoundedString = (
     (pattern === undefined || pattern.test(value))
   );
 };
+
+const isFiniteJsonValue = (
+  value: unknown,
+  ancestors = new WeakSet<object>(),
+): boolean => {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return true;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value);
+  }
+  if (typeof value !== "object") {
+    return false;
+  }
+  if (ancestors.has(value)) {
+    return false;
+  }
+  if (
+    Array.isArray(value)
+      ? Object.keys(value).length !== value.length
+      : Object.getPrototypeOf(value) !== Object.prototype &&
+        Object.getPrototypeOf(value) !== null
+  ) {
+    return false;
+  }
+  ancestors.add(value);
+  const valid = Array.isArray(value)
+    ? value.every((item) => isFiniteJsonValue(item, ancestors))
+    : Object.values(value).every((item) => isFiniteJsonValue(item, ancestors));
+  ancestors.delete(value);
+  return valid;
+};
+
+const invalidResponse = (status: number): never => {
+  throw new ApiError(
+    "invalid_response",
+    "服务响应格式无效",
+    status,
+  );
+};
+
+const fetchJson = async (
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ payload: unknown; status: number }> => {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) {
+    throw await apiErrorFromResponse(response);
+  }
+  try {
+    return { payload: await response.json(), status: response.status };
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
+    return invalidResponse(response.status);
+  }
+};
+
+const isSkillMetadata = (value: unknown): value is SkillMetadata => {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, SKILL_ITEM_KEYS) ||
+    !isBoundedString(value.id, 1, 200, SKILL_ID_PATTERN) ||
+    typeof value.description !== "string" ||
+    value.description.trim().length === 0 ||
+    value.enabled !== true ||
+    !isPatternString(value.content_hash, SKILL_HASH_PATTERN) ||
+    typeof value.role !== "string" ||
+    !SKILL_ROLES.has(value.role) ||
+    !Array.isArray(value.material_types)
+  ) {
+    return false;
+  }
+  const materialTypes = value.material_types;
+  return (
+    materialTypes.every(
+      (materialType) =>
+        typeof materialType === "string" && MATERIAL_TYPES.has(materialType),
+    ) && new Set(materialTypes).size === materialTypes.length
+  );
+};
+
+const isHealthStatus = (value: unknown): value is HealthStatus =>
+  isRecord(value) &&
+  hasOnlyKeys(value, HEALTH_KEYS) &&
+  value.status === "ok" &&
+  typeof value.model_configured === "boolean" &&
+  isBoundedString(value.model, 1, 200) &&
+  value.model.trim().length > 0 &&
+  typeof value.skill_count === "number" &&
+  Number.isInteger(value.skill_count) &&
+  value.skill_count >= 0 &&
+  value.storage === "memory";
 
 const isUuid = (value: unknown): value is string =>
   typeof value === "string" && UUID_PATTERN.test(value);
@@ -706,6 +835,52 @@ export const normalizeRunEventEnvelope = (frame: SseFrame): RunEvent | null => {
     return invalidRunEvent();
   }
   return event;
+};
+
+export const fetchBalanceSheetExample = async (
+  signal?: AbortSignal,
+): Promise<DocumentPayload> => {
+  const { payload, status } = await fetchJson(
+    "/examples/fetch/balance-sheet",
+    signal,
+  );
+  if (
+    (!Array.isArray(payload) && !isRecord(payload)) ||
+    !isFiniteJsonValue(payload)
+  ) {
+    return invalidResponse(status);
+  }
+  return payload as DocumentPayload;
+};
+
+export const fetchSkillCatalog = async (
+  signal?: AbortSignal,
+): Promise<SkillCatalogResponse> => {
+  const { payload, status } = await fetchJson("/agents/fetch/skills", signal);
+  if (
+    !isRecord(payload) ||
+    !hasOnlyKeys(payload, SKILL_CATALOG_KEYS) ||
+    !Array.isArray(payload.items) ||
+    payload.items.length !== 6 ||
+    !payload.items.every(isSkillMetadata)
+  ) {
+    return invalidResponse(status);
+  }
+  const items = payload.items;
+  if (new Set(items.map((item) => item.id)).size !== items.length) {
+    return invalidResponse(status);
+  }
+  return { items };
+};
+
+export const fetchHealthStatus = async (
+  signal?: AbortSignal,
+): Promise<HealthStatus> => {
+  const { payload, status } = await fetchJson("/health", signal);
+  if (!isHealthStatus(payload)) {
+    return invalidResponse(status);
+  }
+  return payload;
 };
 
 export const openFetchRun = async (
