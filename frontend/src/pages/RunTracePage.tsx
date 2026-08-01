@@ -44,6 +44,16 @@ const VALIDATION_STATUS_LABELS: Record<ValidationCheck["status"], string> = {
   skipped: "跳过",
 };
 
+type RouterState = "pending" | "running" | "completed" | "failed" | "cancelled";
+
+const ROUTER_STATE_LABELS: Record<RouterState, string> = {
+  pending: "未执行",
+  running: "执行中",
+  completed: "已执行",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
 const USAGE_COLUMNS: Array<{ key: keyof UsageSnapshot; label: string }> = [
   { key: "requests", label: "请求数" },
   { key: "tool_calls", label: "工具调用" },
@@ -120,14 +130,33 @@ const stageEvents = (events: RunEvent[], stage: "intent" | "extraction") => ({
 });
 
 const usageMismatches = (record: RunRecordResponse): string[] => {
-  if (!record.intent_stage || !record.extraction_stage) {
-    return [];
-  }
+  const stageUsages = [record.intent_stage?.usage, record.extraction_stage?.usage];
   return USAGE_COLUMNS.filter(({ key }) => {
-    const stageTotal =
-      record.intent_stage!.usage[key] + record.extraction_stage!.usage[key];
+    const stageTotal = stageUsages.reduce(
+      (total, stageUsage) => total + (stageUsage?.[key] ?? 0),
+      0,
+    );
     return stageTotal !== record.usage[key];
   }).map(({ label }) => label);
+};
+
+const deriveRouterState = (record: RunRecordResponse): RouterState => {
+  if (record.error?.stage === "router") {
+    return "failed";
+  }
+  if (record.selected_skill_id) {
+    return "completed";
+  }
+  if (record.intent_stage?.status !== "completed") {
+    return "pending";
+  }
+  if (record.status === "cancelled") {
+    return "cancelled";
+  }
+  if (record.status === "running") {
+    return "running";
+  }
+  return "pending";
 };
 
 interface StageCardProps {
@@ -288,6 +317,7 @@ export const RunTracePage = () => {
     extraction: stageEvents(events, "extraction"),
     mismatches: usageMismatches(record),
   };
+  const routerState = deriveRouterState(record);
   const usageRows: Array<{ label: string; usage: UsageSnapshot | null }> = [
     { label: "Run 1 · 意图识别", usage: record.intent_stage?.usage ?? null },
     { label: "Run 2 · 结构化提取", usage: record.extraction_stage?.usage ?? null },
@@ -377,7 +407,9 @@ export const RunTracePage = () => {
                 <p>确定性业务逻辑</p>
                 <h2>Python Router</h2>
               </div>
-              <span className="run-trace-badge run-trace-badge--completed">已执行</span>
+              <span className={`run-trace-badge run-trace-badge--${routerState}`}>
+                {ROUTER_STATE_LABELS[routerState]}
+              </span>
             </header>
             <dl className="run-trace-step__meta">
               <div>

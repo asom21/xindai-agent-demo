@@ -240,6 +240,9 @@ describe("RunTracePage", () => {
     expect(await screen.findByRole("heading", { name: "Run 1 · 意图识别" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "运行链路" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Python Router" })).toBeInTheDocument();
+    const routerStep = screen.getByRole("heading", { name: "Python Router" }).closest("article");
+    expect(routerStep).not.toBeNull();
+    expect(within(routerStep!).getByText("已执行")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Run 2 · 结构化提取" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Python validation" })).toBeInTheDocument();
     expect(screen.getByText("document-type-routing")).toBeInTheDocument();
@@ -260,6 +263,49 @@ describe("RunTracePage", () => {
     expect(screen.queryByText("SECRET-COMPLETE-DOCUMENT-PAYLOAD")).not.toBeInTheDocument();
     expect(loadTrace).toHaveBeenCalledTimes(1);
     expect(loadTrace).toHaveBeenCalledWith(RUN_ID, expect.any(AbortSignal));
+  });
+
+  it("意图识别尚未完成时 Router 显示未执行而不是固定成功", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      status: "running",
+      selected_skill_id: null,
+      intent_stage: {
+        name: "intent",
+        status: "running",
+        duration_ms: null,
+        usage: usage(),
+      },
+      extraction_stage: null,
+    }));
+
+    renderTraceRoute();
+
+    const heading = await screen.findByRole("heading", { name: "Python Router" });
+    const routerStep = heading.closest("article");
+    expect(routerStep).not.toBeNull();
+    expect(within(routerStep!).getByText("未执行")).toBeInTheDocument();
+    expect(within(routerStep!).queryByText("已执行")).not.toBeInTheDocument();
+  });
+
+  it("Router 阶段公开失败时显示失败状态", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      status: "failed",
+      selected_skill_id: null,
+      extraction_stage: null,
+      error: {
+        code: "skill_routing_failed",
+        message: "未能选择可用 Skill",
+        stage: "router",
+      },
+    }));
+
+    renderTraceRoute();
+
+    const heading = await screen.findByRole("heading", { name: "Python Router" });
+    const routerStep = heading.closest("article");
+    expect(routerStep).not.toBeNull();
+    expect(within(routerStep!).getByText("失败")).toBeInTheDocument();
+    expect(within(routerStep!).queryByText("已执行")).not.toBeInTheDocument();
   });
 
   it("仅对后端已验证的非空 Logfire URL 显示安全新窗口链接", async () => {
@@ -385,6 +431,74 @@ describe("RunTracePage", () => {
     expect(warning).toHaveTextContent("阶段 Usage 合计与运行总计不一致");
     expect(warning).toHaveTextContent("工具调用");
     expect(warning).toHaveTextContent("缓存读取 Token");
+  });
+
+  it("仅有 intent 阶段且现有阶段合计与总计不一致时仍显示警告", async () => {
+    const intentUsage = usage({
+      requests: 2,
+      tool_calls: 1,
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_read_tokens: 10,
+      cache_write_tokens: 5,
+      total_tokens: 120,
+    });
+    loadTrace.mockResolvedValue(sampleTrace({
+      intent_stage: {
+        name: "intent",
+        status: "completed",
+        duration_ms: 520,
+        usage: intentUsage,
+      },
+      extraction_stage: null,
+      usage: { ...intentUsage, tool_calls: 2 },
+    }));
+
+    renderTraceRoute();
+
+    const warning = await screen.findByRole("alert", { name: "Usage 合计警告" });
+    expect(warning).toHaveTextContent("工具调用");
+  });
+
+  it("仅有 intent 阶段且其 Usage 等于总计时不显示警告", async () => {
+    const intentUsage = usage({
+      requests: 2,
+      tool_calls: 1,
+      input_tokens: 100,
+      output_tokens: 20,
+      cache_read_tokens: 10,
+      cache_write_tokens: 5,
+      total_tokens: 120,
+    });
+    loadTrace.mockResolvedValue(sampleTrace({
+      intent_stage: {
+        name: "intent",
+        status: "completed",
+        duration_ms: 520,
+        usage: intentUsage,
+      },
+      extraction_stage: null,
+      usage: intentUsage,
+    }));
+
+    renderTraceRoute();
+
+    expect(await screen.findByRole("heading", { name: "Usage 明细" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert", { name: "Usage 合计警告" })).not.toBeInTheDocument();
+  });
+
+  it("两个阶段都缺失但运行总 Usage 非零时显示警告", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      intent_stage: null,
+      extraction_stage: null,
+      usage: usage({ requests: 1, total_tokens: 8 }),
+    }));
+
+    renderTraceRoute();
+
+    const warning = await screen.findByRole("alert", { name: "Usage 合计警告" });
+    expect(warning).toHaveTextContent("请求数");
+    expect(warning).toHaveTextContent("总 Token");
   });
 
   it("失败记录只展示后端公开错误字段，不展示事件原文", async () => {
