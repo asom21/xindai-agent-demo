@@ -287,10 +287,9 @@ describe("RunTracePage", () => {
     expect(within(routerStep!).queryByText("已执行")).not.toBeInTheDocument();
   });
 
-  it("Router 阶段公开失败时显示失败状态", async () => {
+  it("Router 已选择 Skill 后若该阶段公开失败仍显示失败状态", async () => {
     loadTrace.mockResolvedValue(sampleTrace({
       status: "failed",
-      selected_skill_id: null,
       extraction_stage: null,
       error: {
         code: "skill_routing_failed",
@@ -308,10 +307,9 @@ describe("RunTracePage", () => {
     expect(within(routerStep!).queryByText("已执行")).not.toBeInTheDocument();
   });
 
-  it("Router 阶段取消时优先显示已取消而不是失败", async () => {
+  it("Router 已选择 Skill 后若该阶段取消仍优先显示已取消", async () => {
     loadTrace.mockResolvedValue(sampleTrace({
       status: "cancelled",
-      selected_skill_id: null,
       extraction_stage: null,
       error: {
         code: "client_disconnected",
@@ -520,6 +518,25 @@ describe("RunTracePage", () => {
     const warning = await screen.findByRole("alert", { name: "Usage 合计警告" });
     expect(warning).toHaveTextContent("请求数");
     expect(warning).toHaveTextContent("总 Token");
+  });
+
+  it("运行中阶段 Usage 已产生但总计尚未更新时不显示终态对账警告", async () => {
+    loadTrace.mockResolvedValue(sampleTrace({
+      status: "running",
+      intent_stage: {
+        name: "intent",
+        status: "running",
+        duration_ms: null,
+        usage: usage({ requests: 1, input_tokens: 40, total_tokens: 40 }),
+      },
+      extraction_stage: null,
+      usage: usage(),
+    }));
+
+    renderTraceRoute();
+
+    expect(await screen.findByRole("heading", { name: "Usage 明细" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert", { name: "Usage 合计警告" })).not.toBeInTheDocument();
   });
 
   it("失败记录只展示后端公开错误字段，不展示事件原文", async () => {

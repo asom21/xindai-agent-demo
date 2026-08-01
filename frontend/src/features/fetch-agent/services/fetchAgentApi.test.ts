@@ -54,6 +54,7 @@ const runUsage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
 });
 
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
+const RETURNED_RUN_ID = "33333333-3333-4333-8333-333333333333";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
 
 const runTrace = (): RunRecordResponse => ({
@@ -412,21 +413,54 @@ describe("fetch Agent read-only API helpers", () => {
     });
   });
 
-  it("fetches an encoded run id with JSON Accept and AbortSignal", async () => {
+  it("fetches a matching run id with JSON Accept and AbortSignal", async () => {
     const payload = runTrace();
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
     vi.stubGlobal("fetch", fetchMock);
     const controller = new AbortController();
 
-    await expect(fetchRunTrace("folder/run id", controller.signal)).resolves.toEqual(payload);
+    await expect(fetchRunTrace(RUN_ID, controller.signal)).resolves.toEqual(payload);
     expect(fetchMock).toHaveBeenCalledWith(
-      `${API_BASE_URL}/runs/folder%2Frun%20id`,
+      `${API_BASE_URL}/runs/${RUN_ID}`,
       expect.objectContaining({
         method: "GET",
         headers: { Accept: "application/json" },
         signal: controller.signal,
       }),
     );
+  });
+
+  it("encodes an arbitrary run id but rejects a response with a different identity", async () => {
+    const payload = runTrace();
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchRunTrace("folder/run id")).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 200,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${API_BASE_URL}/runs/folder%2Frun%20id`,
+      expect.objectContaining({
+        method: "GET",
+        headers: { Accept: "application/json" },
+      }),
+    );
+  });
+
+  it("rejects a valid response whose run id does not match the requested run id", async () => {
+    const payload = runTrace();
+    payload.run_id = RETURNED_RUN_ID;
+    payload.events = payload.events.map((event) => ({
+      ...event,
+      run_id: RETURNED_RUN_ID,
+    }));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+    await expect(fetchRunTrace(RUN_ID)).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 200,
+    });
   });
 
   it("preserves run_not_found from the shared safe HTTP error parser", async () => {

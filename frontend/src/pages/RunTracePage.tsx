@@ -130,6 +130,9 @@ const stageEvents = (events: RunEvent[], stage: "intent" | "extraction") => ({
 });
 
 const usageMismatches = (record: RunRecordResponse): string[] => {
+  if (record.status === "pending" || record.status === "running") {
+    return [];
+  }
   const stageUsages = [record.intent_stage?.usage, record.extraction_stage?.usage];
   return USAGE_COLUMNS.filter(({ key }) => {
     const stageTotal = stageUsages.reduce(
@@ -141,14 +144,11 @@ const usageMismatches = (record: RunRecordResponse): string[] => {
 };
 
 const deriveRouterState = (record: RunRecordResponse): RouterState => {
+  if (record.error?.stage === "router") {
+    return record.status === "cancelled" ? "cancelled" : "failed";
+  }
   if (record.selected_skill_id) {
     return "completed";
-  }
-  if (record.status === "cancelled" && record.error?.stage === "router") {
-    return "cancelled";
-  }
-  if (record.error?.stage === "router") {
-    return "failed";
   }
   if (record.intent_stage?.status !== "completed") {
     return "pending";

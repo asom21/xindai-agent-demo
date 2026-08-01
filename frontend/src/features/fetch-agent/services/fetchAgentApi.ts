@@ -908,13 +908,17 @@ const isRunRecordEvent = (value: unknown, runId: string): value is RunEvent => {
   return true;
 };
 
-const isRunRecordResponse = (value: unknown): value is RunRecordResponse => {
+const isRunRecordResponse = (
+  value: unknown,
+  expectedRunId: string,
+): value is RunRecordResponse => {
   if (!isRecord(value) || !hasExactKeys(value, RUN_RECORD_KEYS)) {
     return false;
   }
   const runId = value.run_id;
   if (
     !isUuid(runId) ||
+    runId !== expectedRunId ||
     !isUuid(value.conversation_id) ||
     typeof value.status !== "string" ||
     !RUN_STATUSES.has(value.status) ||
@@ -1067,7 +1071,7 @@ export const fetchRunTrace = async (
     signal,
   );
   try {
-    if (!isRunRecordResponse(payload)) {
+    if (!isRunRecordResponse(payload, runId)) {
       return invalidResponse(status);
     }
   } catch {
