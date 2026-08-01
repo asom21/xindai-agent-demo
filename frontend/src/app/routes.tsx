@@ -1,5 +1,7 @@
 import { Navigate, createBrowserRouter } from "react-router-dom";
 
+import { AgentHomePage } from "../pages/AgentHomePage";
+
 interface PlaceholderPageOptions {
   title: string;
   description: string;
@@ -18,10 +20,7 @@ const placeholderPage = ({ title, description }: PlaceholderPageOptions) => (
 export const appRouter = createBrowserRouter([
   {
     path: "/",
-    element: placeholderPage({
-      title: "Agent 工作台",
-      description: "产品入口将在后续任务中接入。",
-    }),
+    element: <AgentHomePage />,
   },
   {
     path: "/agents/fetch",
