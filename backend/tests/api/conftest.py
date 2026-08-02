@@ -17,6 +17,7 @@ from app.observability.tracing import TraceManager
 from app.runtime.model import ModelRuntime
 from app.runtime.pydantic_runtime import PydanticFetchRuntime
 from app.runtime.skills import SkillRegistry
+from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
 
 
@@ -47,6 +48,9 @@ def services_factory(
             settings=settings,
             registry=AgentRegistry(startup_model=settings.deepseek_model),
             skill_registry=SkillRegistry(backend_root / "skills" / "fetch"),
+            test_case_registry=TestCaseRegistry(
+                backend_root.parent / "examples" / "fetch-agent" / "test-cases"
+            ),
             route_table=FetchRouteTable.load(backend_root / "config" / "fetch-routes.yml"),
             conversation_store=InMemoryConversationStore(),
             run_store=InMemoryRunStore(),

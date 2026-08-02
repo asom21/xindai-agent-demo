@@ -4,42 +4,29 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
-from copy import copy
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from time import perf_counter
-from types import MappingProxyType
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from pydantic import HttpUrl, PrivateAttr
-from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic import HttpUrl
+from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
-    AccountStatementResult,
-    FetchBusinessResult,
+    DirectAnswerReason,
+    DirectAnswerResult,
+    FetchDecision,
+    FetchResult,
     FetchRunRequest,
-    FinancialStatementResult,
     IntentResult,
-    MaterialType,
-    OtherMaterialResult,
-    OtherTag,
+    RespondDecision,
+    ResultFormat,
     ThinkingLevel,
 )
-from app.agents.fetch.router import (
-    FetchRoute,
-    FetchRouteTable,
-    ValidatorId,
-)
+from app.agents.fetch.router import FetchRoute, FetchRouteTable
 from app.agents.fetch.router import (
     UnsupportedMaterialTypeError as RouteUnsupportedMaterialTypeError,
-)
-from app.agents.fetch.validators import (
-    validate_account_statement,
-    validate_balance_sheet,
-    validate_cash_flow_statement,
-    validate_income_statement,
-    validate_other_material,
 )
 from app.core.errors import (
     AppError,
@@ -47,8 +34,6 @@ from app.core.errors import (
     ExtractionRunFailedError,
     IntentRunFailedError,
     InternalError,
-    UnsupportedMaterialTypeError,
-    UsageLimitExceededError,
 )
 from app.observability.tracing import TraceManager
 from app.runtime.events import (
@@ -70,13 +55,7 @@ from app.stores.memory import ConversationStore, RunStore
 _LOGGER = logging.getLogger(__name__)
 
 type ExternalEmitter = Callable[[RunEvent], Awaitable[None] | None]
-type FetchValidator = Callable[[FetchBusinessResult, IntentResult], FetchBusinessResult]
-type UsageLimitsSource = UsageLimits | Callable[[], UsageLimits]
 type _PersistenceState = Literal["persisted", "absent", "unknown"]
-
-_OTHER_TAGS_CHECK = "other.tags_match_run_one"
-_OTHER_ORIGINAL_TAGS_CHECK = "other.original_tags_match_run_one"
-
 
 class EffectiveThinkingResolver(Protocol):
     def effective_thinking(
@@ -89,6 +68,18 @@ class _RuntimeMetadata(Protocol):
     usage_delta: UsageSnapshot
     loaded_capabilities: set[str]
     model_request_count: int
+
+
+@dataclass(slots=True)
+class FetchRunProgress:
+    usage: RunUsage = field(default_factory=RunUsage)
+    run_count: int = 0
+
+    def start_run(self) -> None:
+        self.run_count += 1
+
+    def usage_snapshot(self) -> UsageSnapshot:
+        return UsageSnapshot.from_usage(self.usage)
 
 
 class _RunStoreFailure(RuntimeError):
@@ -114,168 +105,8 @@ class _ExternalEmitFailure(RuntimeError):
     pass
 
 
-class _ValidatedOtherMaterialResult(OtherMaterialResult):
-    _original_tags: tuple[OtherTag, ...] = PrivateAttr(default_factory=tuple)
-    _source_error_message: str | None = PrivateAttr(default=None)
-
-    @property
-    def original_tags(self) -> tuple[OtherTag, ...]:
-        return self._original_tags
-
-    @property
-    def source_error_message(self) -> str | None:
-        return self._source_error_message
-
-    @classmethod
-    def from_validated(
-        cls,
-        result: OtherMaterialResult,
-        *,
-        original_tags: list[OtherTag],
-        source_error_message: str | None,
-    ) -> _ValidatedOtherMaterialResult:
-        trusted = cls.model_validate(result.model_dump(mode="python", warnings="none"))
-        trusted._original_tags = tuple(original_tags)
-        trusted._source_error_message = source_error_message
-        return trusted
-
-
-def _require_financial_result(
-    result: FetchBusinessResult,
-    intent: IntentResult,
-    expected_type: MaterialType,
-) -> FinancialStatementResult:
-    if not isinstance(result, FinancialStatementResult):
-        raise TypeError("financial route returned a non-financial result")
-    if result.document_type != intent.document_type or result.document_type != expected_type:
-        raise ValueError("financial result material type does not match intent and route")
-    return result
-
-
-def _validate_balance_sheet(
-    result: FetchBusinessResult,
-    intent: IntentResult,
-) -> FetchBusinessResult:
-    return validate_balance_sheet(
-        _require_financial_result(result, intent, MaterialType.BALANCE_SHEET)
-    )
-
-
-def _validate_cash_flow_statement(
-    result: FetchBusinessResult,
-    intent: IntentResult,
-) -> FetchBusinessResult:
-    return validate_cash_flow_statement(
-        _require_financial_result(result, intent, MaterialType.CASH_FLOW_STATEMENT)
-    )
-
-
-def _validate_income_statement(
-    result: FetchBusinessResult,
-    intent: IntentResult,
-) -> FetchBusinessResult:
-    return validate_income_statement(
-        _require_financial_result(result, intent, MaterialType.INCOME_STATEMENT)
-    )
-
-
-def _validate_account(
-    result: FetchBusinessResult,
-    intent: IntentResult,
-) -> FetchBusinessResult:
-    if not isinstance(result, AccountStatementResult):
-        raise TypeError("account route returned a non-account result")
-    if result.document_type != intent.document_type:
-        raise ValueError("account result material type does not match intent")
-    return validate_account_statement(result)
-
-
-def _validate_other(
-    result: FetchBusinessResult,
-    intent: IntentResult,
-) -> FetchBusinessResult:
-    if not isinstance(result, OtherMaterialResult):
-        raise TypeError("other route returned a non-other result")
-    if result.document_type != intent.document_type:
-        raise ValueError("other result material type does not match intent")
-    if isinstance(result, _ValidatedOtherMaterialResult):
-        original_tags = list(result.original_tags)
-        source_error_message = result.source_error_message
-    else:
-        original_tags = list(result.tags)
-        source_error_message = result.error_message
-    validated = validate_other_material(result, intent.tags)
-    if validated.validation is None:
-        raise RuntimeError("other validation summary is missing")
-
-    tags_mismatched = original_tags != intent.tags
-    checks = [
-        check.model_copy(
-            update={
-                "name": _OTHER_ORIGINAL_TAGS_CHECK,
-                "status": "failed" if tags_mismatched else "passed",
-            }
-        )
-        if check.name == _OTHER_TAGS_CHECK
-        else check
-        for check in validated.validation.checks
-    ]
-    if any(check.status == "failed" for check in checks):
-        validation_status = "failed"
-    elif any(check.status == "skipped" for check in checks):
-        validation_status = "partial"
-    else:
-        validation_status = "passed"
-
-    updates: dict[str, object] = {
-        "tags": list(intent.tags),
-        "status": "success" if validation_status == "passed" else "validation_warning",
-        "validation": validated.validation.model_copy(
-            update={"status": validation_status, "checks": checks}
-        ),
-    }
-    if tags_mismatched:
-        original_json = json.dumps(
-            [tag.value for tag in original_tags],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        normalized_json = json.dumps(
-            [tag.value for tag in intent.tags],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        provenance = "；".join(
-            (
-                f"原始 tags（模型提取）：{original_json}",
-                f"已规范化为 Run 1 tags：{normalized_json}",
-            )
-        )
-        updates["error_message"] = (
-            provenance
-            if source_error_message is None
-            else f"{source_error_message}；{provenance}"
-        )
-    else:
-        updates["error_message"] = source_error_message
-
-    normalized = validated.model_copy(update=updates)
-    return _ValidatedOtherMaterialResult.from_validated(
-        normalized,
-        original_tags=original_tags,
-        source_error_message=source_error_message,
-    )
-
-
-DEFAULT_FETCH_VALIDATORS: Mapping[str, FetchValidator] = MappingProxyType(
-    {
-        ValidatorId.BALANCE_SHEET: _validate_balance_sheet,
-        ValidatorId.CASH_FLOW_STATEMENT: _validate_cash_flow_statement,
-        ValidatorId.INCOME_STATEMENT: _validate_income_statement,
-        ValidatorId.ACCOUNT_STATEMENT: _validate_account,
-        ValidatorId.OTHER_MATERIAL: _validate_other,
-    }
-)
+def _result_format_for_route(route: FetchRoute) -> ResultFormat:
+    return route.output_mode
 
 
 def _duration_ms(started_at: float) -> float:
@@ -302,22 +133,18 @@ class FetchAgentRunner:
         *,
         runtime: PydanticFetchRuntime,
         route_table: FetchRouteTable,
-        validators: Mapping[str, FetchValidator],
         conversation_store: ConversationStore,
         run_store: RunStore,
         trace_manager: TraceManager,
         model_name: str,
-        usage_limits: UsageLimitsSource,
         thinking_resolver: EffectiveThinkingResolver,
     ) -> None:
         self._runtime = runtime
         self._route_table = route_table
-        self._validators = MappingProxyType(dict(validators))
         self._conversation_store = conversation_store
         self._run_store = run_store
         self._trace_manager = trace_manager
         self._model_name = model_name
-        self._usage_limits_source = usage_limits
         self._thinking_resolver = thinking_resolver
 
     async def run(
@@ -325,11 +152,11 @@ class FetchAgentRunner:
         request: FetchRunRequest,
         *,
         emit: ExternalEmitter,
-    ) -> FetchBusinessResult:
+        progress: FetchRunProgress | None = None,
+    ) -> FetchResult:
         run_id = uuid4()
         run_started_at = perf_counter()
-        usage = RunUsage()
-        limits = self._new_usage_limits()
+        progress = progress or FetchRunProgress()
         current_stage: RunStageName = "run"
         record: RunRecord | None = None
         completion_persisted = False
@@ -361,6 +188,62 @@ class FetchAgentRunner:
                 record.trace_id = trace.trace_id
                 record.span_id = trace.span_id
                 record.logfire_url = self._safe_logfire_url(trace.logfire_url)
+
+                async def complete(
+                    result: FetchResult,
+                    *,
+                    result_format: ResultFormat,
+                ) -> FetchResult:
+                    nonlocal completion_persisted, current_stage
+                    record.status = "completed"
+                    record.duration_ms = _duration_ms(run_started_at)
+                    record.usage = progress.usage_snapshot()
+                    current_stage = "run"
+                    completed = RunEvent(
+                        run_id=run_id,
+                        event_type="run.completed",
+                        stage="run",
+                        status="completed",
+                        message="处理完成",
+                        usage_delta=record.usage,
+                        data=PublicEventData(
+                            trace_available=True,
+                            conversation_id=conversation.id,
+                            model=self._model_name,
+                            requested_thinking=request.thinking_level,
+                            effective_thinking=effective_thinking,
+                            model_request_count=progress.usage.requests,
+                            run_count=progress.run_count,
+                            duration_ms=record.duration_ms,
+                            result_format=result_format,
+                            result=result,
+                        ),
+                    )
+                    try:
+                        completed_update_cancellation = await self._update_completed_record(
+                            record
+                        )
+                    except _RunStoreReconciliationFailure as reconciliation_failure:
+                        completion_persisted = True
+                        if reconciliation_failure.cancellation is not None:
+                            raise reconciliation_failure.cancellation from None
+                        raise InternalError(stage="run") from None
+                    try:
+                        await self._append_event(completed)
+                    except _RunStoreReconciliationFailure as reconciliation_failure:
+                        completion_persisted = True
+                        if reconciliation_failure.cancellation is not None:
+                            raise reconciliation_failure.cancellation from None
+                        raise InternalError(stage="run") from None
+                    except _PersistedAppendCancellation as persisted_cancellation:
+                        completion_persisted = True
+                        raise persisted_cancellation.cancellation from None
+                    completion_persisted = True
+                    if completed_update_cancellation is not None:
+                        raise completed_update_cancellation from None
+                    await self._emit_external(emit, completed)
+                    return result
+
                 await self._emit(
                     RunEvent(
                         run_id=run_id,
@@ -380,15 +263,45 @@ class FetchAgentRunner:
                 )
 
                 current_stage = "intent"
-                intent_run = await self._run_intent(
+                decision_run = await self._run_intent(
                     record=record,
                     prompt=prompt,
                     request=request,
-                    usage=usage,
-                    limits=limits,
+                    progress=progress,
                     emit=emit,
                 )
-                intent = intent_run.output
+                decision = decision_run.output
+                if isinstance(decision, RespondDecision):
+                    direct_result = DirectAnswerResult.model_validate(
+                        decision.response.model_dump()
+                    )
+                    if direct_result.reason is DirectAnswerReason.UNSUPPORTED_MATERIAL:
+                        raise IntentRunFailedError()
+                    await self._emit(
+                        RunEvent(
+                            run_id=run_id,
+                            event_type="direct_answer.completed",
+                            stage="router",
+                            status="completed",
+                            message="已生成直接回复",
+                        ),
+                        emit,
+                    )
+                    return await complete(direct_result, result_format="text")
+                if self._document_is_blank(request.document_text):
+                    direct_result = self._missing_document_answer()
+                    await self._emit(
+                        RunEvent(
+                            run_id=run_id,
+                            event_type="direct_answer.completed",
+                            stage="router",
+                            status="completed",
+                            message="已生成材料补充说明",
+                        ),
+                        emit,
+                    )
+                    return await complete(direct_result, result_format="text")
+                intent = decision.intent
                 record.intent = intent
                 await self._update_record(record)
                 await self._emit(
@@ -406,9 +319,19 @@ class FetchAgentRunner:
                 current_stage = "router"
                 try:
                     route = self._route_table.select(intent.document_type)
-                except RouteUnsupportedMaterialTypeError as error:
-                    self._log_error_type("router", error)
-                    raise UnsupportedMaterialTypeError() from error
+                except RouteUnsupportedMaterialTypeError:
+                    direct_result = self._unsupported_material_answer(intent)
+                    await self._emit(
+                        RunEvent(
+                            run_id=run_id,
+                            event_type="direct_answer.completed",
+                            stage="router",
+                            status="completed",
+                            message="已生成材料支持说明",
+                        ),
+                        emit,
+                    )
+                    return await complete(direct_result, result_format="text")
                 record.selected_skill_id = route.skill_id
                 await self._update_record(record)
                 await self._emit(
@@ -429,33 +352,11 @@ class FetchAgentRunner:
                     route=route,
                     prompt=prompt,
                     request=request,
-                    usage=usage,
-                    limits=limits,
+                    progress=progress,
                     emit=emit,
                 )
 
-                current_stage = "validation"
-                await self._emit(
-                    RunEvent(
-                        run_id=run_id,
-                        event_type="stage.started",
-                        stage="validation",
-                        status="running",
-                        message="正在校验输出",
-                    ),
-                    emit,
-                )
-                validator = self._validators.get(route.validator)
-                if validator is None:
-                    raise RuntimeError("fetch route validator is not registered")
-                try:
-                    business_result = validator(extraction_run.output, intent)
-                except Exception as error:
-                    self._log_error_type("validation", error)
-                    raise InternalError(stage="validation") from error
-
-                record.validation = business_result.validation
-                total_usage = UsageSnapshot.from_usage(usage)
+                total_usage = progress.usage_snapshot()
                 if record.intent_stage is None or record.extraction_stage is None:
                     raise RuntimeError("fetch stage snapshots are incomplete")
                 stage_usage_total = _add_usage(
@@ -465,64 +366,16 @@ class FetchAgentRunner:
                 if stage_usage_total != total_usage:
                     raise RuntimeError("fetch stage usage does not equal total usage")
 
-                record.status = "completed"
-                record.duration_ms = _duration_ms(run_started_at)
-                record.usage = total_usage
-                model_request_count = (
-                    intent_run.model_request_count
-                    + extraction_run.model_request_count
+                return await complete(
+                    extraction_run.output,
+                    result_format=_result_format_for_route(route),
                 )
-                current_stage = "run"
-                completed = RunEvent(
-                    run_id=run_id,
-                    event_type="run.completed",
-                    stage="run",
-                    status="completed",
-                    message="处理完成",
-                    usage_delta=total_usage,
-                    data=PublicEventData(
-                        trace_available=True,
-                        conversation_id=conversation.id,
-                        model=self._model_name,
-                        requested_thinking=request.thinking_level,
-                        effective_thinking=effective_thinking,
-                        model_request_count=model_request_count,
-                        run_count=2,
-                        duration_ms=record.duration_ms,
-                        validation=record.validation,
-                        result=business_result,
-                    ),
-                )
-                try:
-                    completed_update_cancellation = await self._update_completed_record(
-                        record
-                    )
-                except _RunStoreReconciliationFailure as reconciliation_failure:
-                    completion_persisted = True
-                    if reconciliation_failure.cancellation is not None:
-                        raise reconciliation_failure.cancellation from None
-                    raise InternalError(stage="run") from None
-                try:
-                    await self._append_event(completed)
-                except _RunStoreReconciliationFailure as reconciliation_failure:
-                    completion_persisted = True
-                    if reconciliation_failure.cancellation is not None:
-                        raise reconciliation_failure.cancellation from None
-                    raise InternalError(stage="run") from None
-                except _PersistedAppendCancellation as persisted_cancellation:
-                    completion_persisted = True
-                    raise persisted_cancellation.cancellation from None
-                completion_persisted = True
-                if completed_update_cancellation is not None:
-                    raise completed_update_cancellation from None
-                await self._emit_external(emit, completed)
-                return business_result
         except asyncio.CancelledError as cancellation:
             if record is not None and not completion_persisted:
                 await self._persist_cancelled_best_effort(
                     record=record,
                     stage=current_stage,
-                    usage=usage,
+                    progress=progress,
                     run_started_at=run_started_at,
                 )
             raise cancellation
@@ -532,7 +385,7 @@ class FetchAgentRunner:
                     await self._persist_terminal_failure(
                         record=record,
                         error=error,
-                        usage=usage,
+                        progress=progress,
                         run_started_at=run_started_at,
                         status="failed",
                         emit=emit,
@@ -541,7 +394,7 @@ class FetchAgentRunner:
                     await self._persist_cancelled_best_effort(
                         record=record,
                         stage=current_stage,
-                        usage=usage,
+                        progress=progress,
                         run_started_at=run_started_at,
                     )
                     raise
@@ -560,7 +413,7 @@ class FetchAgentRunner:
                     await self._persist_terminal_failure(
                         record=record,
                         error=public_error,
-                        usage=usage,
+                        progress=progress,
                         run_started_at=run_started_at,
                         status="failed",
                         emit=emit,
@@ -569,7 +422,7 @@ class FetchAgentRunner:
                     await self._persist_cancelled_best_effort(
                         record=record,
                         stage=current_stage,
-                        usage=usage,
+                        progress=progress,
                         run_started_at=run_started_at,
                     )
                     raise
@@ -587,18 +440,17 @@ class FetchAgentRunner:
         record: RunRecord,
         prompt: str,
         request: FetchRunRequest,
-        usage: RunUsage,
-        limits: UsageLimits,
+        progress: FetchRunProgress,
         emit: ExternalEmitter,
-    ) -> RuntimeRunResult[IntentResult]:
+    ) -> RuntimeRunResult[FetchDecision]:
         stage_started_at = perf_counter()
-        usage_before = UsageSnapshot.from_usage(usage)
+        usage_before = progress.usage_snapshot()
         try:
+            progress.start_run()
             result = await self._runtime.run_intent(
                 prompt=prompt,
                 thinking_level=request.thinking_level,
-                usage=usage,
-                usage_limits=limits,
+                usage=progress.usage,
                 emit=lambda event: self._emit(event, emit),
                 run_id=record.run_id,
             )
@@ -606,31 +458,22 @@ class FetchAgentRunner:
                 result,
                 expected_capability=self._route_table.intent_skill,
                 usage_before=usage_before,
-                usage=usage,
+                usage=progress.usage,
             )
         except asyncio.CancelledError:
             record.intent_stage = StageSnapshot(
                 name="intent",
                 status="cancelled",
                 duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
+                usage=progress.usage_snapshot().delta_from(usage_before),
             )
             raise
-        except UsageLimitExceeded as error:
-            record.intent_stage = StageSnapshot(
-                name="intent",
-                status="failed",
-                duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
-            )
-            self._log_error_type("intent", error)
-            raise UsageLimitExceededError(stage="intent") from error
         except (_ExternalEmitFailure, _RunStoreFailure):
             record.intent_stage = StageSnapshot(
                 name="intent",
                 status="failed",
                 duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
+                usage=progress.usage_snapshot().delta_from(usage_before),
             )
             raise
         except Exception as error:
@@ -638,7 +481,7 @@ class FetchAgentRunner:
                 name="intent",
                 status="failed",
                 duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
+                usage=progress.usage_snapshot().delta_from(usage_before),
             )
             self._log_error_type("intent", error)
             raise IntentRunFailedError() from error
@@ -658,16 +501,18 @@ class FetchAgentRunner:
         route: FetchRoute,
         prompt: str,
         request: FetchRunRequest,
-        usage: RunUsage,
-        limits: UsageLimits,
+        progress: FetchRunProgress,
         emit: ExternalEmitter,
     ) -> BusinessRuntimeRunResult:
         stage_started_at = perf_counter()
-        usage_before = UsageSnapshot.from_usage(usage)
+        usage_before = progress.usage_snapshot()
         extraction_started = False
 
         async def emit_extraction_event(event: RunEvent) -> None:
             nonlocal extraction_started
+            if event.event_type in {"output.snapshot", "output.delta"}:
+                await self._emit_external(emit, event)
+                return
             await self._emit(event, emit)
             if (
                 not extraction_started
@@ -689,12 +534,12 @@ class FetchAgentRunner:
                 )
 
         try:
+            progress.start_run()
             result = await self._runtime.run_extraction(
                 route=route,
                 prompt=prompt,
                 thinking_level=request.thinking_level,
-                usage=usage,
-                usage_limits=limits,
+                usage=progress.usage,
                 emit=emit_extraction_event,
                 run_id=record.run_id,
             )
@@ -702,7 +547,7 @@ class FetchAgentRunner:
                 result,
                 expected_capability=route.skill_id,
                 usage_before=usage_before,
-                usage=usage,
+                usage=progress.usage,
             )
             if not extraction_started:
                 raise RuntimeError("extraction capability event was not observed")
@@ -711,24 +556,15 @@ class FetchAgentRunner:
                 name="extraction",
                 status="cancelled",
                 duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
+                usage=progress.usage_snapshot().delta_from(usage_before),
             )
             raise
-        except UsageLimitExceeded as error:
-            record.extraction_stage = StageSnapshot(
-                name="extraction",
-                status="failed",
-                duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
-            )
-            self._log_error_type("extraction", error)
-            raise UsageLimitExceededError(stage="extraction") from error
         except (_ExternalEmitFailure, _RunStoreFailure):
             record.extraction_stage = StageSnapshot(
                 name="extraction",
                 status="failed",
                 duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
+                usage=progress.usage_snapshot().delta_from(usage_before),
             )
             raise
         except Exception as error:
@@ -736,7 +572,7 @@ class FetchAgentRunner:
                 name="extraction",
                 status="failed",
                 duration_ms=_duration_ms(stage_started_at),
-                usage=UsageSnapshot.from_usage(usage).delta_from(usage_before),
+                usage=progress.usage_snapshot().delta_from(usage_before),
             )
             self._log_error_type("extraction", error)
             raise ExtractionRunFailedError() from error
@@ -766,11 +602,6 @@ class FetchAgentRunner:
         if result.model_request_count != actual_delta.requests:
             raise RuntimeError("runtime model request count does not match usage")
 
-    def _new_usage_limits(self) -> UsageLimits:
-        source = self._usage_limits_source
-        configured = source() if callable(source) else source
-        return copy(configured)
-
     def _safe_logfire_url(self, value: str | None) -> HttpUrl | None:
         if value is None:
             return None
@@ -784,13 +615,35 @@ class FetchAgentRunner:
     def _build_prompt(request: FetchRunRequest) -> str:
         return json.dumps(
             {
-                "document_payload": request.document_payload,
+                "document_text": request.document_text,
                 "message": request.message,
             },
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
+        )
+
+    @staticmethod
+    def _unsupported_material_answer(intent: IntentResult) -> DirectAnswerResult:
+        return DirectAnswerResult(
+            reason=DirectAnswerReason.UNSUPPORTED_MATERIAL,
+            answer=(
+                f"已识别材料类型为 {intent.document_type.value}，"
+                "但当前取数 Agent 尚未配置该类型的提取能力。"
+            ),
+            detected_document_type=intent.document_type,
+        )
+
+    @staticmethod
+    def _document_is_blank(document_text: str | None) -> bool:
+        return document_text is None or not document_text.strip()
+
+    @staticmethod
+    def _missing_document_answer() -> DirectAnswerResult:
+        return DirectAnswerResult(
+            reason=DirectAnswerReason.MISSING_DOCUMENT,
+            answer="请补充需要取数的材料正文后再试。",
         )
 
     async def _create_record(self, record: RunRecord) -> None:
@@ -957,7 +810,7 @@ class FetchAgentRunner:
         *,
         record: RunRecord,
         error: AppError,
-        usage: RunUsage,
+        progress: FetchRunProgress,
         run_started_at: float,
         status: Literal["failed", "cancelled"],
         emit: ExternalEmitter | None,
@@ -965,7 +818,7 @@ class FetchAgentRunner:
         public_error = error.to_public_error()
         record.status = "cancelled" if status == "cancelled" else "failed"
         record.duration_ms = _duration_ms(run_started_at)
-        record.usage = UsageSnapshot.from_usage(usage)
+        record.usage = progress.usage_snapshot()
         record.error = public_error
         failure_event = RunEvent(
             run_id=record.run_id,
@@ -980,6 +833,8 @@ class FetchAgentRunner:
                 model=self._model_name,
                 requested_thinking=record.requested_thinking,
                 effective_thinking=record.effective_thinking,
+                model_request_count=progress.usage.requests,
+                run_count=progress.run_count,
                 duration_ms=record.duration_ms,
             ),
         )
@@ -1019,14 +874,14 @@ class FetchAgentRunner:
         *,
         record: RunRecord,
         stage: RunStageName,
-        usage: RunUsage,
+        progress: FetchRunProgress,
         run_started_at: float,
     ) -> None:
         try:
             await self._persist_terminal_failure(
                 record=record,
                 error=ClientDisconnectedError(stage=stage),
-                usage=usage,
+                progress=progress,
                 run_started_at=run_started_at,
                 status="cancelled",
                 emit=None,

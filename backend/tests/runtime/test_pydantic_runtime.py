@@ -1,3 +1,4 @@
+import inspect
 import json
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
@@ -10,7 +11,6 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -25,14 +25,11 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RunUsage
 from pytest import MonkeyPatch
 
 from app.agents.fetch.models import (
-    AccountStatementResult,
-    FinancialStatementResult,
     MaterialType,
-    OtherMaterialResult,
     ThinkingLevel,
 )
 from app.agents.fetch.router import FetchRoute, FetchRouteTable
@@ -58,6 +55,16 @@ KNOWN_SKILL_IDS = {
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SKILL_ROOT = PROJECT_ROOT / "skills" / "fetch"
 ROUTE_CONFIG = PROJECT_ROOT / "config" / "fetch-routes.yml"
+
+
+def test_runtime_public_methods_do_not_accept_usage_limits() -> None:
+    assert "usage_limits" not in inspect.signature(PydanticFetchRuntime.run_intent).parameters
+    assert "usage_limits" not in inspect.signature(
+        PydanticFetchRuntime.run_extraction
+    ).parameters
+    assert "usage_limits" not in inspect.signature(
+        PydanticFetchRuntime._run_agent  # pyright: ignore[reportPrivateUsage]
+    ).parameters
 
 
 @dataclass(slots=True)
@@ -117,46 +124,53 @@ def _catalog_capability_id(instructions: str | None) -> str:
 def _output_payload(capability_id: str) -> dict[str, object]:
     if capability_id == "document-type-routing":
         return {
-            "document_type": MaterialType.BALANCE_SHEET.value,
-            "tags": [],
-            "confidence": 0.99,
-            "reason_summary": OUTPUT_SECRET,
+            "decision": "route",
+            "intent": {
+                "document_type": MaterialType.BALANCE_SHEET.value,
+                "tags": [],
+                "confidence": 0.99,
+                "reason_summary": OUTPUT_SECRET,
+            },
         }
     if capability_id in {
         "balance-sheet-extraction",
         "cash-flow-statement-extraction",
         "income-statement-extraction",
     }:
-        document_type = {
-            "balance-sheet-extraction": MaterialType.BALANCE_SHEET,
-            "cash-flow-statement-extraction": MaterialType.CASH_FLOW_STATEMENT,
-            "income-statement-extraction": MaterialType.INCOME_STATEMENT,
-        }[capability_id]
         return {
-            "result_kind": "financial_statement",
-            "document_type": document_type.value,
-            "report_info": [],
-            "periods": [{"report_year": "2025", "fields": []}],
-            "confidence_score": 95,
-        }
-    if capability_id == "account-statement-extraction":
-        return {
-            "result_kind": "account_statement",
-            "document_type": MaterialType.BANK_STATEMENT.value,
-            "metadata": [],
-            "columns": ["交易日期"],
-            "transactions": [],
-            "confidence_score": 93,
-        }
-    if capability_id == "other-material-handling":
-        return {
-            "result_kind": "other_material",
-            "document_type": MaterialType.OTHER.value,
-            "tags": [],
-            "summary": "其他材料摘要",
-            "sections": [],
+            "status": "success",
+            "data": {
+                "skill_id": capability_id,
+                "arbitrary_fields": {"future_skill_contract": True},
+            },
         }
     raise AssertionError(f"unexpected test capability: {capability_id}")
+
+
+def _text_output(capability_id: str) -> str:
+    if capability_id == "account-statement-extraction":
+        return "## 模块一：单据基础信息\n\n| 字段 | 值 |\n| --- | --- |\n| 户名 | 示例企业 |"
+    if capability_id == "other-material-handling":
+        return "返回其他材料，无法识别"
+    raise AssertionError(f"unexpected text capability: {capability_id}")
+
+
+def _tool_output_payload(capability_id: str) -> dict[str, object]:
+    payload = _output_payload(capability_id)
+    if capability_id == "document-type-routing":
+        return payload
+    return {"response": payload}
+
+
+def _output_tool_name(info: AgentInfo, capability_id: str) -> str:
+    if capability_id == "document-type-routing":
+        route_tools = [
+            tool for tool in info.output_tools if tool.name.endswith("RouteDecision")
+        ]
+        assert len(route_tools) == 1
+        return route_tools[0].name
+    assert len(info.output_tools) == 1
+    return info.output_tools[0].name
 
 
 def _function_model(
@@ -166,7 +180,7 @@ def _function_model(
     async def stream_function(
         messages: list[ModelMessage],
         info: AgentInfo,
-    ) -> AsyncIterator[DeltaThinkingCalls | DeltaToolCalls]:
+    ) -> AsyncIterator[str | DeltaThinkingCalls | DeltaToolCalls]:
         model_request_count[0] += 1
         request_number = model_request_count[0]
         captured_thinking.append(info.model_request_parameters.thinking)
@@ -196,14 +210,25 @@ def _function_model(
             }
             return
 
-        assert len(info.output_tools) == 1
+        if capability_id in {
+            "account-statement-extraction",
+            "other-material-handling",
+        }:
+            yield _text_output(capability_id)
+            return
+
+        output_json = json.dumps(_tool_output_payload(capability_id), ensure_ascii=False)
+        split_at = output_json.find(', "data"')
+        if split_at < 0:
+            split_at = max(len(output_json) // 2, 1)
         yield {
             1: DeltaToolCall(
-                name=info.output_tools[0].name,
-                json_args=json.dumps(_output_payload(capability_id), ensure_ascii=False),
+                name=_output_tool_name(info, capability_id),
+                json_args=output_json[: split_at + 1],
                 tool_call_id=f"output-{request_number}",
             )
         }
+        yield {1: DeltaToolCall(json_args=output_json[split_at + 1 :])}
 
     return FunctionModel(
         stream_function=stream_function,
@@ -230,14 +255,19 @@ def _skipping_function_model(model_request_count: list[int]) -> FunctionModel:
                 signature=THINKING_SIGNATURE_SECRET,
             )
         }
-        assert len(info.output_tools) == 1
         payload = _output_payload(capability_id)
         if capability_id == "balance-sheet-extraction":
-            payload["error_message"] = OUTPUT_SECRET
+            data = cast(dict[str, object], payload["data"])
+            data["model_output"] = OUTPUT_SECRET
         yield {
             1: DeltaToolCall(
-                name=info.output_tools[0].name,
-                json_args=json.dumps(payload, ensure_ascii=False),
+                name=_output_tool_name(info, capability_id),
+                json_args=json.dumps(
+                    payload
+                    if capability_id == "document-type-routing"
+                    else {"response": payload},
+                    ensure_ascii=False,
+                ),
                 tool_call_id=f"output-without-capability-{model_request_count[0]}",
             )
         }
@@ -261,7 +291,6 @@ def _parallel_load_and_output_model(model_request_count: list[int]) -> FunctionM
         del messages
         model_request_count[0] += 1
         capability_id = _catalog_capability_id(info.instructions)
-        assert len(info.output_tools) == 1
         yield {
             0: DeltaThinkingPart(
                 content=THINKING_SECRET,
@@ -275,8 +304,8 @@ def _parallel_load_and_output_model(model_request_count: list[int]) -> FunctionM
                 tool_call_id="parallel-load",
             ),
             2: DeltaToolCall(
-                name=info.output_tools[0].name,
-                json_args=json.dumps(_output_payload(capability_id), ensure_ascii=False),
+                name=_output_tool_name(info, capability_id),
+                json_args=json.dumps(_tool_output_payload(capability_id), ensure_ascii=False),
                 tool_call_id="parallel-output",
             ),
         }
@@ -284,6 +313,51 @@ def _parallel_load_and_output_model(model_request_count: list[int]) -> FunctionM
     return FunctionModel(
         stream_function=stream_function,
         model_name="task8-parallel-function-model",
+        profile=ModelProfile(
+            supports_json_schema_output=True,
+            supports_json_object_output=True,
+            supports_thinking=True,
+        ),
+    )
+
+
+def _retrying_json_model(model_request_count: list[int]) -> FunctionModel:
+    async def stream_function(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> AsyncIterator[DeltaToolCalls]:
+        model_request_count[0] += 1
+        request_number = model_request_count[0]
+        loaded = _loaded_capabilities(messages)
+        capability_id = (
+            next(iter(loaded)) if loaded else _catalog_capability_id(info.instructions)
+        )
+        if not loaded:
+            yield {
+                0: DeltaToolCall(
+                    name="load_capability",
+                    json_args=json.dumps({"id": capability_id}),
+                    tool_call_id="retry-load",
+                )
+            }
+            return
+
+        output_json = (
+            '{"response":[]}'
+            if request_number == 2
+            else json.dumps(_tool_output_payload(capability_id), ensure_ascii=False)
+        )
+        yield {
+            0: DeltaToolCall(
+                name=_output_tool_name(info, capability_id),
+                json_args=output_json,
+                tool_call_id=f"retry-output-{request_number}",
+            )
+        }
+
+    return FunctionModel(
+        stream_function=stream_function,
+        model_name="generic-json-retry-model",
         profile=ModelProfile(
             supports_json_schema_output=True,
             supports_json_object_output=True,
@@ -307,6 +381,7 @@ def runtime_with_function_model(tmp_path: Path) -> RuntimeFixture:
         model=_function_model(captured_thinking, model_request_count),
         skill_registry=registry,
         route_table=route_table,
+        retries=2,
     )
     return RuntimeFixture(
         runtime=runtime,
@@ -324,11 +399,11 @@ async def test_intent_run_loads_only_intent_skill(
         prompt="classify",
         thinking_level=ThinkingLevel.HIGH,
         usage=RunUsage(),
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
 
-    assert result.output.document_type is MaterialType.BALANCE_SHEET
+    assert result.output.decision == "route"
+    assert result.output.intent.document_type is MaterialType.BALANCE_SHEET
     assert result.loaded_capabilities == {"document-type-routing"}
     assert result.model_request_count == 2
 
@@ -343,11 +418,10 @@ async def test_business_run_loads_only_selected_skill(
         prompt="extract",
         thinking_level=ThinkingLevel.LOW,
         usage=RunUsage(),
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
 
-    assert isinstance(result.output, FinancialStatementResult)
+    assert isinstance(result.output, dict)
     assert result.loaded_capabilities == {"balance-sheet-extraction"}
     assert result.model_request_count == 2
 
@@ -362,6 +436,7 @@ async def test_intent_rejects_valid_output_when_capability_was_not_loaded(
         model=_skipping_function_model(model_request_count),
         skill_registry=runtime_with_function_model.registry,
         route_table=runtime_with_function_model.route_table,
+        retries=2,
     )
 
     with pytest.raises(CapabilityLoadError) as error:
@@ -369,7 +444,6 @@ async def test_intent_rejects_valid_output_when_capability_was_not_loaded(
             prompt=PROMPT_SECRET,
             thinking_level=ThinkingLevel.HIGH,
             usage=usage,
-            usage_limits=UsageLimits(request_limit=8),
             emit=collector,
         )
 
@@ -405,6 +479,7 @@ async def test_extraction_rejects_valid_output_when_capability_was_not_loaded(
         model=_skipping_function_model(model_request_count),
         skill_registry=runtime_with_function_model.registry,
         route_table=runtime_with_function_model.route_table,
+        retries=2,
     )
 
     with pytest.raises(CapabilityLoadError) as error:
@@ -415,7 +490,6 @@ async def test_extraction_rejects_valid_output_when_capability_was_not_loaded(
             prompt=PROMPT_SECRET,
             thinking_level=ThinkingLevel.LOW,
             usage=usage,
-            usage_limits=UsageLimits(request_limit=8),
             emit=EventCollector(),
         )
 
@@ -436,6 +510,7 @@ async def test_parallel_capability_load_and_output_requires_a_later_model_reques
         model=_parallel_load_and_output_model(model_request_count),
         skill_registry=runtime_with_function_model.registry,
         route_table=runtime_with_function_model.route_table,
+        retries=2,
     )
 
     with pytest.raises(CapabilityLoadError) as error:
@@ -443,7 +518,6 @@ async def test_parallel_capability_load_and_output_requires_a_later_model_reques
             prompt=PROMPT_SECRET,
             thinking_level=ThinkingLevel.HIGH,
             usage=usage,
-            usage_limits=UsageLimits(request_limit=8),
             emit=collector,
         )
 
@@ -478,25 +552,23 @@ async def test_same_thinking_level_reaches_both_runs(
     usage = RunUsage()
     await runtime_with_function_model.runtime.run_intent(
         prompt="classify",
-        thinking_level=ThinkingLevel.MEDIUM,
+        thinking_level=ThinkingLevel.LOW,
         usage=usage,
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
     await runtime_with_function_model.runtime.run_extraction(
         route=runtime_with_function_model.route_table.select(MaterialType.BALANCE_SHEET),
         prompt="extract",
-        thinking_level=ThinkingLevel.MEDIUM,
+        thinking_level=ThinkingLevel.LOW,
         usage=usage,
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
 
     assert runtime_with_function_model.captured_thinking == [
-        "medium",
-        "medium",
-        "medium",
-        "medium",
+        "low",
+        "low",
+        "low",
+        "low",
     ]
 
 
@@ -508,7 +580,6 @@ async def test_shared_usage_counts_internal_model_requests(
         prompt="classify",
         thinking_level=ThinkingLevel.OFF,
         usage=usage,
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
     await runtime_with_function_model.runtime.run_extraction(
@@ -516,7 +587,6 @@ async def test_shared_usage_counts_internal_model_requests(
         prompt="extract",
         thinking_level=ThinkingLevel.OFF,
         usage=usage,
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
 
@@ -527,9 +597,11 @@ async def test_shared_usage_counts_internal_model_requests(
 @pytest.mark.parametrize(
     ("material_type", "expected_type"),
     (
-        (MaterialType.BALANCE_SHEET, FinancialStatementResult),
-        (MaterialType.BANK_STATEMENT, AccountStatementResult),
-        (MaterialType.OTHER, OtherMaterialResult),
+        (MaterialType.BALANCE_SHEET, dict),
+        (MaterialType.CASH_FLOW_STATEMENT, dict),
+        (MaterialType.INCOME_STATEMENT, dict),
+        (MaterialType.BANK_STATEMENT, str),
+        (MaterialType.OTHER, str),
     ),
 )
 async def test_each_output_kind_uses_its_exact_output_schema(
@@ -542,26 +614,109 @@ async def test_each_output_kind_uses_its_exact_output_schema(
         prompt="extract",
         thinking_level=ThinkingLevel.LOW,
         usage=RunUsage(),
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
 
     assert type(result.output) is expected_type
 
 
-async def test_runtime_caches_one_agent_per_unique_skill_and_runs_each_method_once(
+async def test_json_output_emits_cumulative_partial_snapshots_and_final_object(
+    runtime_with_function_model: RuntimeFixture,
+) -> None:
+    collector = EventCollector()
+
+    result = await runtime_with_function_model.runtime.run_extraction(
+        route=runtime_with_function_model.route_table.select(MaterialType.BALANCE_SHEET),
+        prompt="extract",
+        thinking_level=ThinkingLevel.LOW,
+        usage=RunUsage(),
+        emit=collector,
+    )
+
+    snapshots = [
+        event for event in collector.events if event.event_type == "output.snapshot"
+    ]
+    assert len(snapshots) >= 2
+    assert all(event.data is not None and event.data.partial is True for event in snapshots)
+    assert snapshots[-1].data is not None
+    assert snapshots[-1].data.result == result.output
+
+
+@pytest.mark.parametrize(
+    ("material_type", "expected_format"),
+    [
+        (MaterialType.BANK_STATEMENT, "markdown"),
+        (MaterialType.OTHER, "text"),
+    ],
+)
+async def test_text_output_emits_ordered_deltas_matching_final_result(
+    runtime_with_function_model: RuntimeFixture,
+    material_type: MaterialType,
+    expected_format: str,
+) -> None:
+    collector = EventCollector()
+
+    result = await runtime_with_function_model.runtime.run_extraction(
+        route=runtime_with_function_model.route_table.select(material_type),
+        prompt="extract",
+        thinking_level=ThinkingLevel.LOW,
+        usage=RunUsage(),
+        emit=collector,
+    )
+
+    deltas = [event for event in collector.events if event.event_type == "output.delta"]
+    assert deltas
+    assert all(
+        event.data is not None and event.data.result_format == expected_format
+        for event in deltas
+    )
+    assert "".join(event.data.delta or "" for event in deltas if event.data) == result.output
+
+
+async def test_invalid_json_object_uses_pydanticai_output_retry_before_success(
+    runtime_with_function_model: RuntimeFixture,
+) -> None:
+    model_request_count = [0]
+    runtime = PydanticFetchRuntime(
+        model=_retrying_json_model(model_request_count),
+        skill_registry=runtime_with_function_model.registry,
+        route_table=runtime_with_function_model.route_table,
+        retries=2,
+    )
+    collector = EventCollector()
+
+    result = await runtime.run_extraction(
+        route=runtime_with_function_model.route_table.select(MaterialType.BALANCE_SHEET),
+        prompt="extract",
+        thinking_level=ThinkingLevel.LOW,
+        usage=RunUsage(),
+        emit=collector,
+    )
+
+    assert isinstance(result.output, dict)
+    assert model_request_count == [3]
+    assert result.model_request_count == 3
+    assert all(
+        event.data is None or event.data.result != ["invalid top-level array"]
+        for event in collector.events
+    )
+
+
+async def test_runtime_caches_agents_uses_configured_retries_and_runs_once(
     runtime_with_function_model: RuntimeFixture,
     monkeypatch: MonkeyPatch,
 ) -> None:
     import app.runtime.pydantic_runtime as runtime_module
 
     created_names: list[str] = []
+    configured_retries: list[int] = []
     run_names: list[str] = []
 
     class CountingAgent:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.name = cast(str, kwargs["name"])
             created_names.append(self.name)
+            configured_retries.append(cast(int, kwargs["retries"]))
             self._agent = Agent(*args, **kwargs)
 
         async def run(self, *args: Any, **kwargs: Any) -> Any:
@@ -573,17 +728,18 @@ async def test_runtime_caches_one_agent_per_unique_skill_and_runs_each_method_on
         model=_function_model([], [0]),
         skill_registry=runtime_with_function_model.registry,
         route_table=runtime_with_function_model.route_table,
+        retries=4,
     )
 
     assert len(created_names) == 6
     assert len(set(created_names)) == 6
+    assert configured_retries == [4] * 6
     assert sum("account_statement_extraction" in name for name in created_names) == 1
 
     await runtime.run_intent(
         prompt="classify",
         thinking_level=ThinkingLevel.LOW,
         usage=RunUsage(),
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
     await runtime.run_extraction(
@@ -591,7 +747,6 @@ async def test_runtime_caches_one_agent_per_unique_skill_and_runs_each_method_on
         prompt="extract",
         thinking_level=ThinkingLevel.LOW,
         usage=RunUsage(),
-        usage_limits=UsageLimits(request_limit=8),
         emit=AsyncMock(),
     )
 
@@ -604,13 +759,11 @@ async def test_runtime_caches_one_agent_per_unique_skill_and_runs_each_method_on
     (
         FetchRoute(
             skill_id="unknown-skill",
-            output_kind="financial_statement",
-            validator="balance_sheet",
+            output_mode="json",
         ),
         FetchRoute(
             skill_id="balance-sheet-extraction",
-            output_kind="account_statement",
-            validator="balance_sheet",
+            output_mode="markdown",
         ),
     ),
 )
@@ -624,13 +777,12 @@ async def test_unknown_or_mismatched_route_fails_before_model_execution(
             prompt="extract",
             thinking_level=ThinkingLevel.LOW,
             usage=RunUsage(),
-            usage_limits=UsageLimits(request_limit=8),
             emit=AsyncMock(),
         )
     assert runtime_with_function_model.model_request_count == [0]
 
 
-def test_runtime_defensively_rejects_one_skill_with_multiple_output_kinds() -> None:
+def test_runtime_defensively_rejects_one_skill_with_multiple_output_modes() -> None:
     class ConflictingRouteTable:
         intent_skill = "document-type-routing"
         covered_types = {
@@ -639,22 +791,22 @@ def test_runtime_defensively_rejects_one_skill_with_multiple_output_kinds() -> N
         }
 
         def select(self, material_type: MaterialType) -> FetchRoute:
-            output_kind = (
-                "financial_statement"
+            output_mode = (
+                "json"
                 if material_type is MaterialType.BALANCE_SHEET
-                else "account_statement"
+                else "markdown"
             )
             return FetchRoute(
                 skill_id="balance-sheet-extraction",
-                output_kind=output_kind,
-                validator="balance_sheet",
+                output_mode=output_mode,
             )
 
-    with pytest.raises(ValueError, match="multiple output kinds"):
+    with pytest.raises(ValueError, match="multiple output modes"):
         PydanticFetchRuntime(
             model=_function_model([], [0]),
             skill_registry=SkillRegistry(SKILL_ROOT),
             route_table=cast(FetchRouteTable, ConflictingRouteTable()),
+            retries=2,
         )
 
 async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
@@ -668,7 +820,6 @@ async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
         prompt=PROMPT_SECRET,
         thinking_level=ThinkingLevel.HIGH,
         usage=usage,
-        usage_limits=UsageLimits(request_limit=8),
         emit=collector,
         run_id=run_id,
     )
@@ -725,33 +876,6 @@ async def test_usage_events_and_public_feedback_are_complete_and_secret_free(
     assert "instructions" not in public_dump.lower()
 
 
-async def test_usage_limit_preserves_completed_request_usage_event(
-    runtime_with_function_model: RuntimeFixture,
-) -> None:
-    usage = RunUsage()
-    collector = EventCollector()
-
-    with pytest.raises(UsageLimitExceeded):
-        await runtime_with_function_model.runtime.run_intent(
-            prompt="classify",
-            thinking_level=ThinkingLevel.HIGH,
-            usage=usage,
-            usage_limits=UsageLimits(request_limit=1),
-            emit=collector,
-        )
-
-    request_events = [
-        event for event in collector.events if event.event_type == "model.request.completed"
-    ]
-    assert len(request_events) == 1
-    request_usage = cast(UsageSnapshot, request_events[0].usage_delta)
-    assert request_usage.requests == 1
-    assert request_usage.tool_calls == 1
-    assert request_usage.input_tokens > 0
-    assert request_usage.output_tokens > 0
-    assert request_usage == UsageSnapshot.from_usage(usage)
-
-
 async def test_extraction_thinking_feedback_is_deduplicated_per_run(
     runtime_with_function_model: RuntimeFixture,
 ) -> None:
@@ -761,9 +885,8 @@ async def test_extraction_thinking_feedback_is_deduplicated_per_run(
     await runtime_with_function_model.runtime.run_extraction(
         route=runtime_with_function_model.route_table.select(MaterialType.OTHER),
         prompt="extract",
-        thinking_level=ThinkingLevel.MEDIUM,
+        thinking_level=ThinkingLevel.LOW,
         usage=RunUsage(),
-        usage_limits=UsageLimits(request_limit=8),
         emit=collector,
         run_id=run_id,
     )

@@ -16,6 +16,7 @@ from app.main import create_app
 from app.observability.tracing import TraceManager
 from app.runtime.events import PUBLIC_EVENT_TYPES
 from app.runtime.skills import SkillRegistry
+from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -148,6 +149,9 @@ def _actual_skill_catalog() -> SkillCatalog:
         settings=settings,
         registry=AgentRegistry(startup_model=settings.deepseek_model),
         skill_registry=skill_registry,
+        test_case_registry=TestCaseRegistry(
+            PROJECT_ROOT / "examples" / "fetch-agent" / "test-cases"
+        ),
         route_table=FetchRouteTable.load(BACKEND_ROOT / "config" / "fetch-routes.yml"),
         conversation_store=InMemoryConversationStore(),
         run_store=InMemoryRunStore(),
@@ -362,7 +366,8 @@ def test_api_document_lists_current_routes_and_public_events() -> None:
         ("GET", "/api/health"),
         ("GET", "/api/agents"),
         ("GET", "/api/agents/fetch/skills"),
-        ("GET", "/api/examples/fetch/balance-sheet"),
+        ("GET", "/api/agents/fetch/test-cases"),
+        ("GET", "/api/agents/fetch/test-cases/{case_id}"),
         ("POST", "/api/agents/fetch/runs"),
         ("GET", "/api/runs/{run_id}"),
     }
@@ -378,11 +383,12 @@ def test_api_document_lists_current_routes_and_public_events() -> None:
         "data:",
         "thinking_level",
         "conversation_id",
-        "document_payload",
+        "document_text",
         "model_not_configured",
         "run_not_found",
         "断线",
-        "result_kind",
+        "result_format",
+        "direct_answer",
         "Usage",
         "Run",
         "模型请求数",
@@ -398,11 +404,13 @@ def test_api_document_distinguishes_stage_and_whole_run_model_request_counts() -
         "model.request.completed.data.model_request_count",
         "当前阶段",
         "单次 `agent.run()`",
-        "Run 2",
         "重新计数",
         "run.completed.data.model_request_count",
-        "两次 Run",
         "全运行总数",
+        "run.completed.data.run_count",
+        "实际 Run 数",
+        "1 次或 2 次",
+        "RunUsage.requests",
     ):
         assert token in event_section
 
@@ -430,10 +438,11 @@ def test_skill_document_keeps_yaml_as_the_only_business_route_source() -> None:
         "source of truth",
         "不在 Python 中复制",
         "SkillRegistry",
-        "validator registry",
+        "output_mode",
         "无模型 Key",
     ):
         assert token in route_section
+    assert "validator registry" not in route_section
 
 
 def test_post_sse_example_omits_none_fields_and_explains_trace_nulls() -> None:
@@ -489,7 +498,7 @@ def test_readme_contains_runnable_commands_and_public_entry_points() -> None:
     for boundary in (
         "三个独立",
         "coming soon",
-        "两次 `agent.run()`",
+        "1 或 2 次 `agent.run()`",
         "Skill/Tool 解耦",
         "PydanticAI 2.21.0",
         "PydanticAI Harness 0.14.0",
@@ -524,13 +533,19 @@ def test_model_document_matches_runtime_configuration_and_protocol_boundary() ->
         "$env:DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
         "DEEPSEEK_MODEL",
-        "RUN_REQUEST_LIMIT",
-        "RUN_TOTAL_TOKEN_LIMIT",
-        "RUN_OUTPUT_TOKEN_LIMIT",
+        "FETCH_AGENT_RETRIES",
     ):
         assert token in content
 
-    for level in ("off", "low", "medium", "high"):
+    for removed_limit in (
+        "RUN_REQUEST_LIMIT",
+        "RUN_TOTAL_TOKEN_LIMIT",
+        "RUN_OUTPUT_TOKEN_LIMIT",
+        "FETCH_MESSAGE_MAX_CHARS",
+    ):
+        assert removed_limit not in content
+
+    for level in ("off", "low", "high"):
         assert level in content
     assert "不实现第二套 Anthropic adapter" in content
     assert "前端" in content and "不能" in content and "切换模型" in content

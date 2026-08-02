@@ -3,38 +3,41 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
-import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { appRoutes } from "../app/routes";
+import { ApiError } from "../api/http";
 import {
-  fetchBalanceSheetExample,
   fetchHealthStatus,
   fetchSkillCatalog,
+  fetchTestCase,
+  fetchTestCaseCatalog,
+  normalizeRunEventEnvelope,
   openFetchRun,
 } from "../features/fetch-agent/services/fetchAgentApi";
-import type { FetchBusinessResult, RunEvent, UsageSnapshot } from "../features/fetch-agent/types";
+import type {
+  DirectAnswerResult,
+  FetchBusinessResult,
+  RunEvent,
+  UsageSnapshot,
+} from "../features/fetch-agent/types";
 import { FetchAgentPage } from "./FetchAgentPage";
 
-const fetchAgentStyles = readFileSync(
-  "src/styles/fetch-agent.css",
-  "utf8",
-);
-const tokens = readFileSync(
-  "src/styles/tokens.css",
-  "utf8",
-);
+const fetchAgentStyles = readFileSync("src/styles/fetch-agent.css", "utf8");
 
 vi.mock("../features/fetch-agent/services/fetchAgentApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../features/fetch-agent/services/fetchAgentApi")>()),
-  fetchBalanceSheetExample: vi.fn(),
   fetchHealthStatus: vi.fn(),
   fetchSkillCatalog: vi.fn(),
+  fetchTestCaseCatalog: vi.fn(),
+  fetchTestCase: vi.fn(),
   openFetchRun: vi.fn(),
 }));
 
 const health = vi.mocked(fetchHealthStatus);
 const skills = vi.mocked(fetchSkillCatalog);
+const testCaseCatalog = vi.mocked(fetchTestCaseCatalog);
+const testCase = vi.mocked(fetchTestCase);
 const run = vi.mocked(openFetchRun);
 
 const onlineHealth = {
@@ -43,13 +46,29 @@ const onlineHealth = {
   model: "deepseek-v4-flash",
   skill_count: 6,
   storage: "memory" as const,
+  streaming: {
+    heartbeat_interval_ms: 5_000,
+    stale_after_ms: 20_000,
+  },
 };
-
+const catalog = {
+  items: [{
+    id: "balance-sheet",
+    name: "资产负债表",
+    description: "结构化资产负债表测试材料",
+    char_count: 5,
+  }],
+};
+const content = {
+  id: "balance-sheet",
+  name: "资产负债表",
+  content: "原始材料📄",
+};
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
 
 const usage = (): UsageSnapshot => ({
-  requests: 3,
+  requests: 2,
   tool_calls: 1,
   input_tokens: 120,
   output_tokens: 30,
@@ -57,17 +76,16 @@ const usage = (): UsageSnapshot => ({
   cache_write_tokens: 4,
   total_tokens: 150,
 });
+const result: FetchBusinessResult = "## 提取完成\n\n- 经营稳定";
 
-const otherResult = (): FetchBusinessResult => ({
-  result_kind: "other_material",
-  status: "success",
-  document_type: "other",
-  tags: ["经营与产品信息"],
-  summary: "星河科技主营企业服务。",
-  sections: [],
-});
+const directAnswer: DirectAnswerResult = {
+  result_type: "direct_answer",
+  reason: "chat",
+  answer: "这是最终直接回答。",
+  detected_document_type: null,
+};
 
-const runEvent = (
+const event = (
   eventId: string,
   eventType: RunEvent["event_type"],
   overrides: Partial<RunEvent> = {},
@@ -83,314 +101,353 @@ const runEvent = (
 });
 
 const startedEvent = (): RunEvent =>
-  runEvent("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "run.started", {
+  event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "run.started", {
     data: {
       trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: onlineHealth.model,
-      requested_thinking: "medium",
-      effective_thinking: "medium",
+      requested_thinking: "low",
+      effective_thinking: "low",
     },
   });
 
 const completedEvent = (): RunEvent =>
-  runEvent("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "run.completed", {
+  event("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "run.completed", {
     status: "completed",
     usage_delta: usage(),
     data: {
       trace_available: true,
       conversation_id: CONVERSATION_ID,
       model: onlineHealth.model,
-      requested_thinking: "medium",
-      effective_thinking: "medium",
-      model_request_count: 3,
+      requested_thinking: "low",
+      effective_thinking: "low",
+      model_request_count: 2,
       run_count: 2,
       duration_ms: 1530,
-      result: otherResult(),
+      result_format: "markdown",
+      result,
     },
   });
 
 const renderPage = () => render(<MemoryRouter><FetchAgentPage /></MemoryRouter>);
 
-const colorToken = (name: string): string => {
-  const match = new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`).exec(tokens);
-  if (!match) {
-    throw new Error(`Missing color token: ${name}`);
-  }
-  return match[1];
-};
-
-const luminance = (hex: string): number => {
-  const channels = [1, 3, 5].map((offset) => {
-    const channel = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
-    return channel <= 0.04045
-      ? channel / 12.92
-      : ((channel + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
-};
-
-const contrast = (first: string, second: string): number => {
-  const lighter = Math.max(luminance(first), luminance(second));
-  const darker = Math.min(luminance(first), luminance(second));
-  return (lighter + 0.05) / (darker + 0.05);
-};
+beforeEach(() => {
+  health.mockResolvedValue(onlineHealth);
+  testCaseCatalog.mockResolvedValue(catalog);
+  testCase.mockResolvedValue(content);
+  skills.mockResolvedValue({ items: [] });
+});
 
 afterEach(() => {
   vi.clearAllMocks();
 });
 
 describe("FetchAgentPage", () => {
-  it("uses an opaque focus indicator token with at least 3:1 surface contrast", () => {
-    const focusBlocks = fetchAgentStyles
-      .split("}")
-      .filter((rule) => rule.includes(":focus-visible"))
-      .map((rule) => rule.slice(rule.lastIndexOf("{") + 1));
-    expect(focusBlocks.length).toBeGreaterThan(0);
-    for (const block of focusBlocks) {
-      expect(block).toMatch(/outline:\s*3px solid var\(--color-primary\)/);
-      expect(block).not.toMatch(/transparent|color-mix|opacity/i);
-    }
-
-    const primary = colorToken("color-primary");
-    expect(contrast(primary, colorToken("color-surface"))).toBeGreaterThanOrEqual(3);
-    expect(contrast(primary, colorToken("color-background"))).toBeGreaterThanOrEqual(3);
-  });
-
-  it("renders the fetch workspace with read-only model and an enabled conversation composer", async () => {
-    health.mockResolvedValue(onlineHealth);
+  it("loads only catalog then the first body and renders a single-column conversation toolbar", async () => {
     renderPage();
 
-    expect(screen.getByRole("heading", { name: "取数 Agent" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "返回首页" })).toHaveAttribute("href", "/");
-    expect(screen.getByLabelText("测试 JSON 与 Thinking 设置")).toBeInTheDocument();
-    expect(screen.getByLabelText("取数对话区")).toBeInTheDocument();
-    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "测试 JSON" })).toHaveValue("[]");
-    expect(screen.getByRole("button", { name: "中" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("textbox", { name: "消息输入" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-
-    expect(await screen.findByText("deepseek-v4-flash")).toBeInTheDocument();
-    expect(screen.getByText("服务在线")).toHaveAttribute("role", "status");
-    expect(run).not.toHaveBeenCalled();
-    expect(fetchBalanceSheetExample).not.toHaveBeenCalled();
-  });
-
-  it("keeps the page visible while safely reporting offline health", async () => {
-    health.mockRejectedValue(new Error("secret health payload"));
-    renderPage();
-
-    expect(await screen.findByRole("alert")).toHaveTextContent("服务离线");
-    expect(screen.getByRole("heading", { name: "取数 Agent" })).toBeInTheDocument();
-    expect(screen.queryByText("secret health payload")).not.toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "消息输入" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-  });
-
-  it("reports online but unconfigured model without pretending it can run", async () => {
-    health.mockResolvedValue({ ...onlineHealth, model_configured: false });
-    renderPage();
-
-    expect(await screen.findByRole("alert")).toHaveTextContent("模型未配置");
-    expect(screen.getByText("deepseek-v4-flash")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it("enables sending only for a non-empty message, valid JSON, ready service, and idle run", async () => {
-    const user = userEvent.setup();
-    health.mockResolvedValue(onlineHealth);
-    run.mockImplementation(
-      (_request, onEvent, signal) =>
-        new Promise<void>((_resolve, reject) => {
-          onEvent(startedEvent());
-          signal?.addEventListener(
-            "abort",
-            () => reject(new DOMException("aborted", "AbortError")),
-            { once: true },
-          );
-        }),
+    expect(await screen.findByRole("button", { name: /资产负债表/ })).toHaveTextContent("5 个字符");
+    expect(testCaseCatalog).toHaveBeenCalledTimes(1);
+    expect(testCase).toHaveBeenCalledWith("balance-sheet", expect.any(AbortSignal));
+    expect(screen.queryByRole("textbox", { name: "测试 JSON" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "普通思考" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "深度思考" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText(
+      "输入问题即可开始；需要取数时可选择测试案例，系统会先判断是直接回答还是加载 Skill 生成 Skill 约定的 JSON、Markdown 或文本结果。",
+    )).toBeInTheDocument();
+    expect(fetchAgentStyles).toMatch(/\.fetch-agent-layout\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
+    expect(fetchAgentStyles).toMatch(/@media \(max-width:\s*680px\)[\s\S]*\.test-case-dialog__body\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    expect(fetchAgentStyles).toMatch(
+      /\.test-case-dialog__search:focus-within\s*\{[^}]*outline:\s*3px solid var\(--color-primary\)[^}]*outline-offset:\s*3px/s,
     );
-    renderPage();
-
-    const composer = screen.getByRole("textbox", { name: "消息输入" });
-    const send = screen.getByRole("button", { name: "发送" });
-    expect(send).toBeDisabled();
-    await screen.findByText("服务在线");
-
-    await user.type(composer, "提取材料");
-    expect(send).toBeEnabled();
-    fireEvent.change(screen.getByRole("textbox", { name: "测试 JSON" }), {
-      target: { value: "{" },
-    });
-    expect(send).toBeDisabled();
-    fireEvent.change(screen.getByRole("textbox", { name: "测试 JSON" }), {
-      target: { value: '[{"page":1}]' },
-    });
-    expect(send).toBeEnabled();
-
-    await user.keyboard("{Shift>}{Enter}{/Shift}");
-    expect(run).not.toHaveBeenCalled();
-    expect(composer).toHaveValue("提取材料\n");
-    await user.keyboard("{Enter}");
-
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(await screen.findByRole("button", { name: "停止" })).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "测试 JSON" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "中" })).toBeDisabled();
   });
 
-  it("keeps business results and platform metrics in separate aria regions", async () => {
+  it("marks a used case copy as modified and canceling a later dialog edit does not change it", async () => {
     const user = userEvent.setup();
-    health.mockResolvedValue(onlineHealth);
+    renderPage();
+    const caseButton = await screen.findByRole("button", { name: /资产负债表/ });
+
+    await user.click(caseButton);
+    const editor = screen.getByRole("textbox", { name: "案例正文" });
+    await user.clear(editor);
+    await user.type(editor, "临时修改📄");
+    await user.click(screen.getByRole("button", { name: "使用此输入" }));
+    expect(caseButton).toHaveTextContent("已修改");
+    expect(caseButton).toHaveTextContent("5 个字符");
+
+    await user.click(caseButton);
+    await user.clear(screen.getByRole("textbox", { name: "案例正文" }));
+    await user.type(screen.getByRole("textbox", { name: "案例正文" }), "不应采用");
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    expect(caseButton).toHaveTextContent("5 个字符");
+  });
+
+  it("traps keyboard focus inside the case dialog and restores the case entry after Escape", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    const caseButton = await screen.findByRole("button", { name: /资产负债表/ });
+    const composer = screen.getByRole("textbox", { name: "消息输入" });
+
+    await user.click(caseButton);
+    const dialog = screen.getByRole("dialog", { name: "选择测试案例" });
+    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
+    for (let index = 0; index < 18; index += 1) {
+      await user.tab();
+      expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    }
+    expect(composer).not.toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(run).not.toHaveBeenCalled();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "选择测试案例" })).not.toBeInTheDocument();
+    expect(caseButton).toHaveFocus();
+  });
+
+  it("sends the exact text copy with low by default and high after switching", async () => {
+    const user = userEvent.setup();
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(startedEvent());
-      onEvent(
-        runEvent("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "intent.completed", {
-          stage: "intent",
-          status: "completed",
-          data: {
-            intent: {
-              document_type: "other",
-              tags: ["经营与产品信息"],
-              confidence: 0.95,
-              reason_summary: "其他经营材料",
-            },
-          },
-        }),
-      );
       onEvent(completedEvent());
     });
     renderPage();
-
     await screen.findByText("服务在线");
-    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "提取这份材料");
-    await user.click(screen.getByRole("button", { name: "发送" }));
+    await screen.findByRole("button", { name: /资产负债表/ });
 
-    const resultRegion = await screen.findByRole("region", { name: "取数结果" });
-    const metricsRegion = screen.getByRole("region", { name: "运行信息" });
-    expect(within(resultRegion).getByText("星河科技主营企业服务。")).toBeInTheDocument();
-    expect(resultRegion).not.toHaveTextContent(RUN_ID);
-    expect(metricsRegion).toHaveTextContent(RUN_ID);
-    expect(metricsRegion).toHaveTextContent("150");
-    expect(within(metricsRegion).getByRole("link", { name: "查看链路" })).toHaveAttribute(
-      "href",
-      `/runs/${RUN_ID}`,
-    );
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "第一轮");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      message: "第一轮",
+      document_text: "原始材料📄",
+      thinking_level: "low",
+    });
+
+    await user.click(screen.getByRole("button", { name: "深度思考" }));
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "第二轮");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+    expect(run.mock.calls[1]?.[0]).toMatchObject({
+      message: "第二轮",
+      document_text: "原始材料📄",
+      thinking_level: "high",
+    });
   });
 
-  it("stops an active run and shows a stable cancellation message without retrying", async () => {
-    const user = userEvent.setup();
-    health.mockResolvedValue(onlineHealth);
-    run.mockImplementation(
-      (_request, onEvent, signal) =>
-        new Promise<void>((_resolve, reject) => {
-          onEvent(startedEvent());
-          signal?.addEventListener(
-            "abort",
-            () => reject(new DOMException("secret abort body", "AbortError")),
-            { once: true },
-          );
-        }),
-    );
-    renderPage();
-
-    await screen.findByText("服务在线");
-    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "启动后取消");
-    await user.click(screen.getByRole("button", { name: "发送" }));
-    await user.click(await screen.findByRole("button", { name: "停止" }));
-
-    expect(await screen.findByRole("alert")).toHaveTextContent("本次运行已取消");
-    expect(screen.getByRole("link", { name: "查看链路" })).toHaveAttribute(
-      "href",
-      `/runs/${RUN_ID}`,
-    );
-    expect(screen.queryByText("secret abort body")).not.toBeInTheDocument();
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not link a synthetic terminal run identity or event id", async () => {
-    const user = userEvent.setup();
-    const syntheticRunId = "55555555-5555-4555-8555-555555555555";
-    const syntheticEventId = "66666666-6666-4666-8666-666666666666";
-    health.mockResolvedValue(onlineHealth);
+  it("allows 50001+ Unicode characters and shows only the current count", async () => {
     run.mockImplementation(async (_request, onEvent) => {
-      onEvent(
-        runEvent(syntheticEventId, "run.failed", {
-          run_id: syntheticRunId,
-          status: "failed",
-          error: { code: "internal_error", message: "运行失败", stage: "run" },
-          data: { trace_available: false },
-        }),
-      );
+      onEvent(startedEvent());
+      onEvent(completedEvent());
     });
     renderPage();
-
     await screen.findByText("服务在线");
+    await screen.findByRole("button", { name: /资产负债表/ });
+    const composer = screen.getByRole("textbox", { name: "消息输入" });
+    const send = screen.getByRole("button", { name: "发送" });
+
+    fireEvent.change(composer, { target: { value: "📄".repeat(50_001) } });
+    expect(screen.getByText("50001 个字符")).toBeInTheDocument();
+    expect(screen.queryByText(/不能超过/)).not.toBeInTheDocument();
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    expect(run.mock.calls[0]?.[0].message).toHaveLength(100_002);
+  });
+
+  it("allows a pure conversation from empty custom input", async () => {
+    const user = userEvent.setup();
+    testCaseCatalog.mockResolvedValue({ items: [] });
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(startedEvent());
+      onEvent(event("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "run.completed", {
+        status: "completed",
+        usage_delta: usage(),
+        data: {
+          trace_available: true,
+          conversation_id: CONVERSATION_ID,
+          model: onlineHealth.model,
+          requested_thinking: "low",
+          effective_thinking: "low",
+          model_request_count: 1,
+          run_count: 1,
+          duration_ms: 300,
+          result_format: "text",
+          result: directAnswer,
+        },
+      }));
+    });
+    renderPage();
+    await screen.findByRole("button", { name: /自定义输入/ });
+
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "你好");
+    const send = screen.getByRole("button", { name: "发送" });
+    expect(send).toBeEnabled();
+    await user.click(send);
+
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      message: "你好",
+      document_text: null,
+    });
+    expect(within(await screen.findByLabelText("对话历史")).getByText("这是最终直接回答。")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "取数结果" })).not.toBeInTheDocument();
+  });
+
+  it("shows a normalized backend cancellation as cancelled instead of failed", async () => {
+    const user = userEvent.setup();
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(startedEvent());
+      const cancelled = event(
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "run.failed",
+        {
+          status: "cancelled",
+          usage_delta: usage(),
+          error: {
+            code: "client_disconnected",
+            message: "客户端已断开",
+            stage: "run",
+          },
+          data: {
+            trace_available: true,
+            model_request_count: 2,
+            run_count: 1,
+            duration_ms: 420,
+          },
+        },
+      );
+      const normalized = normalizeRunEventEnvelope({
+        id: cancelled.event_id,
+        type: cancelled.event_type,
+        data: cancelled,
+      });
+      expect(normalized).not.toBeNull();
+      onEvent(normalized!);
+    });
+    renderPage();
+    await screen.findByText("服务在线");
+    await screen.findByRole("button", { name: /资产负债表/ });
+
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "取消链路");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(
+      await screen.findByRole("button", { name: "处理已取消" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /处理失败/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("客户端已断开");
+  });
+
+  it("disables the case entry and both thinking buttons during a run", async () => {
+    const user = userEvent.setup();
+    run.mockImplementation(
+      (_request, onEvent, signal) => new Promise<void>((_resolve, reject) => {
+        onEvent(startedEvent());
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      }),
+    );
+    renderPage();
+    await screen.findByText("服务在线");
+    const caseButton = await screen.findByRole("button", { name: /资产负债表/ });
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "开始运行");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(caseButton).toBeDisabled();
+    expect(screen.getByRole("button", { name: "普通思考" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "深度思考" })).toBeDisabled();
+  });
+
+  it("shows a safe backend preflight error without a timeline, metrics, or trace link", async () => {
+    const user = userEvent.setup();
+    run.mockRejectedValue(
+      new ApiError("invalid_run_request", "运行请求无效", 422, "run"),
+    );
+    renderPage();
+    await screen.findByText("服务在线");
+    await screen.findByRole("button", { name: /资产负债表/ });
     await user.type(screen.getByRole("textbox", { name: "消息输入" }), "触发前置失败");
     await user.click(screen.getByRole("button", { name: "发送" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("运行失败");
+    expect(await screen.findByRole("alert")).toHaveTextContent("运行请求无效");
+    expect(screen.queryByRole("region", { name: "执行过程" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "运行信息" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "查看链路" })).not.toBeInTheDocument();
-    expect(screen.queryByText(syntheticRunId)).not.toBeInTheDocument();
-    expect(screen.queryByText(syntheticEventId)).not.toBeInTheDocument();
+    expect(within(screen.getByLabelText("对话历史")).getByText("触发前置失败")).toBeInTheDocument();
   });
 
-  it("keeps a trace link for a persisted failed Run", async () => {
+  it("renders real streamed process, result, usage and trace after SSE begins", async () => {
     const user = userEvent.setup();
-    health.mockResolvedValue(onlineHealth);
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(startedEvent());
-      onEvent(
-        runEvent("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "run.failed", {
-          status: "failed",
-          error: { code: "internal_error", message: "运行失败", stage: "run" },
-          data: { trace_available: true },
-        }),
-      );
+      onEvent(completedEvent());
     });
     renderPage();
-
     await screen.findByText("服务在线");
-    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "触发运行失败");
+    await screen.findByRole("button", { name: /资产负债表/ });
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "提取");
     await user.click(screen.getByRole("button", { name: "发送" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("运行失败");
-    expect(screen.getByRole("link", { name: "查看链路" })).toHaveAttribute(
-      "href",
-      `/runs/${RUN_ID}`,
-    );
+    expect(await screen.findByRole("region", { name: "执行过程" })).toBeInTheDocument();
+    expect(within(screen.getByLabelText("对话历史")).getByRole("heading", { name: "提取完成" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "取数结果" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "运行信息" })).toHaveTextContent("150");
+    expect(screen.getByRole("link", { name: "查看链路" })).toHaveAttribute("href", `/runs/${RUN_ID}`);
   });
 
-  it("opens the read-only Skill drawer from the page", async () => {
+  it("allows custom input when catalog loading fails", async () => {
     const user = userEvent.setup();
-    health.mockResolvedValue(onlineHealth);
-    skills.mockResolvedValue({ items: [] });
+    testCaseCatalog.mockRejectedValue(new Error("SECRET-CATALOG"));
+    renderPage();
+
+    const caseButton = await screen.findByRole("button", { name: /自定义输入/ });
+    await user.click(caseButton);
+    expect(await screen.findByRole("dialog", { name: "选择测试案例" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("测试案例目录加载失败");
+    expect(screen.queryByText("SECRET-CATALOG")).not.toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "案例正文" }), "自定义内容");
+    await user.click(screen.getByRole("button", { name: "使用此输入" }));
+    expect(caseButton).toHaveTextContent("5 个字符");
+    await user.click(caseButton);
+    expect(screen.getByRole("alert")).toHaveTextContent("测试案例目录加载失败");
+  });
+
+  it("clears a stale default-body error after successfully using another catalog case", async () => {
+    const user = userEvent.setup();
+    testCaseCatalog.mockResolvedValue({
+      items: [
+        ...catalog.items,
+        {
+          id: "bank-statement",
+          name: "银行流水",
+          description: "账户交易明细",
+          char_count: 4,
+        },
+      ],
+    });
+    testCase
+      .mockRejectedValueOnce(new Error("default body failed"))
+      .mockResolvedValueOnce({
+        id: "bank-statement",
+        name: "银行流水",
+        content: "流水正文",
+      });
+    renderPage();
+
+    const caseButton = await screen.findByRole("button", { name: /自定义输入/ });
+    await user.click(caseButton);
+    expect(screen.getByRole("alert")).toHaveTextContent("默认案例正文加载失败");
+    await user.click(screen.getByRole("button", { name: /银行流水/ }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "案例正文" })).toHaveValue("流水正文"));
+    expect(screen.queryByText(/默认案例正文加载失败/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "使用此输入" }));
+
+    expect(caseButton).toHaveTextContent("银行流水");
+    await user.click(caseButton);
+    expect(screen.queryByText(/默认案例正文加载失败/)).not.toBeInTheDocument();
+  });
+
+  it("opens the read-only Skill drawer from the header", async () => {
+    const user = userEvent.setup();
     renderPage();
 
     await user.click(screen.getByRole("button", { name: "查看 Skill" }));
-    expect(await screen.findByRole("dialog", { name: "可用 Skill" })).toBeInTheDocument();
-    expect(screen.getByText("暂无可展示的 Skill")).toBeInTheDocument();
-  });
-
-  it("aborts health loading on unmount", async () => {
-    health.mockImplementation(() => new Promise(() => undefined));
-    const view = renderPage();
-    await waitFor(() => expect(health).toHaveBeenCalled());
-    const signal = health.mock.calls[0]?.[0];
-    view.unmount();
-
-    expect(signal?.aborted).toBe(true);
-  });
-
-  it("mounts the real page through the production route configuration", async () => {
-    health.mockResolvedValue(onlineHealth);
-    const router = createMemoryRouter(appRoutes, { initialEntries: ["/agents/fetch"] });
-    render(<RouterProvider router={router} />);
-
-    expect(await screen.findByRole("heading", { name: "取数 Agent" })).toBeInTheDocument();
-    expect(screen.getByLabelText("取数对话区")).toBeInTheDocument();
-    expect(screen.queryByText("取数交互将在后续任务中接入。")).not.toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "可用 Skill" });
+    expect(within(dialog).getByText("暂无可展示的 Skill")).toBeInTheDocument();
   });
 });

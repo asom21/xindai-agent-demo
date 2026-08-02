@@ -6,7 +6,6 @@ const RUN_STAGES = new Set([
   "intent",
   "router",
   "extraction",
-  "validation",
 ]);
 
 export const API_BASE_URL = (

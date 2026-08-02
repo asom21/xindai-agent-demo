@@ -34,7 +34,6 @@ const usage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
   total_tokens: 0,
   ...overrides,
 });
-
 const event = (
   eventId: string,
   eventType: RunEvent["event_type"],
@@ -50,29 +49,6 @@ const event = (
   ...overrides,
 });
 
-const validation = {
-  status: "passed" as const,
-  checks: [
-    {
-      name: "资产 = 负债 + 所有者权益",
-      status: "passed" as const,
-      expected: "1000.00",
-      actual: "1000.00",
-      difference: "0.00",
-      missing_fields: [],
-    },
-    {
-      name: "必填字段完整性",
-      status: "skipped" as const,
-      expected: null,
-      actual: null,
-      difference: null,
-      missing_fields: ["notes_payable"],
-    },
-  ],
-  missing_fields: ["notes_payable"],
-};
-
 const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordResponse => ({
   run_id: RUN_ID,
   conversation_id: CONVERSATION_ID,
@@ -80,7 +56,7 @@ const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordRespo
   started_at: "2026-08-01T08:00:00Z",
   duration_ms: 1530,
   requested_thinking: "high",
-  effective_thinking: "medium",
+  effective_thinking: "low",
   model_name: "deepseek-v4-flash",
   intent: {
     document_type: "Balance_Sheet",
@@ -123,7 +99,7 @@ const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordRespo
         conversation_id: CONVERSATION_ID,
         model: "deepseek-v4-flash",
         requested_thinking: "high",
-        effective_thinking: "medium",
+        effective_thinking: "low",
       },
     }),
     event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2", "capability.loaded", {
@@ -165,11 +141,6 @@ const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordRespo
       usage_delta: usage({ requests: 1, tool_calls: 1, input_tokens: 60, output_tokens: 15, cache_read_tokens: 20, cache_write_tokens: 5, total_tokens: 75 }),
       data: { model_request_count: 4 },
     }),
-    event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9", "validation.completed", {
-      stage: "validation",
-      status: "completed",
-      data: { validation },
-    }),
     event("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10", "run.completed", {
       status: "completed",
       usage_delta: usage({
@@ -185,18 +156,12 @@ const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordRespo
         conversation_id: CONVERSATION_ID,
         model: "deepseek-v4-flash",
         requested_thinking: "high",
-        effective_thinking: "medium",
+        effective_thinking: "low",
         model_request_count: 4,
         run_count: 2,
         duration_ms: 1530,
-        result: {
-          result_kind: "other_material",
-          status: "success",
-          document_type: "other",
-          tags: [],
-          summary: "SECRET-COMPLETE-DOCUMENT-PAYLOAD",
-          sections: [],
-        },
+        result_format: "text",
+        result: "SECRET-COMPLETE-DOCUMENT-PAYLOAD",
       },
     }),
   ],
@@ -209,7 +174,6 @@ const sampleTrace = (overrides: Partial<RunRecordResponse> = {}): RunRecordRespo
     cache_write_tokens: 10,
     total_tokens: 300,
   }),
-  validation,
   trace_id: "1".repeat(32),
   span_id: "2".repeat(16),
   logfire_url: `https://logfire.example/runs/${RUN_ID}`,
@@ -232,19 +196,20 @@ afterEach(() => {
 });
 
 describe("RunTracePage", () => {
-  it("通过生产路由展示两次 Run、Python 阶段、Capability、模型请求、Usage 与校验", async () => {
+  it("通过生产路由展示两次 Run、Python 阶段、Capability、模型请求与 Usage", async () => {
     loadTrace.mockResolvedValue(sampleTrace());
 
     renderTraceRoute();
 
     expect(await screen.findByRole("heading", { name: "Run 1 · 意图识别" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "运行链路" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "2 次 Run 与 Python 阶段" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Python Router" })).toBeInTheDocument();
     const routerStep = screen.getByRole("heading", { name: "Python Router" }).closest("article");
     expect(routerStep).not.toBeNull();
     expect(within(routerStep!).getByText("已执行")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Run 2 · 结构化提取" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Python validation" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Python validation" })).not.toBeInTheDocument();
     expect(screen.getByText("document-type-routing")).toBeInTheDocument();
     expect(screen.getAllByText("balance-sheet-extraction").length).toBeGreaterThan(0);
     expect(screen.getByText("模型请求 1")).toBeInTheDocument();
@@ -252,17 +217,189 @@ describe("RunTracePage", () => {
     expect(screen.getByRole("columnheader", { name: "输入 Token" })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "输出 Token" })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "总 Token" })).toBeInTheDocument();
-    expect(screen.getByText("资产 = 负债 + 所有者权益")).toBeInTheDocument();
-    expect(screen.getByText("notes_payable")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "校验结果" })).not.toBeInTheDocument();
     expect(screen.getByText("deepseek-v4-flash")).toBeInTheDocument();
     expect(screen.getByText("high")).toBeInTheDocument();
-    expect(screen.getByText("medium")).toBeInTheDocument();
+    expect(screen.getByText("low")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "返回取数页" })).toHaveAttribute("href", "/agents/fetch");
     expect(screen.queryByText("SECRET-RAW-CHAIN-MESSAGE")).not.toBeInTheDocument();
     expect(screen.queryByText("SECRET-INTENT-REASON")).not.toBeInTheDocument();
     expect(screen.queryByText("SECRET-COMPLETE-DOCUMENT-PAYLOAD")).not.toBeInTheDocument();
     expect(loadTrace).toHaveBeenCalledTimes(1);
     expect(loadTrace).toHaveBeenCalledWith(RUN_ID, expect.any(AbortSignal));
+  });
+
+  it("一次直接回答只展示真实链路、Usage，并明确未进入提取", async () => {
+    const oneRun = sampleTrace();
+    const runStarted = oneRun.events.find(
+      (current) => current.event_type === "run.started",
+    );
+    const intentCapability = oneRun.events.find(
+      (current) =>
+        current.event_type === "capability.loaded" && current.stage === "intent",
+    );
+    const intentRequest = oneRun.events.find(
+      (current) =>
+        current.event_type === "model.request.completed" && current.stage === "intent",
+    );
+    expect(runStarted).toBeDefined();
+    expect(intentCapability).toBeDefined();
+    expect(intentRequest).toBeDefined();
+    oneRun.extraction_stage = null;
+    oneRun.usage = oneRun.intent_stage?.usage ?? usage();
+    oneRun.events = [
+      runStarted!,
+      intentCapability!,
+      intentRequest!,
+      event("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "direct_answer.completed", {
+        timestamp: "2026-08-01T08:00:01Z",
+        stage: "router",
+        status: "completed",
+        message: "已生成直接回复",
+      }),
+      event("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "run.completed", {
+        timestamp: "2026-08-01T08:00:02Z",
+        status: "completed",
+        usage_delta: oneRun.usage,
+        data: {
+          trace_available: true,
+          conversation_id: CONVERSATION_ID,
+          model: "deepseek-v4-flash",
+          requested_thinking: "high",
+          effective_thinking: "low",
+          model_request_count: 2,
+          run_count: 1,
+          duration_ms: 900,
+          result_format: "text",
+          result: {
+            result_type: "direct_answer",
+            reason: "unsupported_material",
+            answer: "当前材料类型尚未配置取数 Skill。",
+            detected_document_type: "Balance_Sheet",
+          },
+        },
+      }),
+    ];
+    loadTrace.mockResolvedValue(oneRun);
+    renderTraceRoute();
+
+    expect(
+      await screen.findByRole("heading", { name: "1 次 Run 与 Python 阶段" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Run 1 · 意图识别" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Run 2 · 结构化提取" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Python validation" })).not.toBeInTheDocument();
+    const routerStep = screen.getByRole("heading", { name: "Python Router" }).closest("article");
+    expect(routerStep).not.toBeNull();
+    expect(within(routerStep!).getByText("直接回复")).toBeInTheDocument();
+    expect(within(routerStep!).getByText("无需材料识别")).toBeInTheDocument();
+    expect(within(routerStep!).getByText("未进入提取")).toBeInTheDocument();
+    expect(within(routerStep!).queryByText("Balance_Sheet")).not.toBeInTheDocument();
+    expect(within(routerStep!).queryByText("balance-sheet-extraction")).not.toBeInTheDocument();
+    expect(screen.queryByRole("rowheader", { name: "Run 2 · 结构化提取" })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("table", { name: "Run 1 与运行总计的 Usage 对比" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "校验结果" })).not.toBeInTheDocument();
+    expect(screen.queryByText("当前运行没有校验记录。")).not.toBeInTheDocument();
+  });
+
+  it("缺少权威 Run 数时使用中性标题", async () => {
+    const unknownRunCount = sampleTrace();
+    unknownRunCount.events = unknownRunCount.events.map((current) => {
+      if (current.event_type !== "run.completed") {
+        return current;
+      }
+      const data = { ...current.data };
+      delete data.run_count;
+      return { ...current, data };
+    });
+    loadTrace.mockResolvedValue(unknownRunCount);
+    renderTraceRoute();
+
+    expect(
+      await screen.findByRole("heading", { name: "Run 与 Python 阶段" }),
+    ).toBeInTheDocument();
+  });
+
+  it("按记录状态和时间选择权威终态，不受数组乱序或冲突终态影响", async () => {
+    const trace = sampleTrace();
+    const completed = trace.events.find(
+      (current) => current.event_type === "run.completed",
+    );
+    expect(completed).toBeDefined();
+    trace.events = [
+      ...trace.events.filter((current) => current.event_type !== "run.completed"),
+      {
+        ...completed!,
+        timestamp: "2026-08-01T08:00:05Z",
+        data: { ...completed!.data, run_count: 2 },
+      },
+      event("ffffffff-ffff-4fff-8fff-ffffffffffff", "run.failed", {
+        timestamp: "2026-08-01T08:00:09Z",
+        status: "failed",
+        data: { run_count: 1 },
+      }),
+    ];
+    loadTrace.mockResolvedValue(trace);
+    renderTraceRoute();
+
+    expect(
+      await screen.findByRole("heading", { name: "2 次 Run 与 Python 阶段" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Run 2 · 结构化提取" })).toBeInTheDocument();
+  });
+
+  it("记录状态没有匹配终态时按 timestamp 选择最新终态", async () => {
+    const trace = sampleTrace({ status: "running" });
+    const completed = trace.events.find(
+      (current) => current.event_type === "run.completed",
+    );
+    expect(completed).toBeDefined();
+    trace.events = [
+      event("ffffffff-ffff-4fff-8fff-ffffffffffff", "run.failed", {
+        timestamp: "2026-08-01T08:00:09Z",
+        status: "failed",
+        data: { run_count: 1 },
+      }),
+      {
+        ...completed!,
+        timestamp: "2026-08-01T08:00:05Z",
+        data: { ...completed!.data, run_count: 2 },
+      },
+    ];
+    loadTrace.mockResolvedValue(trace);
+    renderTraceRoute();
+
+    expect(
+      await screen.findByRole("heading", { name: "1 次 Run 与 Python 阶段" }),
+    ).toBeInTheDocument();
+  });
+
+  it("重复 event_id 按 timestamp 与原始顺序确定性 last-wins", async () => {
+    const trace = sampleTrace();
+    const terminal = trace.events.find(
+      (current) => current.event_type === "run.completed",
+    );
+    expect(terminal).toBeDefined();
+    trace.events = [
+      {
+        ...terminal!,
+        timestamp: "2026-08-01T08:00:08Z",
+        data: { ...terminal!.data, run_count: 1 },
+      },
+      {
+        ...terminal!,
+        timestamp: "2026-08-01T08:00:08Z",
+        data: { ...terminal!.data, run_count: 2 },
+      },
+    ];
+    loadTrace.mockResolvedValue(trace);
+    renderTraceRoute();
+
+    expect(
+      await screen.findByRole("heading", { name: "2 次 Run 与 Python 阶段" }),
+    ).toBeInTheDocument();
   });
 
   it("意图识别尚未完成时 Router 显示未执行而不是固定成功", async () => {
@@ -543,18 +680,18 @@ describe("RunTracePage", () => {
     loadTrace.mockResolvedValue(sampleTrace({
       status: "failed",
       error: {
-        code: "validation_failed",
-        message: "结构化结果未通过校验",
-        stage: "validation",
+        code: "extraction_run_failed",
+        message: "结构化结果生成失败",
+        stage: "extraction",
       },
     }));
 
     renderTraceRoute();
 
     const region = await screen.findByRole("region", { name: "运行错误" });
-    expect(within(region).getByText("validation_failed")).toBeInTheDocument();
-    expect(region).toHaveTextContent("结构化结果未通过校验");
-    expect(region).toHaveTextContent("validation");
+    expect(within(region).getByText("extraction_run_failed")).toBeInTheDocument();
+    expect(region).toHaveTextContent("结构化结果生成失败");
+    expect(region).toHaveTextContent("extraction");
     expect(screen.queryByText("SECRET-RAW-CHAIN-MESSAGE")).not.toBeInTheDocument();
   });
 });

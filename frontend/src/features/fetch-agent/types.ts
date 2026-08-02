@@ -1,9 +1,4 @@
-export type JsonPrimitive = string | number | boolean | null;
-export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
-export type JsonObject = { [key: string]: JsonValue };
-export type DocumentPayload = JsonObject | JsonValue[];
-
-export type ThinkingLevel = "off" | "low" | "medium" | "high";
+export type ThinkingLevel = "off" | "low" | "high";
 export type EffectiveThinking = "provider_default" | ThinkingLevel;
 
 export type AgentId = "fetch" | "analysis" | "report";
@@ -59,136 +54,61 @@ export interface SkillCatalogResponse {
   items: SkillMetadata[];
 }
 
+export interface StreamingHealthStatus {
+  heartbeat_interval_ms: number;
+  stale_after_ms: number;
+}
+
 export interface HealthStatus {
   status: "ok";
   model_configured: boolean;
   model: string;
   skill_count: number;
   storage: "memory";
+  streaming: StreamingHealthStatus;
+}
+
+export interface FetchTestCaseMetadata {
+  id: string;
+  name: string;
+  description: string;
+  char_count: number;
+}
+
+export interface FetchTestCaseCatalog {
+  items: FetchTestCaseMetadata[];
+}
+
+export interface FetchTestCaseContent {
+  id: string;
+  name: string;
+  content: string;
 }
 
 export interface FetchRunRequest {
   conversation_id?: string | null;
   message: string;
-  document_payload: DocumentPayload;
+  document_text?: string | null;
   thinking_level: ThinkingLevel;
 }
 
-export type BoundingBox = [number, number, number, number];
+export type ResultFormat = "json" | "markdown" | "text";
+export type FetchBusinessResult = Record<string, unknown> | string;
 
-export interface SourceField {
-  name: string;
-  value?: string | null;
-  confidence: number;
-  bbox?: BoundingBox | null;
+export type DirectAnswerReason =
+  | "chat"
+  | "missing_document"
+  | "out_of_scope"
+  | "unsupported_material";
+
+export interface DirectAnswerResult {
+  result_type: "direct_answer";
+  reason: DirectAnswerReason;
+  answer: string;
+  detected_document_type?: MaterialType | null;
 }
 
-export type StatementSection =
-  | "current_assets"
-  | "noncurrent_assets"
-  | "current_liabilities"
-  | "noncurrent_liabilities"
-  | "equity"
-  | "balance_sheet_reconciliation"
-  | "operating_cash_flow"
-  | "investing_cash_flow"
-  | "financing_cash_flow"
-  | "cash_reconciliation"
-  | "income_statement"
-  | "other";
-
-export type CalculationRole =
-  | "header"
-  | "component"
-  | "subtotal"
-  | "total"
-  | "memo";
-
-export interface AmountField {
-  field_id: string;
-  label: string;
-  row_no: string;
-  section: StatementSection;
-  calculation_role: CalculationRole;
-  sign: -1 | 1;
-  value?: string | null;
-  confidence: number;
-  bbox?: BoundingBox | null;
-}
-
-export interface StatementPeriod {
-  report_year: string;
-  report_date?: string | null;
-  fields: AmountField[];
-}
-
-export type ValidationCheckStatus = "passed" | "failed" | "skipped";
-
-export interface ValidationCheck {
-  name: string;
-  status: ValidationCheckStatus;
-  expected?: string | null;
-  actual?: string | null;
-  difference?: string | null;
-  missing_fields: string[];
-}
-
-export interface ValidationSummary {
-  status: "passed" | "failed" | "partial";
-  checks: ValidationCheck[];
-  missing_fields: string[];
-}
-
-export interface FinancialStatementResult {
-  result_kind: "financial_statement";
-  status: "success" | "validation_warning";
-  document_type: "Balance_Sheet" | "Cash_Flow_Statement" | "Income_Statement";
-  report_info: SourceField[];
-  periods: StatementPeriod[];
-  confidence_score: number;
-  validation?: ValidationSummary | null;
-  error_message?: string | null;
-}
-
-export interface TransactionRow {
-  row_index: number;
-  cells: SourceField[];
-}
-
-export interface AccountStatementResult {
-  result_kind: "account_statement";
-  status: "success" | "validation_warning";
-  document_type: "Bank_Statement" | "Alipay_Statement" | "WeChatPay_Statement";
-  metadata: SourceField[];
-  columns: string[];
-  transactions: TransactionRow[];
-  confidence_score: number;
-  validation?: ValidationSummary | null;
-  error_message?: string | null;
-}
-
-export interface ExtractedSection {
-  title: string;
-  content: string;
-  confidence: number;
-  page_indexes: number[];
-}
-
-export interface OtherMaterialResult {
-  result_kind: "other_material";
-  status: "success" | "validation_warning";
-  document_type: "other";
-  tags: OtherTag[];
-  summary: string;
-  sections: ExtractedSection[];
-  validation?: ValidationSummary | null;
-  error_message?: string | null;
-}
-
-export type FetchBusinessResult =
-  | FinancialStatementResult
-  | AccountStatementResult
-  | OtherMaterialResult;
+export type FetchResult = FetchBusinessResult | DirectAnswerResult;
 
 export interface IntentResult {
   document_type: MaterialType;
@@ -211,16 +131,18 @@ export type RunEventType =
   | "run.started"
   | "stage.started"
   | "intent.completed"
+  | "direct_answer.completed"
   | "skill.selected"
   | "capability.loaded"
   | "model.request.completed"
-  | "validation.completed"
   | "stage.completed"
+  | "output.snapshot"
+  | "output.delta"
   | "run.completed"
   | "run.failed";
 
 export type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
-export type RunStageName = "run" | "intent" | "router" | "extraction" | "validation";
+export type RunStageName = "run" | "intent" | "router" | "extraction";
 export type RunEventStatus =
   | "pending"
   | "running"
@@ -249,8 +171,10 @@ export interface PublicEventData {
   model_request_count?: number | null;
   run_count?: number | null;
   duration_ms?: number | null;
-  validation?: ValidationSummary | null;
-  result?: FetchBusinessResult | null;
+  result_format?: ResultFormat | null;
+  result?: FetchResult | null;
+  partial?: boolean | null;
+  delta?: string | null;
 }
 
 export interface RunEvent {
@@ -288,7 +212,6 @@ export interface RunRecordResponse {
   extraction_stage: StageSnapshot | null;
   events: RunEvent[];
   usage: UsageSnapshot;
-  validation: ValidationSummary | null;
   trace_id: string | null;
   span_id: string | null;
   logfire_url: string | null;

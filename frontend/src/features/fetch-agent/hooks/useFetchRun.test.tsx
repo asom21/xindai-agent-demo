@@ -1,16 +1,31 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { openFetchRun } from "../services/fetchAgentApi";
-import type { FetchBusinessResult, RunEvent, UsageSnapshot } from "../types";
+import { ApiError } from "../../../api/http";
+import {
+  fetchRunTrace,
+  normalizeRunEventEnvelope,
+  openFetchRun,
+} from "../services/fetchAgentApi";
+import type {
+  DirectAnswerResult,
+  FetchBusinessResult,
+  FetchResult,
+  ResultFormat,
+  RunEvent,
+  RunRecordResponse,
+  UsageSnapshot,
+} from "../types";
 import { useFetchRun } from "./useFetchRun";
 
 vi.mock("../services/fetchAgentApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/fetchAgentApi")>()),
+  fetchRunTrace: vi.fn(),
   openFetchRun: vi.fn(),
 }));
 
 const run = vi.mocked(openFetchRun);
+const trace = vi.mocked(fetchRunTrace);
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const SECOND_RUN_ID = "33333333-3333-4333-8333-333333333333";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
@@ -26,14 +41,22 @@ const usage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
   total_tokens: 150,
   ...overrides,
 });
+const otherResult = (summary = "本轮业务结果"): FetchBusinessResult => summary;
 
-const otherResult = (summary = "本轮业务结果"): FetchBusinessResult => ({
-  result_kind: "other_material",
+const financialResult = (): Record<string, unknown> => ({
   status: "success",
-  document_type: "other",
-  tags: ["经营与产品信息"],
-  summary,
-  sections: [],
+  data: {
+    arbitrary_field: "future-skill",
+    nested: [{ value: 100 }],
+  },
+});
+
+const directAnswer = (answer = "你好，我可以直接回答这个问题。"):
+  DirectAnswerResult => ({
+  result_type: "direct_answer",
+  reason: "chat",
+  answer,
+  detected_document_type: null,
 });
 
 const event = (
@@ -64,8 +87,9 @@ const started = (runId = RUN_ID): RunEvent =>
   });
 
 const completed = (
-  result: FetchBusinessResult = otherResult(),
+  result: FetchResult = otherResult(),
   runId = RUN_ID,
+  resultFormat: ResultFormat = "text",
 ): RunEvent =>
   event("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "run.completed", {
     run_id: runId,
@@ -77,17 +101,48 @@ const completed = (
       model: "deepseek-v4-flash",
       requested_thinking: "high",
       effective_thinking: "high",
-      model_request_count: 3,
+      model_request_count: 2,
       run_count: 2,
       duration_ms: 1530,
+      result_format: resultFormat,
       result,
     },
   });
 
 const abortError = (): DOMException => new DOMException("aborted", "AbortError");
 
+const runRecord = (
+  status: RunRecordResponse["status"],
+  events: RunEvent[],
+): RunRecordResponse => ({
+  run_id: RUN_ID,
+  conversation_id: CONVERSATION_ID,
+  status,
+  started_at: "2026-08-01T08:00:00Z",
+  duration_ms: status === "running" ? null : 1_530,
+  requested_thinking: "high",
+  effective_thinking: "high",
+  model_name: "deepseek-v4-flash",
+  intent: null,
+  selected_skill_id: null,
+  intent_stage: null,
+  extraction_stage: null,
+  events,
+  usage: status === "running" ? usage({ requests: 1 }) : usage(),
+  trace_id: null,
+  span_id: null,
+  logfire_url: null,
+  error: null,
+});
+
+const streaming = {
+  heartbeat_interval_ms: 50,
+  stale_after_ms: 200,
+};
+
 afterEach(() => {
-  vi.clearAllMocks();
+  vi.useRealTimers();
+  vi.resetAllMocks();
 });
 
 describe("useFetchRun", () => {
@@ -111,20 +166,27 @@ describe("useFetchRun", () => {
 
     expect(accepted).toBe(true);
     expect(result.current.status).toBe("success");
-    expect(result.current.result).toEqual(otherResult());
+    expect(result.current.result).toBeUndefined();
+    expect(result.current.messages.at(-1)).toEqual(
+      expect.objectContaining({ role: "assistant", content: otherResult(), format: "text" }),
+    );
   });
 
-  it("submits the current message, freshly parsed JSON, and thinking level", async () => {
+  it.each([
+    ["plain text", "资产总额为 100 万元"],
+    ["Markdown", "# 财务材料\n\n- 资产：100"],
+    ["JSON-looking text", '{"company":"星河科技"}'],
+  ])("submits %s as the original document string", async (_name, documentText) => {
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
       onEvent(completed());
     });
-    const { result } = renderHook(() => useFetchRun());
+    const { result } = renderHook(() => useFetchRun(streaming));
 
     await act(async () => {
       await result.current.start({
         message: "提取这份材料",
-        documentText: '{"company":"星河科技"}',
+        documentText,
         thinkingLevel: "high",
       });
     });
@@ -132,14 +194,14 @@ describe("useFetchRun", () => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(run.mock.calls[0]?.[0]).toEqual({
       message: "提取这份材料",
-      document_payload: { company: "星河科技" },
+      document_text: documentText,
       thinking_level: "high",
     });
     expect(run.mock.calls[0]?.[1]).toEqual(expect.any(Function));
     expect(run.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal);
     expect(result.current.messages).toEqual([
       expect.objectContaining({ role: "user", content: "提取这份材料" }),
-      expect.objectContaining({ role: "assistant", result: otherResult() }),
+      expect.objectContaining({ role: "assistant", content: otherResult(), format: "text" }),
     ]);
   });
 
@@ -172,10 +234,10 @@ describe("useFetchRun", () => {
       await result.current.start({
         message: "第一轮",
         documentText: "[]",
-        thinkingLevel: "medium",
+        thinkingLevel: "low",
       });
     });
-    expect(result.current.result).toEqual(otherResult());
+    expect(result.current.result).toBeUndefined();
 
     act(() => {
       void result.current.start({
@@ -189,12 +251,12 @@ describe("useFetchRun", () => {
     expect(run.mock.calls[1]?.[0]).toEqual({
       conversation_id: CONVERSATION_ID,
       message: "第二轮",
-      document_payload: [{ page: 2 }],
+      document_text: '[{"page":2}]',
       thinking_level: "low",
     });
     expect(result.current.messages.map((message) => message.content)).toEqual([
       "第一轮",
-      "取数完成",
+      "本轮业务结果",
       "第二轮",
     ]);
     expect(result.current.process).toEqual([]);
@@ -207,7 +269,7 @@ describe("useFetchRun", () => {
     });
     expect(result.current.result).toBeUndefined();
     expect(result.current.messages).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ result: otherResult("旧回调污染") })]),
+      expect.arrayContaining([expect.objectContaining({ content: otherResult("旧回调污染") })]),
     );
 
     act(() => {
@@ -215,7 +277,7 @@ describe("useFetchRun", () => {
       secondCallback?.(completed(otherResult("第二轮结果"), SECOND_RUN_ID));
       resolveSecond?.();
     });
-    await waitFor(() => expect(result.current.result).toEqual(otherResult("第二轮结果")));
+    await waitFor(() => expect(result.current.messages.at(-1)?.content).toBe("第二轮结果"));
   });
 
   it("does not let a reducer-rejected foreign run pollute the next conversation id", async () => {
@@ -263,9 +325,356 @@ describe("useFetchRun", () => {
     expect(run.mock.calls[1]?.[0]).toEqual({
       conversation_id: CONVERSATION_ID,
       message: "第二轮",
-      document_payload: [],
+      document_text: "[]",
       thinking_level: "low",
     });
+  });
+
+  it("allows a pure conversation run with null material", async () => {
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      onEvent(completed(directAnswer("直接回复正文")));
+    });
+    const { result } = renderHook(() => useFetchRun());
+
+    let accepted: boolean | undefined;
+    await act(async () => {
+      accepted = await result.current.start({
+        message: "你好",
+        documentText: null,
+        thinkingLevel: "low",
+      });
+    });
+
+    expect(accepted).toBe(true);
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      message: "你好",
+      document_text: null,
+      thinking_level: "low",
+    });
+    expect(result.current.messages).toEqual([
+      expect.objectContaining({ role: "user", content: "你好" }),
+      expect.objectContaining({ role: "assistant", content: "直接回复正文", format: "text" }),
+    ]);
+    expect(result.current.result).toBeUndefined();
+  });
+
+  it("uses only the terminal direct answer and appends it once", async () => {
+    const terminal = completed(directAnswer("可信终态回答"));
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      onEvent(event("99999999-9999-4999-8999-999999999999", "direct_answer.completed", {
+        stage: "router",
+        status: "completed",
+        message: "不可作为对话正文的过程消息",
+      }));
+      onEvent(terminal);
+      onEvent(terminal);
+    });
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({
+        message: "闲聊",
+        thinkingLevel: "low",
+      });
+    });
+
+    expect(result.current.messages.map((message) => message.content)).toEqual([
+      "闲聊",
+      "可信终态回答",
+    ]);
+    expect(result.current.messages).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ content: "不可作为对话正文的过程消息" }),
+      ]),
+    );
+    expect(result.current.result).toBeUndefined();
+  });
+
+  it("serializes a financial JSON result into one formatted Agent message", async () => {
+    const payload = financialResult();
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      onEvent(completed(payload, RUN_ID, "json"));
+    });
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({ message: "提取资产负债表", thinkingLevel: "low" });
+    });
+
+    expect(result.current.messages.at(-1)).toEqual(
+      expect.objectContaining({
+        role: "assistant",
+        format: "json",
+        content: JSON.stringify(payload, null, 2),
+      }),
+    );
+    expect(result.current.result).toBeUndefined();
+    expect(result.current.resultFormat).toBeUndefined();
+  });
+
+  it("shows an Agent answer when the normalized terminal omits detected_document_type", async () => {
+    const terminal = completed({
+      result_type: "direct_answer",
+      reason: "chat",
+      answer: "后端省略可选字段后的回答",
+    } as DirectAnswerResult);
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      const normalized = normalizeRunEventEnvelope({
+        id: terminal.event_id,
+        type: terminal.event_type,
+        data: terminal,
+      });
+      if (normalized) {
+        onEvent(normalized);
+      }
+    });
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({ message: "打招呼", thinkingLevel: "low" });
+    });
+
+    expect(result.current.messages.map((message) => message.content)).toEqual([
+      "打招呼",
+      "后端省略可选字段后的回答",
+    ]);
+    expect(result.current.result).toBeUndefined();
+  });
+
+  it("preserves a safe backend 422 error before any SSE event without synthetic metrics", async () => {
+    run.mockRejectedValue(
+      new ApiError("invalid_run_request", "运行请求无效", 422, "run"),
+    );
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({
+        message: "过长消息",
+        documentText: "有效材料",
+        thinkingLevel: "low",
+      });
+    });
+
+    expect(result.current.status).toBe("failed");
+    expect(result.current.error).toEqual({
+      code: "invalid_run_request",
+      message: "运行请求无效",
+      stage: "run",
+    });
+    expect(result.current.hasEvents).toBe(false);
+    expect(result.current.process).toEqual([]);
+    expect(result.current.metrics).toEqual({});
+    expect(result.current.traceRunId).toBeUndefined();
+    expect(result.current.messages).toEqual([
+      expect.objectContaining({ role: "user", content: "过长消息" }),
+    ]);
+  });
+
+  it("preserves real streamed progress when a later transport failure occurs", async () => {
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      throw new ApiError("temporarily_unavailable", "服务暂时不可用", 503, "run");
+    });
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({
+        message: "提取",
+        documentText: "有效材料",
+        thinkingLevel: "high",
+      });
+    });
+
+    expect(result.current.hasEvents).toBe(true);
+    expect(result.current.traceRunId).toBe(RUN_ID);
+    expect(result.current.error).toEqual({
+      code: "temporarily_unavailable",
+      message: "服务暂时不可用",
+      stage: "run",
+    });
+  });
+
+  it("updates live elapsed time after the run starts and keeps the connection healthy on activity", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    run.mockImplementation(
+      (_request, onEvent, currentSignal, options) =>
+        new Promise<void>((_resolve, reject) => {
+          signal = currentSignal;
+          onEvent(started());
+          options?.onActivity?.();
+          currentSignal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+    );
+    const { result } = renderHook(() => useFetchRun({
+      ...streaming,
+      stale_after_ms: 2_000,
+    }));
+    let activeRun: Promise<boolean> | undefined;
+
+    act(() => {
+      activeRun = result.current.start({
+        message: "长运行",
+        documentText: "有效材料",
+        thinkingLevel: "low",
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    expect(result.current.status).toBe("running");
+    expect(result.current.metrics.durationMs).toBeGreaterThanOrEqual(1_000);
+    expect(result.current.connectionStatus).toBe("healthy");
+
+    act(() => result.current.cancel());
+    await act(async () => {
+      await activeRun;
+    });
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("recovers a completed terminal snapshot after the stream is stale", async () => {
+    vi.useFakeTimers();
+    run.mockImplementation(
+      (_request, onEvent, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          onEvent(started());
+          signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+    );
+    trace.mockResolvedValue(runRecord("completed", [started(), completed()]));
+    const { result } = renderHook(() => useFetchRun(streaming));
+    let activeRun: Promise<boolean> | undefined;
+
+    act(() => {
+      activeRun = result.current.start({
+        message: "等待终态",
+        documentText: "有效材料",
+        thinkingLevel: "high",
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.stale_after_ms);
+    });
+    await act(async () => {
+      await activeRun;
+    });
+
+    expect(trace).toHaveBeenCalledWith(RUN_ID, expect.any(AbortSignal));
+    expect(result.current.status).toBe("success");
+    expect(result.current.metrics.durationMs).toBe(1_530);
+    expect(result.current.metrics.modelRequestCount).toBe(2);
+    expect(result.current.messages.at(-1)).toEqual(
+      expect.objectContaining({ content: otherResult(), format: "text" }),
+    );
+  });
+
+  it("polls a still-running record and then consumes its authoritative terminal event", async () => {
+    vi.useFakeTimers();
+    run.mockImplementation(
+      (_request, onEvent, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          onEvent(started());
+          signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+    );
+    trace
+      .mockResolvedValueOnce(runRecord("running", [started()]))
+      .mockResolvedValueOnce(runRecord("completed", [started(), completed()]));
+    const { result } = renderHook(() => useFetchRun(streaming));
+    let activeRun: Promise<boolean> | undefined;
+
+    act(() => {
+      activeRun = result.current.start({
+        message: "轮询终态",
+        documentText: "有效材料",
+        thinkingLevel: "low",
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.stale_after_ms);
+    });
+    expect(result.current.connectionStatus).toBe("checking");
+    expect(trace).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.heartbeat_interval_ms);
+      await activeRun;
+    });
+
+    expect(trace).toHaveBeenCalledTimes(2);
+    expect(result.current.status).toBe("success");
+  });
+
+  it("preserves progress and reports stream_interrupted when no terminal record appears", async () => {
+    vi.useFakeTimers();
+    run.mockImplementation(
+      (_request, onEvent, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          onEvent(started());
+          onEvent(event("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "stage.started", {
+            stage: "extraction",
+          }));
+          signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+    );
+    trace.mockResolvedValue(runRecord("running", [started()]));
+    const { result } = renderHook(() => useFetchRun(streaming));
+    let activeRun: Promise<boolean> | undefined;
+
+    act(() => {
+      activeRun = result.current.start({
+        message: "断流",
+        documentText: "有效材料",
+        thinkingLevel: "low",
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.stale_after_ms);
+    });
+    expect(result.current.connectionStatus).toBe("checking");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.stale_after_ms);
+      await activeRun;
+    });
+
+    expect(result.current.status).toBe("failed");
+    expect(result.current.error).toEqual({
+      code: "stream_interrupted",
+      message: "运行连接已中断，暂时无法确认最终状态",
+      stage: "run",
+    });
+    expect(result.current.process).toEqual([
+      expect.objectContaining({ stage: "extraction" }),
+    ]);
+    expect(result.current.runId).toBe(RUN_ID);
+    expect(result.current.traceRunId).toBe(RUN_ID);
+  });
+
+  it("recovers the terminal record when the stream ends normally without a terminal frame", async () => {
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+    });
+    trace.mockResolvedValue(runRecord("completed", [started(), completed()]));
+    const { result } = renderHook(() => useFetchRun(streaming));
+
+    let accepted: boolean | undefined;
+    await act(async () => {
+      accepted = await result.current.start({
+        message: "EOF 恢复",
+        documentText: "有效材料",
+        thinkingLevel: "low",
+      });
+    });
+
+    expect(accepted).toBe(true);
+    expect(trace).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe("success");
   });
 
   it("prevents concurrent starts", async () => {
@@ -279,8 +688,13 @@ describe("useFetchRun", () => {
     const { result } = renderHook(() => useFetchRun());
 
     let secondAccepted: boolean | undefined;
+    let firstRun: Promise<boolean> | undefined;
     act(() => {
-      void result.current.start({ message: "第一轮", documentText: "[]", thinkingLevel: "off" });
+      firstRun = result.current.start({
+        message: "第一轮",
+        documentText: "[]",
+        thinkingLevel: "off",
+      });
     });
     await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     await act(async () => {
@@ -293,7 +707,10 @@ describe("useFetchRun", () => {
 
     expect(secondAccepted).toBe(false);
     expect(run).toHaveBeenCalledTimes(1);
-    act(() => resolveRun?.());
+    await act(async () => {
+      resolveRun?.();
+      await firstRun;
+    });
   });
 
   it("holds the concurrency lock until the terminal stream promise actually settles", async () => {
@@ -318,7 +735,7 @@ describe("useFetchRun", () => {
       firstRun = result.current.start({
         message: "第一轮",
         documentText: "[]",
-        thinkingLevel: "medium",
+        thinkingLevel: "low",
       });
     });
     await waitFor(() => expect(result.current.status).toBe("success"));
@@ -328,7 +745,7 @@ describe("useFetchRun", () => {
       secondAccepted = await result.current.start({
         message: "清理期间不应接受",
         documentText: "[]",
-        thinkingLevel: "medium",
+        thinkingLevel: "low",
       });
     });
     expect(secondAccepted).toBe(false);
@@ -344,7 +761,7 @@ describe("useFetchRun", () => {
       thirdAccepted = await result.current.start({
         message: "清理结束后允许",
         documentText: "[]",
-        thinkingLevel: "medium",
+        thinkingLevel: "low",
       });
     });
     expect(thirdAccepted).toBe(true);
@@ -352,6 +769,7 @@ describe("useFetchRun", () => {
   });
 
   it("cancels without retry and exposes an explicit cancellation message", async () => {
+    vi.useFakeTimers();
     let signal: AbortSignal | undefined;
     run.mockImplementation(
       (_request, onEvent, currentSignal) =>
@@ -361,19 +779,31 @@ describe("useFetchRun", () => {
           currentSignal?.addEventListener("abort", () => reject(abortError()), { once: true });
         }),
     );
-    const { result } = renderHook(() => useFetchRun());
+    const { result } = renderHook(() => useFetchRun(streaming));
 
+    let activeRun: Promise<boolean> | undefined;
     act(() => {
-      void result.current.start({ message: "需要取消", documentText: "[]", thinkingLevel: "medium" });
+      activeRun = result.current.start({
+        message: "需要取消",
+        documentText: "[]",
+        thinkingLevel: "low",
+      });
     });
-    await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(run).toHaveBeenCalledTimes(1);
     act(() => result.current.cancel());
+    await act(async () => {
+      await activeRun;
+    });
 
     expect(signal?.aborted).toBe(true);
     expect(result.current.status).toBe("cancelled");
     expect(result.current.traceRunId).toBe(RUN_ID);
     expect(result.current.error?.message).toBe("本次运行已取消");
     expect(run).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.stale_after_ms * 2);
+    });
+    expect(trace).not.toHaveBeenCalled();
   });
 
   it("aborts an active request on unmount and ignores late events", async () => {
@@ -390,7 +820,7 @@ describe("useFetchRun", () => {
     const { result, unmount } = renderHook(() => useFetchRun());
 
     act(() => {
-      void result.current.start({ message: "卸载测试", documentText: "[]", thinkingLevel: "medium" });
+      void result.current.start({ message: "卸载测试", documentText: "[]", thinkingLevel: "low" });
     });
     await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     unmount();

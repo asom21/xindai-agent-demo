@@ -1,46 +1,51 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import suppress
-from pathlib import Path
-from typing import Annotated, Literal, Never, cast
+from time import perf_counter
+from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import JsonValue
+from fastapi.responses import StreamingResponse
 
 from app.agents.contracts import (
     AgentCatalog,
+    FetchTestCaseCatalog,
+    FetchTestCaseContent,
     HealthStatus,
     PublicRunRecord,
     SkillCatalog,
     SkillCatalogItem,
     SkillRole,
+    StreamingHealthStatus,
 )
 from app.agents.fetch.models import FetchRunRequest, MaterialType
 from app.agents.fetch.router import UnsupportedMaterialTypeError as RouteUnsupportedError
-from app.agents.fetch.runner import FetchAgentRunner
-from app.core.errors import AppError, InternalError, ModelNotConfiguredError, RunNotFoundError
+from app.agents.fetch.runner import FetchAgentRunner, FetchRunProgress
+from app.core.errors import (
+    AppError,
+    InternalError,
+    ModelNotConfiguredError,
+    RunNotFoundError,
+    TestCaseNotFoundError,
+)
 from app.core.services import AppServices
 from app.runtime.events import PublicEventData, RunEvent, encode_sse
 
 _LOGGER = logging.getLogger(__name__)
-_EXAMPLE_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "examples"
-    / "fetch-agent"
-    / "balance-sheet-input.json"
-)
 _TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed"})
 type RunnerOutcome = Literal["completed", "cancelled", "app_error", "error"]
 
 
-def _reject_json_constant(value: str) -> Never:
-    raise ValueError(f"non-standard JSON constant is not allowed: {value}")
+class _DuplicateRunEventError(RuntimeError):
+    pass
+
+
+class _CrossRunEventError(RuntimeError):
+    pass
 
 
 def _get_services(request: Request) -> AppServices:
@@ -61,6 +66,10 @@ def create_api_router() -> APIRouter:
             model_configured=services.model_runtime is not None,
             model=services.registry.startup_model,
             skill_count=len(services.skill_registry.list_metadata()),
+            streaming=StreamingHealthStatus(
+                heartbeat_interval_ms=services.settings.sse_heartbeat_interval_ms,
+                stale_after_ms=services.settings.sse_stale_after_ms,
+            ),
         )
 
     @router.get("/agents", response_model=AgentCatalog)
@@ -110,19 +119,29 @@ def create_api_router() -> APIRouter:
             )
         return SkillCatalog(items=items)
 
-    @router.get("/examples/fetch/balance-sheet")
-    async def balance_sheet_example(  # pyright: ignore[reportUnusedFunction]
-    ) -> JSONResponse:
+    @router.get("/agents/fetch/test-cases", response_model=FetchTestCaseCatalog)
+    async def fetch_test_cases(  # pyright: ignore[reportUnusedFunction]
+        services: ServicesDependency,
+    ) -> FetchTestCaseCatalog:
+        return FetchTestCaseCatalog(
+            items=[
+                item.model_copy(deep=True)
+                for item in services.test_case_registry.list_metadata()
+            ]
+        )
+
+    @router.get(
+        "/agents/fetch/test-cases/{case_id}",
+        response_model=FetchTestCaseContent,
+    )
+    async def fetch_test_case(  # pyright: ignore[reportUnusedFunction]
+        case_id: str,
+        services: ServicesDependency,
+    ) -> FetchTestCaseContent:
         try:
-            raw = _EXAMPLE_PATH.read_text(encoding="utf-8")
-            payload = cast(
-                JsonValue,
-                json.loads(raw, parse_constant=_reject_json_constant),
-            )
-        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
-            _safe_warning("example read", error)
-            raise InternalError() from error
-        return JSONResponse(content=payload)
+            return services.test_case_registry.get(case_id)
+        except KeyError:
+            raise TestCaseNotFoundError() from None
 
     @router.get("/runs/{run_id}", response_model=PublicRunRecord)
     async def run_record(  # pyright: ignore[reportUnusedFunction]
@@ -147,11 +166,16 @@ def create_api_router() -> APIRouter:
         ):
             raise ModelNotConfiguredError()
         return StreamingResponse(
-            stream_fetch_run(services.fetch_runner, request),
+            stream_fetch_run(
+                services.fetch_runner,
+                request,
+                heartbeat_interval_ms=services.settings.sse_heartbeat_interval_ms,
+            ),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
+                "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
             },
         )
 
@@ -161,29 +185,60 @@ def create_api_router() -> APIRouter:
 async def stream_fetch_run(
     runner: FetchAgentRunner,
     request: FetchRunRequest,
+    *,
+    heartbeat_interval_ms: int,
 ) -> AsyncGenerator[str]:
+    if heartbeat_interval_ms <= 0:
+        raise ValueError("heartbeat_interval_ms must be positive")
+    heartbeat_interval_seconds = heartbeat_interval_ms / 1_000
+    stream_started_at = perf_counter()
     queue: asyncio.Queue[RunEvent] = asyncio.Queue()
-    runner_task = asyncio.create_task(runner.run(request, emit=queue.put))
+    progress = FetchRunProgress()
+    runner_task = asyncio.create_task(
+        runner.run(request, emit=queue.put, progress=progress)
+    )
     terminal_received = False
-    last_run_id: UUID | None = None
+    stream_run_id: UUID | None = None
     trace_available = False
+    seen_event_ids: set[UUID] = set()
     event_task: asyncio.Task[RunEvent] | None = None
     runner_result_retrieved = False
 
+    def accept(event: RunEvent) -> bool:
+        nonlocal stream_run_id
+        nonlocal trace_available
+
+        if event.event_id in seen_event_ids:
+            _safe_warning("runner event", _DuplicateRunEventError())
+            return False
+        seen_event_ids.add(event.event_id)
+        if stream_run_id is None:
+            stream_run_id = event.run_id
+        elif event.run_id != stream_run_id:
+            _safe_warning("runner event", _CrossRunEventError())
+            return False
+        if event.data is not None:
+            trace_available = trace_available or event.data.trace_available is True
+        return True
+
     try:
+        yield ": keep-alive\n\n"
         while not terminal_received:
-            event_task = asyncio.create_task(queue.get())
+            if event_task is None:
+                event_task = asyncio.create_task(queue.get())
             done, _ = await asyncio.wait(
                 {event_task, runner_task},
+                timeout=heartbeat_interval_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if not done:
+                yield ": keep-alive\n\n"
+                continue
             if event_task in done:
                 event = event_task.result()
                 event_task = None
-                last_run_id = event.run_id
-                trace_available = trace_available or (
-                    event.data is not None and event.data.trace_available is True
-                )
+                if not accept(event):
+                    continue
                 terminal_received = event.event_type in _TERMINAL_EVENT_TYPES
                 yield encode_sse(event)
                 continue
@@ -197,10 +252,8 @@ async def stream_fetch_run(
 
             while not queue.empty() and not terminal_received:
                 event = queue.get_nowait()
-                last_run_id = event.run_id
-                trace_available = trace_available or (
-                    event.data is not None and event.data.trace_available is True
-                )
+                if not accept(event):
+                    continue
                 terminal_received = event.event_type in _TERMINAL_EVENT_TYPES
                 yield encode_sse(event)
 
@@ -210,13 +263,22 @@ async def stream_fetch_run(
                         public_error = InternalError(stage="run")
                 yield encode_sse(
                     RunEvent(
-                        run_id=last_run_id or uuid4(),
+                        run_id=stream_run_id or uuid4(),
                         event_type="run.failed",
                         stage=public_error.stage or "run",
                         status="failed",
                         message=public_error.message,
                         error=public_error.to_public_error(),
-                        data=PublicEventData(trace_available=trace_available),
+                        usage_delta=progress.usage_snapshot(),
+                        data=PublicEventData(
+                            trace_available=trace_available,
+                            model_request_count=progress.usage.requests,
+                            run_count=progress.run_count,
+                            duration_ms=max(
+                                (perf_counter() - stream_started_at) * 1000,
+                                0.0,
+                            ),
+                        ),
                     )
                 )
                 terminal_received = True

@@ -6,8 +6,11 @@ import {
   responseMimeType,
 } from "../../../api/http";
 import type {
-  DocumentPayload,
   FetchRunRequest,
+  FetchResult,
+  FetchTestCaseCatalog,
+  FetchTestCaseContent,
+  FetchTestCaseMetadata,
   HealthStatus,
   PublicEventData,
   PublicError,
@@ -21,6 +24,7 @@ import type {
   SkillMetadata,
   UsageSnapshot,
 } from "../types";
+import { countCodePoints } from "../utils/text";
 import {
   isPublicRunEventType,
   parseSseFrames,
@@ -33,7 +37,6 @@ const RUN_STAGES = new Set<RunStageName>([
   "intent",
   "router",
   "extraction",
-  "validation",
 ]);
 
 const RUN_EVENT_STATUSES = new Set<RunEventStatus>([
@@ -45,7 +48,7 @@ const RUN_EVENT_STATUSES = new Set<RunEventStatus>([
   "skipped",
 ]);
 
-const THINKING_LEVELS = new Set(["off", "low", "medium", "high"]);
+const THINKING_LEVELS = new Set(["off", "low", "high"]);
 const EFFECTIVE_THINKING_LEVELS = new Set([
   "provider_default",
   ...THINKING_LEVELS,
@@ -74,8 +77,10 @@ const PUBLIC_EVENT_DATA_KEYS = new Set([
   "model_request_count",
   "run_count",
   "duration_ms",
-  "validation",
+  "result_format",
   "result",
+  "partial",
+  "delta",
 ]);
 const USAGE_KEYS: (keyof UsageSnapshot)[] = [
   "requests",
@@ -86,47 +91,23 @@ const USAGE_KEYS: (keyof UsageSnapshot)[] = [
   "cache_write_tokens",
   "total_tokens",
 ];
-const RESULT_KEYS = new Map<string, ReadonlySet<string>>([
-  [
-    "financial_statement",
-    new Set([
-      "result_kind",
-      "status",
-      "document_type",
-      "report_info",
-      "periods",
-      "confidence_score",
-      "validation",
-      "error_message",
-    ]),
-  ],
-  [
-    "account_statement",
-    new Set([
-      "result_kind",
-      "status",
-      "document_type",
-      "metadata",
-      "columns",
-      "transactions",
-      "confidence_score",
-      "validation",
-      "error_message",
-    ]),
-  ],
-  [
-    "other_material",
-    new Set([
-      "result_kind",
-      "status",
-      "document_type",
-      "tags",
-      "summary",
-      "sections",
-      "validation",
-      "error_message",
-    ]),
-  ],
+const RESULT_FORMATS = new Set(["json", "markdown", "text"]);
+const DIRECT_ANSWER_KEYS = new Set([
+  "result_type",
+  "reason",
+  "answer",
+  "detected_document_type",
+]);
+const DIRECT_ANSWER_REQUIRED_KEYS = new Set([
+  "result_type",
+  "reason",
+  "answer",
+]);
+const DIRECT_ANSWER_REASONS = new Set([
+  "chat",
+  "missing_document",
+  "out_of_scope",
+  "unsupported_material",
 ]);
 const MATERIAL_TYPES = new Set([
   "Valueadded_invoice",
@@ -151,43 +132,9 @@ const OTHER_TAGS = new Set([
   "合作与资信信息",
   "财务信息",
 ]);
-const SOURCE_FIELD_KEYS = new Set(["name", "value", "confidence", "bbox"]);
-const AMOUNT_FIELD_KEYS = new Set([
-  "field_id",
-  "label",
-  "row_no",
-  "section",
-  "calculation_role",
-  "sign",
-  "value",
-  "confidence",
-  "bbox",
-]);
-const STATEMENT_SECTIONS = new Set([
-  "current_assets",
-  "noncurrent_assets",
-  "current_liabilities",
-  "noncurrent_liabilities",
-  "equity",
-  "balance_sheet_reconciliation",
-  "operating_cash_flow",
-  "investing_cash_flow",
-  "financing_cash_flow",
-  "cash_reconciliation",
-  "income_statement",
-  "other",
-]);
-const CALCULATION_ROLES = new Set([
-  "header",
-  "component",
-  "subtotal",
-  "total",
-  "memo",
-]);
 const ACTIVE_STAGES = new Set<RunStageName>([
   "intent",
   "extraction",
-  "validation",
 ]);
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -196,10 +143,6 @@ const ISO_TIMESTAMP_PATTERN =
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const SKILL_CAPABILITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PUBLIC_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/;
-const AMOUNT_FIELD_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
-const ROW_NUMBER_PATTERN = /^(|[0-9]{4,})$/;
-const FINITE_DECIMAL_PATTERN =
-  /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const SKILL_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const SKILL_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const SKILL_ROLES = new Set(["intent", "business"]);
@@ -218,7 +161,21 @@ const HEALTH_KEYS = new Set([
   "model",
   "skill_count",
   "storage",
+  "streaming",
 ]);
+const STREAMING_HEALTH_KEYS = new Set([
+  "heartbeat_interval_ms",
+  "stale_after_ms",
+]);
+const TEST_CASE_CATALOG_KEYS = new Set(["items"]);
+const TEST_CASE_METADATA_KEYS = new Set([
+  "id",
+  "name",
+  "description",
+  "char_count",
+]);
+const TEST_CASE_CONTENT_KEYS = new Set(["id", "name", "content"]);
+const TEST_CASE_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const RUN_RECORD_KEYS = new Set([
   "run_id",
   "conversation_id",
@@ -234,7 +191,6 @@ const RUN_RECORD_KEYS = new Set([
   "extraction_stage",
   "events",
   "usage",
-  "validation",
   "trace_id",
   "span_id",
   "logfire_url",
@@ -280,86 +236,12 @@ const isBoundedString = (
   if (typeof value !== "string") {
     return false;
   }
-  const codePointLength = Array.from(value).length;
+  const codePointLength = countCodePoints(value);
   return (
     codePointLength >= minLength &&
     codePointLength <= maxLength &&
     (pattern === undefined || pattern.test(value))
   );
-};
-
-const isFiniteJsonValue = (
-  value: unknown,
-  ancestors = new WeakSet<object>(),
-): boolean => {
-  if (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean"
-  ) {
-    return true;
-  }
-  if (typeof value === "number") {
-    return Number.isFinite(value);
-  }
-  if (typeof value !== "object") {
-    return false;
-  }
-  let added = false;
-  try {
-    if (ancestors.has(value)) {
-      return false;
-    }
-    ancestors.add(value);
-    added = true;
-
-    if (Array.isArray(value)) {
-      if (Object.getPrototypeOf(value) !== Array.prototype) {
-        return false;
-      }
-      const keys = Reflect.ownKeys(value);
-      if (keys.length !== value.length + 1 || !keys.includes("length")) {
-        return false;
-      }
-      for (let index = 0; index < value.length; index += 1) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-        if (
-          !descriptor ||
-          descriptor.enumerable !== true ||
-          !("value" in descriptor) ||
-          !isFiniteJsonValue(descriptor.value, ancestors)
-        ) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    if (Object.getPrototypeOf(value) !== Object.prototype) {
-      return false;
-    }
-    for (const key of Reflect.ownKeys(value)) {
-      if (typeof key !== "string") {
-        return false;
-      }
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (
-        !descriptor ||
-        descriptor.enumerable !== true ||
-        !("value" in descriptor) ||
-        !isFiniteJsonValue(descriptor.value, ancestors)
-      ) {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (added) {
-      ancestors.delete(value);
-    }
-  }
 };
 
 const invalidResponse = (status: number): never => {
@@ -416,6 +298,18 @@ const isSkillMetadata = (value: unknown): value is SkillMetadata => {
   );
 };
 
+const isStreamingHealthStatus = (
+  value: unknown,
+): value is HealthStatus["streaming"] =>
+  isRecord(value) &&
+  hasOnlyKeys(value, STREAMING_HEALTH_KEYS) &&
+  typeof value.heartbeat_interval_ms === "number" &&
+  Number.isInteger(value.heartbeat_interval_ms) &&
+  value.heartbeat_interval_ms > 0 &&
+  typeof value.stale_after_ms === "number" &&
+  Number.isInteger(value.stale_after_ms) &&
+  value.stale_after_ms > 0;
+
 const isHealthStatus = (value: unknown): value is HealthStatus =>
   isRecord(value) &&
   hasOnlyKeys(value, HEALTH_KEYS) &&
@@ -426,13 +320,32 @@ const isHealthStatus = (value: unknown): value is HealthStatus =>
   typeof value.skill_count === "number" &&
   Number.isInteger(value.skill_count) &&
   value.skill_count >= 0 &&
-  value.storage === "memory";
+  value.storage === "memory" &&
+  isStreamingHealthStatus(value.streaming);
+
+const isTestCaseMetadata = (value: unknown): value is FetchTestCaseMetadata =>
+  isRecord(value) &&
+  hasExactKeys(value, TEST_CASE_METADATA_KEYS) &&
+  isBoundedString(value.id, 1, 200, TEST_CASE_ID_PATTERN) &&
+  isBoundedString(value.name, 1, 120) &&
+  value.name.trim().length > 0 &&
+  isBoundedString(value.description, 1, 300) &&
+  value.description.trim().length > 0 &&
+  typeof value.char_count === "number" &&
+  Number.isInteger(value.char_count) &&
+  value.char_count > 0;
+
+const isTestCaseContent = (value: unknown): value is FetchTestCaseContent =>
+  isRecord(value) &&
+  hasExactKeys(value, TEST_CASE_CONTENT_KEYS) &&
+  isBoundedString(value.id, 1, 200, TEST_CASE_ID_PATTERN) &&
+  isBoundedString(value.name, 1, 120) &&
+  value.name.trim().length > 0 &&
+  typeof value.content === "string" &&
+  countCodePoints(value.content) > 0;
 
 const isUuid = (value: unknown): value is string =>
   typeof value === "string" && UUID_PATTERN.test(value);
-
-const isFiniteDecimalString = (value: unknown): value is string =>
-  typeof value === "string" && FINITE_DECIMAL_PATTERN.test(value);
 
 const isTimezoneAwareIsoTimestamp = (value: unknown): value is string => {
   if (typeof value !== "string") {
@@ -513,97 +426,6 @@ const isNullableNonNegativeNumber = (value: unknown): boolean =>
   value === null ||
   (typeof value === "number" && Number.isFinite(value) && value >= 0);
 
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every((item) => typeof item === "string");
-
-const isConfidence = (value: unknown): boolean =>
-  typeof value === "number" &&
-  Number.isInteger(value) &&
-  value >= 0 &&
-  value <= 100;
-
-const isBoundingBox = (value: unknown): boolean =>
-  Array.isArray(value) &&
-  value.length === 4 &&
-  value.every((item) => typeof item === "number" && Number.isFinite(item)) &&
-  value[2] >= value[0] &&
-  value[3] >= value[1];
-
-const isSourceField = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, SOURCE_FIELD_KEYS) &&
-  isBoundedString(value.name, 1, 200) &&
-  isConfidence(value.confidence) &&
-  (value.value === undefined || value.value === null || typeof value.value === "string") &&
-  (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
-
-const isAmountField = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, AMOUNT_FIELD_KEYS) &&
-  isPatternString(value.field_id, AMOUNT_FIELD_ID_PATTERN) &&
-  isBoundedString(value.label, 1, 200) &&
-  typeof value.row_no === "string" &&
-  ROW_NUMBER_PATTERN.test(value.row_no) &&
-  typeof value.section === "string" &&
-  STATEMENT_SECTIONS.has(value.section) &&
-  typeof value.calculation_role === "string" &&
-  CALCULATION_ROLES.has(value.calculation_role) &&
-  (value.sign === -1 || value.sign === 1) &&
-  (value.value === undefined ||
-    value.value === null ||
-    isFiniteDecimalString(value.value)) &&
-  isConfidence(value.confidence) &&
-  (value.bbox === undefined || value.bbox === null || isBoundingBox(value.bbox));
-
-const isStatementPeriod = (value: unknown): boolean => {
-  if (
-    !isRecord(value) ||
-    !hasOnlyKeys(value, new Set(["report_year", "report_date", "fields"])) ||
-    typeof value.report_year !== "string" ||
-    !/^[0-9]{4}$/.test(value.report_year) ||
-    (value.report_date !== undefined &&
-      value.report_date !== null &&
-      typeof value.report_date !== "string") ||
-    !Array.isArray(value.fields) ||
-    !value.fields.every(isAmountField)
-  ) {
-    return false;
-  }
-  const fieldIds = value.fields.map((field) => field.field_id);
-  return new Set(fieldIds).size === fieldIds.length;
-};
-
-const isValidationCheck = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(
-    value,
-    new Set(["name", "status", "expected", "actual", "difference", "missing_fields"]),
-  ) &&
-  isBoundedString(value.name, 1, 200) &&
-  (value.status === "passed" ||
-    value.status === "failed" ||
-    value.status === "skipped") &&
-  (value.expected === undefined ||
-    value.expected === null ||
-    isFiniteDecimalString(value.expected)) &&
-  (value.actual === undefined ||
-    value.actual === null ||
-    isFiniteDecimalString(value.actual)) &&
-  (value.difference === undefined ||
-    value.difference === null ||
-    isFiniteDecimalString(value.difference)) &&
-  isStringArray(value.missing_fields);
-
-const isValidationSummary = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, new Set(["status", "checks", "missing_fields"])) &&
-  (value.status === "passed" ||
-    value.status === "failed" ||
-    value.status === "partial") &&
-  Array.isArray(value.checks) &&
-  value.checks.every(isValidationCheck) &&
-  isStringArray(value.missing_fields);
-
 const isIntentResult = (value: unknown): boolean =>
   isRecord(value) &&
   hasOnlyKeys(
@@ -620,35 +442,6 @@ const isIntentResult = (value: unknown): boolean =>
   value.confidence <= 1 &&
   isBoundedString(value.reason_summary, 1, 300) &&
   (value.document_type === "other" || value.tags.length === 0);
-
-const hasValidOptionalResultFields = (value: Record<string, unknown>): boolean =>
-  (value.validation === undefined ||
-    value.validation === null ||
-    isValidationSummary(value.validation)) &&
-  (value.error_message === undefined ||
-    value.error_message === null ||
-    typeof value.error_message === "string");
-
-const isTransactionRow = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, new Set(["row_index", "cells"])) &&
-  typeof value.row_index === "number" &&
-  Number.isInteger(value.row_index) &&
-  value.row_index > 0 &&
-  Array.isArray(value.cells) &&
-  value.cells.length > 0 &&
-  value.cells.every(isSourceField);
-
-const isExtractedSection = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, new Set(["title", "content", "confidence", "page_indexes"])) &&
-  typeof value.title === "string" &&
-  typeof value.content === "string" &&
-  isConfidence(value.confidence) &&
-  Array.isArray(value.page_indexes) &&
-  value.page_indexes.every(
-    (pageIndex) => typeof pageIndex === "number" && Number.isInteger(pageIndex),
-  );
 
 const isUsageSnapshot = (value: unknown): value is UsageSnapshot =>
   isRecord(value) &&
@@ -707,62 +500,38 @@ const isSafeHttpUrl = (value: unknown): value is string => {
   }
 };
 
-const isBusinessResult = (value: unknown): boolean => {
-  if (!isRecord(value) || typeof value.result_kind !== "string") {
+const isDirectAnswerResult = (value: unknown): boolean =>
+  isRecord(value) &&
+  hasOnlyKeys(value, DIRECT_ANSWER_KEYS) &&
+  [...DIRECT_ANSWER_REQUIRED_KEYS].every((key) =>
+    Object.prototype.hasOwnProperty.call(value, key),
+  ) &&
+  value.result_type === "direct_answer" &&
+  typeof value.reason === "string" &&
+  DIRECT_ANSWER_REASONS.has(value.reason) &&
+  isNonEmptyString(value.answer) &&
+  (value.detected_document_type === undefined ||
+    value.detected_document_type === null ||
+    (typeof value.detected_document_type === "string" &&
+      MATERIAL_TYPES.has(value.detected_document_type)));
+
+const isFetchResult = (value: unknown): value is FetchResult =>
+  typeof value === "string" || isRecord(value);
+
+const isResultFormat = (value: unknown): boolean =>
+  typeof value === "string" && RESULT_FORMATS.has(value);
+
+const resultMatchesFormat = (result: FetchResult, format: unknown): boolean => {
+  if (!isResultFormat(format)) {
     return false;
   }
-  const allowed = RESULT_KEYS.get(value.result_kind);
-  if (!allowed || !hasOnlyKeys(value, allowed)) {
-    return false;
+  if (isDirectAnswerResult(result)) {
+    return format === "text";
   }
-  if (
-    value.status !== "success" &&
-    value.status !== "validation_warning"
-  ) {
-    return false;
+  if (typeof result === "string") {
+    return format === "markdown" || format === "text";
   }
-  if (typeof value.document_type !== "string") {
-    return false;
-  }
-  if (!hasValidOptionalResultFields(value)) {
-    return false;
-  }
-  if (value.result_kind === "financial_statement") {
-    return (
-      (value.document_type === "Balance_Sheet" ||
-        value.document_type === "Cash_Flow_Statement" ||
-        value.document_type === "Income_Statement") &&
-      Array.isArray(value.report_info) &&
-      value.report_info.every(isSourceField) &&
-      Array.isArray(value.periods) &&
-      value.periods.length > 0 &&
-      value.periods.every(isStatementPeriod) &&
-      isConfidence(value.confidence_score)
-    );
-  }
-  if (value.result_kind === "account_statement") {
-    return (
-      (value.document_type === "Bank_Statement" ||
-        value.document_type === "Alipay_Statement" ||
-        value.document_type === "WeChatPay_Statement") &&
-      Array.isArray(value.metadata) &&
-      value.metadata.every(isSourceField) &&
-      Array.isArray(value.columns) &&
-      value.columns.length > 0 &&
-      value.columns.every((column) => typeof column === "string") &&
-      Array.isArray(value.transactions) &&
-      value.transactions.every(isTransactionRow) &&
-      isConfidence(value.confidence_score)
-    );
-  }
-  return (
-    value.document_type === "other" &&
-    Array.isArray(value.tags) &&
-    value.tags.every((tag) => typeof tag === "string" && OTHER_TAGS.has(tag)) &&
-    typeof value.summary === "string" &&
-    Array.isArray(value.sections) &&
-    value.sections.every(isExtractedSection)
-  );
+  return format === "json";
 };
 
 const isPublicEventData = (value: unknown): value is PublicEventData => {
@@ -787,7 +556,11 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
     ) ||
     !isNullableNonNegativeInteger(value.model_request_count) ||
     !isNullableNonNegativeInteger(value.run_count) ||
-    !isNullableNonNegativeNumber(value.duration_ms)
+    !isNullableNonNegativeNumber(value.duration_ms) ||
+    !isNullableBoolean(value.partial) ||
+    (value.delta !== undefined &&
+      value.delta !== null &&
+      typeof value.delta !== "string")
   ) {
     return false;
   }
@@ -815,16 +588,16 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
     return false;
   }
   if (
-    value.validation !== undefined &&
-    value.validation !== null &&
-    !isValidationSummary(value.validation)
+    value.result_format !== undefined &&
+    value.result_format !== null &&
+    !isResultFormat(value.result_format)
   ) {
     return false;
   }
   return (
     value.result === undefined ||
     value.result === null ||
-    isBusinessResult(value.result)
+    isFetchResult(value.result)
   );
 };
 
@@ -835,6 +608,9 @@ const hasRequiredString = (value: unknown): value is string =>
 
 const hasRequiredNonNegativeInteger = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+const hasRequiredPositiveInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value > 0;
 
 const hasRequiredNonNegativeNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -853,6 +629,9 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     event.stage === "intent" &&
     event.status === "completed" &&
     event.data?.intent != null,
+  "direct_answer.completed": (event) =>
+    event.stage === "router" &&
+    event.status === "completed",
   "skill.selected": (event) =>
     event.stage === "router" &&
     event.status === "completed" &&
@@ -865,14 +644,30 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     (event.stage === "intent" || event.stage === "extraction") &&
     event.status === "completed" &&
     event.usage_delta != null &&
-    hasRequiredNonNegativeInteger(event.data?.model_request_count),
-  "validation.completed": (event) =>
-    event.stage === "validation" &&
-    event.status === "completed" &&
-    event.data?.validation != null,
+    event.usage_delta.requests === 1 &&
+    hasRequiredPositiveInteger(event.data?.model_request_count) &&
+    event.error == null,
   "stage.completed": (event) =>
-    (event.stage === "intent" || event.stage === "extraction") &&
-    event.status === "completed",
+    ACTIVE_STAGES.has(event.stage) && event.status === "completed",
+  "output.snapshot": (event) =>
+    event.stage === "extraction" &&
+    event.status === "running" &&
+    event.usage_delta == null &&
+    event.error == null &&
+    event.data?.result_format === "json" &&
+    event.data.partial === true &&
+    isRecord(event.data.result) &&
+    event.data.delta == null,
+  "output.delta": (event) =>
+    event.stage === "extraction" &&
+    event.status === "running" &&
+    event.usage_delta == null &&
+    event.error == null &&
+    (event.data?.result_format === "markdown" ||
+      event.data?.result_format === "text") &&
+    event.data.partial === true &&
+    isNonEmptyString(event.data.delta) &&
+    event.data.result == null,
   "run.completed": (event) =>
     event.stage === "run" &&
     event.status === "completed" &&
@@ -884,12 +679,35 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     hasRequiredNonNegativeInteger(event.data?.model_request_count) &&
     hasRequiredNonNegativeInteger(event.data?.run_count) &&
     hasRequiredNonNegativeNumber(event.data?.duration_ms) &&
-    event.data?.result != null,
+    event.data?.result != null &&
+    resultMatchesFormat(event.data.result, event.data.result_format) &&
+    event.data.partial == null &&
+    event.data.delta == null &&
+    event.data.model_request_count === event.usage_delta.requests &&
+    event.error == null,
   "run.failed": (event) =>
     (event.status === "failed" || event.status === "cancelled") &&
     typeof event.data?.trace_available === "boolean" &&
+    event.usage_delta != null &&
+    hasRequiredNonNegativeInteger(event.data?.model_request_count) &&
+    hasRequiredNonNegativeInteger(event.data?.run_count) &&
+    hasRequiredNonNegativeNumber(event.data?.duration_ms) &&
+    event.data.model_request_count === event.usage_delta.requests &&
+    event.data.result == null &&
+    event.data.result_format == null &&
+    event.data.partial == null &&
+    event.data.delta == null &&
     event.error != null,
 };
+
+const hasNonNullResult = (event: RunEvent): boolean =>
+  event.data?.result != null;
+
+const hasValidEventContract = (event: RunEvent): boolean =>
+  (event.event_type === "run.completed" ||
+    event.event_type === "output.snapshot" ||
+    !hasNonNullResult(event)) &&
+  EVENT_CONTRACT_GUARDS[event.event_type](event);
 
 const isRunRecordEvent = (value: unknown, runId: string): value is RunEvent => {
   if (
@@ -913,7 +731,7 @@ const isRunRecordEvent = (value: unknown, runId: string): value is RunEvent => {
   ) {
     return false;
   }
-  return true;
+  return hasValidEventContract(value as unknown as RunEvent);
 };
 
 const isRunRecordResponse = (
@@ -951,7 +769,6 @@ const isRunRecordResponse = (
     !Array.isArray(value.events) ||
     !value.events.every((event) => isRunRecordEvent(event, runId)) ||
     !isUsageSnapshot(value.usage) ||
-    (value.validation !== null && !isValidationSummary(value.validation)) ||
     (value.trace_id !== null && !isPatternString(value.trace_id, TRACE_ID_PATTERN)) ||
     (value.span_id !== null && !isPatternString(value.span_id, SPAN_ID_PATTERN)) ||
     (value.logfire_url !== null && !isSafeHttpUrl(value.logfire_url)) ||
@@ -1020,26 +837,43 @@ export const normalizeRunEventEnvelope = (frame: SseFrame): RunEvent | null => {
     return invalidRunEvent();
   }
   const event = data as unknown as RunEvent;
-  if (!EVENT_CONTRACT_GUARDS[event.event_type](event)) {
+  if (!hasValidEventContract(event)) {
     return invalidRunEvent();
   }
   return event;
 };
 
-export const fetchBalanceSheetExample = async (
+export const fetchTestCaseCatalog = async (
   signal?: AbortSignal,
-): Promise<DocumentPayload> => {
+): Promise<FetchTestCaseCatalog> => {
   const { payload, status } = await fetchJson(
-    "/examples/fetch/balance-sheet",
+    "/agents/fetch/test-cases",
     signal,
   );
   if (
-    (!Array.isArray(payload) && !isRecord(payload)) ||
-    !isFiniteJsonValue(payload)
+    !isRecord(payload) ||
+    !hasExactKeys(payload, TEST_CASE_CATALOG_KEYS) ||
+    !Array.isArray(payload.items) ||
+    !payload.items.every(isTestCaseMetadata) ||
+    new Set(payload.items.map((item) => item.id)).size !== payload.items.length
   ) {
     return invalidResponse(status);
   }
-  return payload as DocumentPayload;
+  return { items: payload.items };
+};
+
+export const fetchTestCase = async (
+  caseId: string,
+  signal?: AbortSignal,
+): Promise<FetchTestCaseContent> => {
+  const { payload, status } = await fetchJson(
+    `/agents/fetch/test-cases/${encodeURIComponent(caseId)}`,
+    signal,
+  );
+  if (!isTestCaseContent(payload) || payload.id !== caseId) {
+    return invalidResponse(status);
+  }
+  return payload;
 };
 
 export const fetchSkillCatalog = async (
@@ -1093,6 +927,7 @@ export const openFetchRun = async (
   request: FetchRunRequest,
   onEvent: (event: RunEvent) => void,
   signal?: AbortSignal,
+  options?: { onActivity?: () => void },
 ): Promise<void> => {
   const response = await fetch(`${API_BASE_URL}/agents/fetch/runs`, {
     method: "POST",
@@ -1160,6 +995,9 @@ export const openFetchRun = async (
       if (done) {
         consumeChunk(decoder.decode());
         break;
+      }
+      if (value.byteLength > 0) {
+        options?.onActivity?.();
       }
       consumeChunk(decoder.decode(value, { stream: true }));
     }

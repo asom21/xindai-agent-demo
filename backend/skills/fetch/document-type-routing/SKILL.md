@@ -1,14 +1,33 @@
 ---
 name: document-type-routing
-description: 识别结构化文档的主材料类型；综合授信或尽调材料归为 other，并为 other 返回受控信息标签。
+description: 路由取数请求；可处理材料返回 route，普通对话、缺少材料或越界请求返回 respond。
 ---
 
-# 文档主类型识别
+# 取数请求路由与文档主类型识别
 
 ## 任务边界
 
-通读传入的结构化 OCR/文档 block，先判断整份文件的主形态和主要用途，再返回
-`IntentResult`。分类依据必须来自完整文档，不能只依赖局部标题、单个字段或附件截图。
+先根据用户消息和可选文档正文判断本次请求应进入材料提取，还是直接回复。最终返回
+`FetchDecision`，不得输出额外文本：
+
+- `decision=route`：返回 `RouteDecision`，其中 `intent` 必须是完整的 `IntentResult`。
+  仅当请求包含需要取数的可处理材料时选择此分支。即使识别出的材料类型当前未配置
+  后续 Skill，也必须返回真实材料类型，由 Python Router 根据 YAML 路由配置生成支持说明；
+  不得自行降级为 `other`。
+- `decision=respond`：返回 `RespondDecision`，其中 `response` 必须是
+  `DirectAnswerResult`。普通对话、缺少材料、要求进行分析或报告等超出取数 Agent 边界的
+  请求选择此分支，不调用后续提取 Skill。
+
+当选择 `route` 时，通读传入的 OCR/文档正文，先判断整份文件的主形态和主要用途。
+分类依据必须来自完整文档，不能只依赖局部标题、单个字段或附件截图。
+
+当选择 `respond` 时：
+
+- 普通对话使用 `reason=chat`，自然语言说明取数 Agent 能做什么或直接回应问候。
+- 用户要求取数但没有提供有效材料时使用 `reason=missing_document`，明确请其补充材料。
+- 分析、报告或其他越界请求使用 `reason=out_of_scope`，说明当前入口只负责取数。
+- `answer` 必须是可直接展示给用户的简洁自然语言，不得包含思维链、Skill 路径、Tool ID
+  或内部路由细节。
 
 综合授信、尽调、企业介绍、基金公司、合作机构、综合说明或资料汇编等材料，只要同时
 包含工商、股权、管理层、经营、产品、合作、财务、资信等多个维度，就优先归为
@@ -72,7 +91,14 @@ description: 识别结构化文档的主材料类型；综合授信或尽调材�
 
 非 other 类型的 `tags` 必须为空列表，不能携带任何信息标签。
 
-## IntentResult 输出约束
+## FetchDecision 输出约束
+
+- 只能返回 `RouteDecision` 或 `RespondDecision`，判别字段分别固定为
+  `decision=route` 和 `decision=respond`。
+- `RespondDecision.response.result_type` 固定为 `direct_answer`，并符合
+  `DirectAnswerResult`；`detected_document_type` 仅在确有识别结果时填写。
+
+### IntentResult 输出约束
 
 - 返回值必须符合 `IntentResult` Pydantic 类型，不要求模型拼接 JSON 文本。
 - `document_type` 只能使用上述 MaterialType 固定值。

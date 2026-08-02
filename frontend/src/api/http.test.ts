@@ -7,8 +7,8 @@ import { StreamProtocolError } from "../features/fetch-agent/services/streamProt
 
 const validRequest: FetchRunRequest = {
   message: "提取资产负债表",
-  document_payload: { report_year: "2025" },
-  thinking_level: "medium",
+  document_text: '{"report_year":"2025"}',
+  thinking_level: "low",
 };
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const CONVERSATION_ID = "22222222-2222-4222-8222-222222222222";
@@ -34,7 +34,7 @@ const runStartedEvent = (): RunEvent => ({
     trace_available: true,
     conversation_id: CONVERSATION_ID,
     model: "deepseek-chat",
-    requested_thinking: "medium",
+    requested_thinking: "low",
   },
 });
 
@@ -46,12 +46,26 @@ const runFailedEvent = (): RunEvent => ({
   stage: "run",
   status: "failed",
   message: "运行失败",
+  usage_delta: {
+    requests: 2,
+    tool_calls: 1,
+    input_tokens: 20,
+    output_tokens: 5,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    total_tokens: 25,
+  },
   error: {
     code: "run_failed",
     message: "运行失败",
     stage: "run",
   },
-  data: { trace_available: true },
+  data: {
+    trace_available: true,
+    model_request_count: 2,
+    run_count: 1,
+    duration_ms: 1000,
+  },
 });
 
 const streamResponse = (
@@ -260,6 +274,30 @@ describe("HTTP and fetch Agent stream client", () => {
     await expect(
       openFetchRun(validRequest, vi.fn(), new AbortController().signal),
     ).rejects.toBe(abortError);
+  });
+
+  it("reports every non-empty stream chunk as transport activity without exposing heartbeats as events", async () => {
+    const terminal = runFailedEvent();
+    const heartbeat = new TextEncoder().encode(": keep-alive\n\n");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        streamResponse([heartbeat, encodeEvent(terminal)]),
+      ),
+    );
+    const onEvent = vi.fn();
+    const onActivity = vi.fn();
+
+    await openFetchRun(
+      validRequest,
+      onEvent,
+      undefined,
+      { onActivity },
+    );
+
+    expect(onActivity).toHaveBeenCalledTimes(2);
+    expect(onEvent).toHaveBeenCalledOnce();
+    expect(onEvent).toHaveBeenCalledWith(terminal);
   });
 
   it("preserves AbortError while reading a non-2xx JSON error envelope", async () => {

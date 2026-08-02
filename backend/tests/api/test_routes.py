@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -10,17 +9,20 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from pydantic_ai.usage import UsageLimits
 from pytest import MonkeyPatch
 
 from app import main
-from app.agents.fetch.models import MaterialType, ThinkingLevel
-from app.agents.fetch.runner import DEFAULT_FETCH_VALIDATORS, FetchAgentRunner
-from app.api import routes
+from app.agents.fetch.models import (
+    DirectAnswerReason,
+    DirectAnswerResult,
+    MaterialType,
+    ThinkingLevel,
+)
+from app.agents.fetch.runner import FetchAgentRunner
 from app.core.config import Settings
 from app.core.services import AppServices
 from app.main import create_app
-from app.runtime.events import RunEvent, RunRecord
+from app.runtime.events import PublicEventData, RunEvent, RunRecord, UsageSnapshot
 from app.runtime.model import ModelRuntime
 from app.runtime.pydantic_runtime import PydanticFetchRuntime
 from app.stores.memory import InMemoryRunStore
@@ -78,69 +80,10 @@ def test_skill_catalog_derives_roles_and_materials_without_internal_content(
     assert all(len(item["content_hash"]) == 64 for item in items.values())
 
 
-def test_example_endpoint_returns_the_same_json(
-    client: TestClient,
-    project_root: Path,
-) -> None:
-    expected = json.loads(
-        (project_root / "examples/fetch-agent/balance-sheet-input.json").read_text("utf-8")
-    )
-
-    assert client.get("/api/examples/fetch/balance-sheet").json() == expected
-
-
-def test_example_endpoint_reads_a_fresh_object_each_time(
-    client: TestClient,
-    monkeypatch: MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    example = tmp_path / "balance-sheet.json"
-    example.write_text('[{"version":1}]', encoding="utf-8")
-    monkeypatch.setattr(routes, "_EXAMPLE_PATH", example)
-
-    first = client.get("/api/examples/fetch/balance-sheet")
-    example.write_text('[{"version":2}]', encoding="utf-8")
-    second = client.get("/api/examples/fetch/balance-sheet")
-
-    assert first.json() == [{"version": 1}]
-    assert second.json() == [{"version": 2}]
-
-
-def test_example_read_failure_is_safe(
-    client: TestClient,
-    monkeypatch: MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    secret_path = tmp_path / "secret-api-key-file.json"
-    monkeypatch.setattr(routes, "_EXAMPLE_PATH", secret_path)
-
-    response = client.get("/api/examples/fetch/balance-sheet")
-
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == "internal_error"
-    assert str(secret_path) not in response.text
-    assert "secret-api-key" not in response.text
-
-
-def test_example_rejects_non_json_numeric_constants_safely(
-    client: TestClient,
-    monkeypatch: MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    example = tmp_path / "non-json-constant.json"
-    example.write_text('[{"value":NaN}]', encoding="utf-8")
-    monkeypatch.setattr(routes, "_EXAMPLE_PATH", example)
-
-    response = client.get("/api/examples/fetch/balance-sheet")
-
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == "internal_error"
-
-
 def test_run_endpoint_requires_configured_model(client_without_model: TestClient) -> None:
     response = client_without_model.post(
         "/api/agents/fetch/runs",
-        json={"message": "提取", "document_payload": [], "thinking_level": "medium"},
+        json={"message": "提取", "document_text": "有效材料", "thinking_level": "low"},
     )
 
     assert response.status_code == 503
@@ -170,7 +113,7 @@ def test_run_endpoint_requires_all_runtime_services(
 
     response = client.post(
         "/api/agents/fetch/runs",
-        json={"message": "提取", "document_payload": [], "thinking_level": "medium"},
+        json={"message": "提取", "document_text": "有效材料", "thinking_level": "low"},
     )
 
     assert response.status_code == 503
@@ -182,14 +125,14 @@ def test_request_validation_happens_before_model_preflight(
 ) -> None:
     response = client_without_model.post(
         "/api/agents/fetch/runs",
-        json={"message": "", "document_payload": []},
+        json={"message": "", "document_text": "有效材料"},
     )
 
     assert response.status_code == 422
     assert response.json() == {
         "error": {
-            "code": "invalid_document_payload",
-            "message": "文档数据格式无效",
+            "code": "invalid_run_request",
+            "message": "运行请求格式无效",
             "stage": "run",
         }
     }
@@ -210,8 +153,8 @@ def _assert_safe_validation_error(response: HttpResponse, *secrets: str) -> None
     payload = cast(dict[str, object], response.json())
     assert payload == {
         "error": {
-            "code": "invalid_document_payload",
-            "message": "文档数据格式无效",
+            "code": "invalid_run_request",
+            "message": "运行请求格式无效",
             "stage": "run",
         }
     }
@@ -231,7 +174,7 @@ def test_request_validation_error_never_echoes_body_inputs(
         "/api/agents/fetch/runs",
         json={
             "message": message_secret,
-            "document_payload": document_secret,
+            "document_text": document_secret,
             "thinking_level": thinking_secret,
             "api_key": key_secret,
         },
@@ -246,19 +189,28 @@ def test_request_validation_error_never_echoes_body_inputs(
     )
 
 
-def test_non_finite_document_validation_is_safe(
+def test_non_string_non_finite_document_validation_is_safe(
     client_without_model: TestClient,
 ) -> None:
     response = client_without_model.post(
         "/api/agents/fetch/runs",
         content=(
-            '{"message":"NONFINITE-SECRET","document_payload":[NaN],'
-            '"thinking_level":"medium"}'
+            '{"message":"NONFINITE-SECRET","document_text":NaN,'
+            '"thinking_level":"low"}'
         ),
         headers={"Content-Type": "application/json"},
     )
 
-    _assert_safe_validation_error(response, "NONFINITE-SECRET", "NaN")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid_run_request",
+            "message": "运行请求格式无效",
+            "stage": "run",
+        }
+    }
+    assert "NONFINITE-SECRET" not in response.text
+    assert "NaN" not in response.text
 
 
 def test_invalid_path_uuid_uses_safe_validation_contract(client: TestClient) -> None:
@@ -287,8 +239,8 @@ async def test_run_trace_returns_a_public_deep_copy(
         conversation_id=uuid4(),
         status="completed",
         started_at=datetime(2026, 8, 1, tzinfo=UTC),
-        requested_thinking=ThinkingLevel.MEDIUM,
-        effective_thinking="medium",
+        requested_thinking=ThinkingLevel.LOW,
+        effective_thinking="low",
         model_name="deepseek-test",
         events=[
             RunEvent(
@@ -297,6 +249,17 @@ async def test_run_trace_returns_a_public_deep_copy(
                 stage="run",
                 status="completed",
                 message="处理完成",
+                usage_delta=UsageSnapshot(),
+                    data=PublicEventData(
+                        model_request_count=0,
+                        run_count=0,
+                        duration_ms=0,
+                        result_format="text",
+                        result=DirectAnswerResult(
+                        reason=DirectAnswerReason.CHAT,
+                        answer="测试回复",
+                    ),
+                ),
             )
         ],
     )
@@ -314,7 +277,7 @@ async def test_run_trace_returns_a_public_deep_copy(
     assert len(stored.events) == 1
     forbidden = {
         "prompt",
-        "document_payload",
+        "document_text",
         "api_key",
         "deepseek_api_key",
         "thinking_content",
@@ -336,6 +299,10 @@ def test_health_reports_fixed_startup_state(client_without_model: TestClient) ->
         "model": "deepseek-v4-flash",
         "skill_count": 6,
         "storage": "memory",
+        "streaming": {
+            "heartbeat_interval_ms": 5_000,
+            "stale_after_ms": 20_000,
+        },
     }
 
 
@@ -436,10 +403,8 @@ def test_default_builder_uses_required_order_once(
             self,
             *,
             skill_ids: set[str],
-            validator_ids: object,
         ) -> None:
             assert skill_ids == {"registered-skill"}
-            assert validator_ids is DEFAULT_FETCH_VALIDATORS
             calls.append("references")
 
     class FakeConversations:
@@ -626,7 +591,7 @@ async def test_shutdown_without_token_never_calls_logfire(
     assert calls == []
 
 
-async def test_default_builder_wires_real_runtime_metadata_and_limits(
+async def test_default_builder_wires_runtime_metadata_and_retry_config(
     monkeypatch: MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -634,9 +599,7 @@ async def test_default_builder_wires_real_runtime_metadata_and_limits(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         deepseek_api_key=SecretStr("builder-test-key"),
         deepseek_model="deepseek-builder-test",
-        run_request_limit=7,
-        run_total_token_limit=11_000,
-        run_output_token_limit=2_000,
+        fetch_agent_retries=4,
     )
 
     class FakeModelRuntime:
@@ -659,10 +622,12 @@ async def test_default_builder_wires_real_runtime_metadata_and_limits(
         model: object,
         skill_registry: object,
         route_table: object,
+        retries: int,
     ) -> PydanticFetchRuntime:
         captured["pydantic_model"] = model
         captured["skill_registry"] = skill_registry
         captured["route_table"] = route_table
+        captured["retries"] = retries
         return fake_pydantic_runtime
 
     def create_runner(**kwargs: object) -> FetchAgentRunner:
@@ -687,14 +652,11 @@ async def test_default_builder_wires_real_runtime_metadata_and_limits(
     assert services.fetch_runner is fake_runner
     assert captured["pydantic_model"] is fake_model_runtime.model
     assert captured["runtime"] is fake_pydantic_runtime
-    assert captured["validators"] is DEFAULT_FETCH_VALIDATORS
+    assert "validators" not in captured
     assert captured["thinking_resolver"] is fake_model_runtime
     assert captured["model_name"] == "deepseek-builder-test"
-    limits = captured["usage_limits"]
-    assert isinstance(limits, UsageLimits)
-    assert limits.request_limit == 7
-    assert limits.total_tokens_limit == 11_000
-    assert limits.output_tokens_limit == 2_000
+    assert captured["retries"] == 4
+    assert "usage_limits" not in captured
     assert len(services.skill_registry.list_metadata()) == 6
 
 

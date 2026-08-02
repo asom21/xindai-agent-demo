@@ -77,8 +77,7 @@
   text-decoration: none;
 }
 
-.run-trace-badge,
-.run-trace-check {
+.run-trace-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -89,17 +88,13 @@
 }
 
 .run-trace-badge { min-height: 30px; padding: 5px 10px; }
-.run-trace-check { min-height: 25px; padding: 4px 8px; }
 .run-trace-badge--pending,
 .run-trace-badge--running { background: #fff1d8; color: #744400; }
 .run-trace-badge--completed,
-.run-trace-badge--passed,
-.run-trace-check--passed { background: #e2f3e9; color: #08643f; }
-.run-trace-badge--failed,
-.run-trace-check--failed { background: #f9e6e9; color: #a8293a; }
+.run-trace-badge--responded { background: #e2f3e9; color: #08643f; }
+.run-trace-badge--failed { background: #f9e6e9; color: #a8293a; }
 .run-trace-badge--cancelled,
-.run-trace-badge--partial,
-.run-trace-check--skipped { background: #eaf0f5; color: #536174; }
+.run-trace-badge--skipped { background: #eaf0f5; color: #536174; }
 
 .run-trace-summary,
 .run-trace-timeline,

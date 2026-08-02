@@ -16,36 +16,40 @@ def test_settings_start_without_model_key(monkeypatch: MonkeyPatch) -> None:
     assert settings.deepseek_api_key is None
     assert settings.deepseek_model == "deepseek-v4-flash"
     assert str(settings.deepseek_base_url).rstrip("/") == "https://api.deepseek.com"
+    assert settings.sse_heartbeat_interval_ms == 5_000
+    assert settings.sse_stale_after_ms == 20_000
 
 
-def test_settings_parse_cors_and_limits(monkeypatch: MonkeyPatch) -> None:
+def test_settings_parse_cors_and_fetch_agent_retries(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("CORS_ORIGINS", '["http://localhost:5173"]')
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
-        run_request_limit=6,
-        run_total_token_limit=9000,
-        run_output_token_limit=2000,
+        fetch_agent_retries=4,
     )
 
     assert settings.cors_origins == ["http://localhost:5173"]
-    assert settings.run_request_limit == 6
-    assert settings.run_total_token_limit == 9000
-    assert settings.run_output_token_limit == 2000
+    assert settings.fetch_agent_retries == 4
+    assert {
+        "run_request_limit",
+        "run_total_token_limit",
+        "run_output_token_limit",
+        "fetch_message_max_chars",
+    }.isdisjoint(Settings.model_fields)
 
 
 def test_settings_accept_validation_aliases_in_direct_construction() -> None:
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         CORS_ORIGINS='["http://localhost:5173"]',  # pyright: ignore[reportCallIssue]
-        RUN_REQUEST_LIMIT=6,  # pyright: ignore[reportCallIssue]
-        RUN_TOTAL_TOKEN_LIMIT=9000,  # pyright: ignore[reportCallIssue]
-        RUN_OUTPUT_TOKEN_LIMIT=2000,  # pyright: ignore[reportCallIssue]
+        FETCH_AGENT_RETRIES=5,  # pyright: ignore[reportCallIssue]
+        SSE_HEARTBEAT_INTERVAL_MS=1_500,  # pyright: ignore[reportCallIssue]
+        SSE_STALE_AFTER_MS=9_000,  # pyright: ignore[reportCallIssue]
     )
 
     assert settings.cors_origins == ["http://localhost:5173"]
-    assert settings.run_request_limit == 6
-    assert settings.run_total_token_limit == 9000
-    assert settings.run_output_token_limit == 2000
+    assert settings.fetch_agent_retries == 5
+    assert settings.sse_heartbeat_interval_ms == 1_500
+    assert settings.sse_stale_after_ms == 9_000
 
 
 def test_settings_hide_model_key_from_repr() -> None:

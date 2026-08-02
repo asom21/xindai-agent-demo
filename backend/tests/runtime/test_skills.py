@@ -24,6 +24,24 @@ EXPECTED_SKILLS = {
     "other-material-handling",
 }
 
+ORIGINAL_BUSINESS_SKILL_BODY_HASHES = {
+    "balance-sheet-extraction": (
+        "39d10e1e3f1d66cf9d7c390a3e8e6c74809398580c84f9e525352d47a16d07e5"
+    ),
+    "cash-flow-statement-extraction": (
+        "8565fa946d4399c6203ad1b0431dc791f3fdaf19e0eb3e9b0037c2e23eb2f03a"
+    ),
+    "income-statement-extraction": (
+        "10f095ba88899d942a8b80848650c1fef8cae83a725db39375495461a1d58ca1"
+    ),
+    "account-statement-extraction": (
+        "dbe5915e64de413c99e569951cdf12b76e8eecb01154456c633717b1ea102d1c"
+    ),
+    "other-material-handling": (
+        "469e2eb798f80cf564a697d4ecf6cfb4129503ef08b2cdcb666d57bb8916c569"
+    ),
+}
+
 MATERIAL_TYPES = {
     "Valueadded_invoice",
     "Common_invoice",
@@ -285,12 +303,6 @@ TABLE_ROW_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-SEMANTIC_ROW_PATTERN = re.compile(
-    r"^\|\s*(\d{4})\s*\|\s*(.*?)\s*\|\s*`?([A-Za-z][A-Za-z0-9_]*)`?\s*\|"
-    r"\s*(.*?)\s*\|\s*([a-z_]+)\s*\|\s*([a-z_]+)\s*\|\s*(-?1)\s*\|",
-    re.MULTILINE,
-)
-
 ALLOWED_SECTIONS = {
     "current_assets",
     "noncurrent_assets",
@@ -325,45 +337,23 @@ def _frontmatter(content: str) -> dict[str, object]:
     return parsed
 
 
+def _skill_body(content: str) -> str:
+    assert content.startswith("---\n")
+    return content.split("---", maxsplit=2)[2].strip()
+
+
+def test_business_skill_bodies_match_the_approved_originals(skill_root: Path) -> None:
+    for skill_id, expected_hash in ORIGINAL_BUSINESS_SKILL_BODY_HASHES.items():
+        body = _skill_body(_read_skill(skill_root, skill_id))
+        assert sha256(body.encode("utf-8")).hexdigest() == expected_hash
+
+
 def _financial_rows(content: str) -> tuple[tuple[str, str, str, str], ...]:
     rows = TABLE_ROW_PATTERN.findall(content)
     return tuple(
         (row_no, label.strip(), field_id, synonyms.strip())
         for row_no, label, field_id, synonyms in rows
     )
-
-
-def _semantic_rows(content: str) -> dict[str, tuple[str, str, int]]:
-    rows = SEMANTIC_ROW_PATTERN.findall(content)
-    return {
-        row_no: (section, calculation_role, int(sign))
-        for row_no, _, _, _, section, calculation_role, sign in rows
-    }
-
-
-def _assert_roles(
-    rows: dict[str, tuple[str, str, int]],
-    *,
-    headers: set[str],
-    subtotals: set[str],
-    totals: set[str],
-    memos: set[str],
-) -> None:
-    expected_roles = {
-        row_no: (
-            "header"
-            if row_no in headers
-            else "subtotal"
-            if row_no in subtotals
-            else "total"
-            if row_no in totals
-            else "memo"
-            if row_no in memos
-            else "component"
-        )
-        for row_no in rows
-    }
-    assert {row_no: role for row_no, (_, role, _) in rows.items()} == expected_roles
 
 
 def test_harness_scans_all_standard_skills(skill_root: Path) -> None:
@@ -484,6 +474,27 @@ def test_document_type_routing_preserves_intent_contract(skill_root: Path) -> No
     assert "未定义类型" in content
 
 
+def test_document_type_routing_defines_route_and_respond_decisions(
+    skill_root: Path,
+) -> None:
+    content = _read_skill(skill_root, "document-type-routing")
+
+    for required_text in (
+        "FetchDecision",
+        "RouteDecision",
+        "RespondDecision",
+        "DirectAnswerResult",
+        "普通对话",
+        "缺少材料",
+        "分析",
+        "报告",
+        "Python Router",
+    ):
+        assert required_text in content
+    assert "decision=route" in content
+    assert "decision=respond" in content
+
+
 def test_document_type_routing_preserves_ticket_classification_evidence(skill_root: Path) -> None:
     content = _read_skill(skill_root, "document-type-routing")
 
@@ -532,182 +543,41 @@ def test_financial_skills_preserve_all_fixed_rows_and_synonyms(
 
 
 @pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
-def test_financial_semantic_columns_use_amount_field_enums(
-    skill_root: Path, skill_id: str
-) -> None:
-    rows = _semantic_rows(_read_skill(skill_root, skill_id))
-
-    assert set(rows) == {row_no for row_no, _, _ in FINANCIAL_ROW_CONTRACTS[skill_id]}
-    assert {section for section, _, _ in rows.values()} <= ALLOWED_SECTIONS
-    assert {role for _, role, _ in rows.values()} <= ALLOWED_CALCULATION_ROLES
-    assert {sign for _, _, sign in rows.values()} <= {-1, 1}
-
-
-def test_balance_sheet_semantic_mapping_matches_amount_field(skill_root: Path) -> None:
-    content = _read_skill(skill_root, "balance-sheet-extraction")
-    rows = _semantic_rows(content)
-    expected_sections = {
-        **{f"{row_no:04d}": "current_assets" for row_no in range(1, 18)},
-        **{f"{row_no:04d}": "noncurrent_assets" for row_no in range(18, 38)},
-        "0038": "balance_sheet_reconciliation",
-        **{f"{row_no:04d}": "current_liabilities" for row_no in range(39, 53)},
-        **{f"{row_no:04d}": "noncurrent_liabilities" for row_no in range(53, 63)},
-        "0063": "balance_sheet_reconciliation",
-        **{f"{row_no:04d}": "equity" for row_no in range(64, 72)},
-        "0072": "balance_sheet_reconciliation",
-        "0073": "other",
-    }
-
-    assert {row_no: section for row_no, (section, _, _) in rows.items()} == expected_sections
-    _assert_roles(
-        rows,
-        headers={"0001", "0018", "0039", "0053", "0064"},
-        subtotals={"0017", "0037", "0052", "0056", "0062", "0071"},
-        totals={"0038", "0063", "0072"},
-        memos={"0073"},
-    )
-    assert {row_no for row_no, (_, _, sign) in rows.items() if sign == -1} == {
-        "0011",
-        "0025",
-        "0067",
-    }
-    assert rows["0012"][1] == "component"
-    assert rows["0026"][1] == "component"
-    assert rows["0056"][1] == "subtotal"
-    assert "优先净额" in content and "不能与原值和减值准备重复" in content
-    assert "不与 0054、0055" in content and "重复" in content
-
-
-def test_cash_flow_semantic_mapping_matches_amount_field(skill_root: Path) -> None:
-    content = _read_skill(skill_root, "cash-flow-statement-extraction")
-    rows = _semantic_rows(content)
-    expected_sections = {
-        **{f"{row_no:04d}": "operating_cash_flow" for row_no in range(1, 12)},
-        **{f"{row_no:04d}": "investing_cash_flow" for row_no in range(12, 25)},
-        **{f"{row_no:04d}": "financing_cash_flow" for row_no in range(25, 35)},
-        **{f"{row_no:04d}": "cash_reconciliation" for row_no in range(35, 37)},
-    }
-
-    assert {row_no: section for row_no, (section, _, _) in rows.items()} == expected_sections
-    _assert_roles(
-        rows,
-        headers={"0001", "0012", "0025"},
-        subtotals={"0005", "0010", "0018", "0023", "0029", "0033"},
-        totals={"0011", "0024", "0034", "0036"},
-        memos=set(),
-    )
-    assert {row_no for row_no, (_, _, sign) in rows.items() if sign == -1} == {
-        "0010",
-        "0023",
-        "0033",
-    }
-    assert "流出明细" in content and "小计内正向相加" in content
-    assert "流出小计" in content and "-1" in content and "净额公式" in content
-    assert "value 保留原表数值符号" in content and "不能重复取反" in content
-
-
-def test_income_statement_semantic_mapping_matches_amount_field(skill_root: Path) -> None:
-    content = _read_skill(skill_root, "income-statement-extraction")
-    rows = _semantic_rows(content)
-
-    assert {section for section, _, _ in rows.values()} == {"income_statement"}
-    _assert_roles(
-        rows,
-        headers={"0022"},
-        subtotals={"0004"},
-        totals={"0015", "0019", "0021"},
-        memos={"0008", "0009", "0010", "0014", "0018", "0023", "0024"},
-    )
-    assert {row_no for row_no, (_, _, sign) in rows.items() if sign == -1} == {
-        "0002",
-        "0003",
-        "0005",
-        "0006",
-        "0007",
-        "0011",
-        "0017",
-        "0020",
-    }
-    assert "sign 是公式角色" in content
-    assert "value 保留原表符号" in content
-    assert "负收益" in content and "不能重复反转" in content
-
-
-@pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
-def test_financial_skills_normalize_amounts_to_yuan(skill_root: Path, skill_id: str) -> None:
-    content = _read_skill(skill_root, skill_id)
-
-    assert "value" in content and "统一换算为元" in content
-    assert "report_info" in content and "amount_unit" in content and "原始" in content
-    assert "不得四舍五入" in content and "经济含义" in content
-    assert "0.10 元" in content and "始终按元" in content
-
-
-def test_income_statement_keeps_per_share_units_unscaled(skill_root: Path) -> None:
-    content = _read_skill(skill_root, "income-statement-extraction")
-
-    assert "0023" in content and "0024" in content
-    assert "元/股" in content
-    assert "万元/千元" in content
-    assert "不随" in content and "乘算" in content
-
-
-@pytest.mark.parametrize("skill_id", FINANCIAL_CONFIDENCE_CONTRACTS)
-def test_financial_skills_preserve_confidence_and_anomaly_contracts(
-    skill_root: Path, skill_id: str
-) -> None:
-    content = _read_skill(skill_root, skill_id)
-    score_basis, top_level_threshold = FINANCIAL_CONFIDENCE_CONTRACTS[skill_id]
-
-    assert "field confidence" in content and "0 到 100" in content and "整数" in content
-    assert "confidence_score" in content and "0 到 100" in content
-    assert "90-100" in content and "直接核验入库" in content
-    assert "70-89" in content and "数值标准化" in content
-    assert "50-69" in content and "人工复核" in content
-    assert "0-49" in content and "识别失败" in content
-    assert score_basis in content and "加权算术平均" in content
-    assert "整体低于 60" in content
-    assert top_level_threshold in content
-    assert "error_message" in content and "识别异常" in content
-    assert "validation" in content and "留空" in content and "Python" in content
-    assert "validation_warning" not in content
-    assert "0..1" not in content
-
-
-@pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
-def test_financial_skills_use_typed_multi_period_output_contract(
+def test_financial_skills_keep_the_original_json_result_shape(
     skill_root: Path, skill_id: str
 ) -> None:
     content = _read_skill(skill_root, skill_id)
 
     for required_text in (
-        "FinancialStatementResult",
-        "document_type",
-        "report_info",
-        "periods[].fields[]",
+        "status",
+        "data",
+        "report_base_info",
+        "year_data",
+        "financial_information",
         "confidence_score",
+        "verification_result",
         "error_message",
-        "field_id",
-        "label",
         "row_no",
-        "section",
-        "calculation_role",
-        "sign",
         "value",
         "confidence",
         "bbox",
-        "validation",
-        "Python",
-        "多年度",
     ):
         assert required_text in content
 
-    assert "金额" in content and "数值或 null" in content
-    assert "空白金额" in content and "null" in content
-    assert "标题" in content and "value=null" in content
-    assert "不虚构 0" in content
-    assert "report_year" in content and "真实列标题" in content
-    assert "不加一年" in content
+
+@pytest.mark.parametrize("skill_id", FINANCIAL_CONFIDENCE_CONTRACTS)
+def test_financial_skills_keep_original_confidence_thresholds(
+    skill_root: Path, skill_id: str
+) -> None:
+    content = _read_skill(skill_root, skill_id)
+    score_basis, _ = FINANCIAL_CONFIDENCE_CONTRACTS[skill_id]
+
+    assert "90-100" in content and "70-89" in content
+    assert "50-69" in content and "0-49" in content
+    assert score_basis in content and "加权算术平均" in content
+    assert "＜60" in content and "＜70" in content
+    assert "任意顶层" in content
+    assert "status=error" in content
 
 
 @pytest.mark.parametrize("skill_id", FINANCIAL_FORMULAS)
@@ -717,52 +587,24 @@ def test_financial_skills_preserve_full_hierarchical_validation(
     content = _read_skill(skill_root, skill_id)
 
     assert all(formula in content for formula in FINANCIAL_FORMULAS[skill_id])
-    assert "0.10 元" in content
-    assert "section" in content and "calculation_role" in content and "sign" in content
-    assert "新增科目" in content and "原顺序" in content
+    assert "0.1元" in content
+    assert "verification_result" in content
 
 
 def test_account_statement_contract_is_lossless_and_non_analytical(skill_root: Path) -> None:
     content = _read_skill(skill_root, "account-statement-extraction")
 
-    assert all(
-        statement_type in content
-        for statement_type in ("Bank_Statement", "Alipay_Statement", "WeChatPay_Statement")
-    )
-    assert "三种流水共用" in content
-    assert "结构化 OCR/文档 block" in content
     assert "para_blocks" in content and "discarded_blocks" in content
-    assert "AccountStatementResult" in content
-    assert "metadata[]" in content
-    assert "columns[]" in content
-    assert "transactions[].cells[]" in content
-    assert "confidence" in content and "bbox" in content
-    assert "全量逐行" in content
-    assert "原始列顺序" in content
-    assert "禁止统计分析" in content
-    assert "不做汇总" in content and "不做余额计算" in content
+    assert "置信度" in content and "bbox" in content
+    assert "模块一：单据基础信息" in content
+    assert "模块二：完整交易明细表格" in content
+    assert "Markdown" in content
+    assert "必须100%完整识别" in content
+    assert "禁止所有收支金额计算" in content
+    assert "禁止数据分析" in content and "禁止资金汇总" in content
 
 
 def test_other_material_contract_is_not_a_fallback_for_unsupported_types(skill_root: Path) -> None:
     content = _read_skill(skill_root, "other-material-handling")
 
-    assert "Run1" in content and "other" in content
-    assert "OtherMaterialResult" in content
-    assert all(tag in content for tag in OTHER_TAGS)
-    assert "summary" in content and "sections" in content
-    assert "发票" in content and "证照" in content and "票据" in content
-    assert "不得降级" in content
-
-
-@pytest.mark.parametrize("skill_id", EXPECTED_SKILLS)
-def test_skills_do_not_contain_pseudo_json_pathologies(skill_root: Path, skill_id: str) -> None:
-    content = _read_skill(skill_root, skill_id)
-
-    assert "|| null" not in content
-    assert not re.search(r'["\']?confidence["\']?\s*:\s*0-100', content)
-    assert not re.search(r"`?confidence`?\s*=\s*0-100", content)
-    assert not re.search(r"^\s*//", content, flags=re.MULTILINE)
-    assert not re.search(r",\s*//", content)
-    assert not re.search(r"[}\]]，", content)
-    assert not re.search(r"^\s*(?:\.{3}|…+)\s*$", content, flags=re.MULTILINE)
-    assert "压缩成一行" not in content
+    assert content.rstrip().endswith("返回其他材料，无法识别")

@@ -3,46 +3,40 @@ import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from decimal import Decimal
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
-    AmountField,
+    DirectAnswerReason,
+    DirectAnswerResult,
+    FetchDecision,
     FetchRunRequest,
-    FinancialStatementResult,
     IntentResult,
     MaterialType,
-    OtherMaterialResult,
+    ModelDirectAnswerResult,
     OtherTag,
-    StatementPeriod,
+    RespondDecision,
+    RouteDecision,
     ThinkingLevel,
-    ValidationCheck,
-    ValidationSummary,
 )
-from app.agents.fetch.router import FetchRoute, FetchRouteTable, ValidatorId
-from app.agents.fetch.runner import (
-    DEFAULT_FETCH_VALIDATORS,
-    FetchAgentRunner,
-)
+from app.agents.fetch.router import FetchRoute, FetchRouteTable
+from app.agents.fetch.runner import FetchAgentRunner
 from app.core.errors import (
     AppError,
     ClientDisconnectedError,
     ExtractionRunFailedError,
     IntentRunFailedError,
     InternalError,
-    InvalidDocumentPayloadError,
     ModelNotConfiguredError,
     RunNotFoundError,
-    UnsupportedMaterialTypeError,
-    UsageLimitExceededError,
 )
+from app.core.errors import TestCaseNotFoundError as _TestCaseNotFoundError
 from app.observability.tracing import TraceHandle, TraceManager
 from app.runtime.events import (
     PublicEventData,
@@ -65,24 +59,14 @@ from app.stores.memory import (
 ExternalEmitter = Callable[[RunEvent], Awaitable[None] | None]
 
 
-def _amount_field(
-    field_id: str,
-    value: str,
-    *,
-    section: str,
-    calculation_role: str,
-) -> AmountField:
-    return AmountField.model_validate(
-        {
-            "field_id": field_id,
-            "label": field_id,
-            "row_no": "1000",
-            "section": section,
-            "calculation_role": calculation_role,
-            "value": Decimal(value),
-            "confidence": 95,
-        }
-    )
+def _balance_sheet_result() -> dict[str, Any]:
+    return {
+        "status": "success",
+        "data": {
+            "report_name": "资产负债表",
+            "year_data": [{"report_year": "2025", "Total_Assets": 100.0}],
+        },
+    }
 
 
 @pytest.fixture
@@ -104,71 +88,35 @@ def invoice_intent() -> IntentResult:
 
 
 @pytest.fixture
-def unbalanced_result() -> FinancialStatementResult:
-    return FinancialStatementResult(
-        result_kind="financial_statement",
-        document_type=MaterialType.BALANCE_SHEET,
-        report_info=[],
-        periods=[
-            StatementPeriod(
-                report_year="2025",
-                fields=[
-                    _amount_field(
-                        "Total_Assets",
-                        "100",
-                        section="balance_sheet_reconciliation",
-                        calculation_role="total",
-                    ),
-                    _amount_field(
-                        "Total_Liabilities",
-                        "50",
-                        section="balance_sheet_reconciliation",
-                        calculation_role="total",
-                    ),
-                    _amount_field(
-                        "Total_Equity",
-                        "40",
-                        section="equity",
-                        calculation_role="subtotal",
-                    ),
-                    _amount_field(
-                        "Total_Liability_Equity",
-                        "90",
-                        section="balance_sheet_reconciliation",
-                        calculation_role="total",
-                    ),
-                ],
-            )
-        ],
-        confidence_score=92,
-    )
+def unbalanced_result() -> dict[str, Any]:
+    return _balance_sheet_result()
 
 
 @pytest.fixture
 def sample_request() -> FetchRunRequest:
     return FetchRunRequest(
         message="请提取这份材料",
-        document_payload={"标题": "资产负债表", "页码": 1},
-        thinking_level=ThinkingLevel.MEDIUM,
+        document_text='{"标题":"资产负债表","页码":1}',
+        thinking_level=ThinkingLevel.LOW,
     )
 
 
 class FakeRuntime:
     def __init__(
         self,
-        intent_output: IntentResult,
-        extraction_output: FinancialStatementResult,
+        intent_output: FetchDecision,
+        extraction_output: dict[str, Any] | str,
     ) -> None:
         self.intent_output = intent_output
-        self.extraction_output: FinancialStatementResult | OtherMaterialResult = (
-            extraction_output
-        )
+        self.extraction_output = extraction_output
         self.intent_error: BaseException | None = None
         self.extraction_error: BaseException | None = None
+        self.intent_usage = RunUsage(requests=2, input_tokens=10, output_tokens=5)
+        self.extraction_usage = RunUsage(requests=2, input_tokens=20, output_tokens=10)
         self.calls: list[tuple[str, str, str]] = []
         self.prompts: list[str] = []
         self.usage_objects: list[RunUsage] = []
-        self.limit_objects: list[UsageLimits] = []
+        self.emit_output_preview = False
 
     async def run_intent(
         self,
@@ -176,18 +124,16 @@ class FakeRuntime:
         prompt: str,
         thinking_level: ThinkingLevel,
         usage: RunUsage,
-        usage_limits: UsageLimits,
         emit: Callable[[RunEvent], Awaitable[None]],
         run_id: UUID | None = None,
-    ) -> RuntimeRunResult[IntentResult]:
+    ) -> RuntimeRunResult[FetchDecision]:
         assert run_id is not None
         self.calls.append(("intent", "document-type-routing", thinking_level.value))
         self.prompts.append(prompt)
         self.usage_objects.append(usage)
-        self.limit_objects.append(usage_limits)
         if self.intent_error is not None:
             raise self.intent_error
-        delta = RunUsage(requests=2, input_tokens=10, output_tokens=5)
+        delta = self.intent_usage
         usage.incr(delta)
         await emit(
             RunEvent(
@@ -213,7 +159,6 @@ class FakeRuntime:
         prompt: str,
         thinking_level: ThinkingLevel,
         usage: RunUsage,
-        usage_limits: UsageLimits,
         emit: Callable[[RunEvent], Awaitable[None]],
         run_id: UUID | None = None,
     ) -> BusinessRuntimeRunResult:
@@ -221,10 +166,9 @@ class FakeRuntime:
         self.calls.append(("extraction", route.skill_id, thinking_level.value))
         self.prompts.append(prompt)
         self.usage_objects.append(usage)
-        self.limit_objects.append(usage_limits)
         if self.extraction_error is not None:
             raise self.extraction_error
-        delta = RunUsage(requests=2, input_tokens=20, output_tokens=10)
+        delta = self.extraction_usage
         usage.incr(delta)
         await emit(
             RunEvent(
@@ -236,15 +180,31 @@ class FakeRuntime:
                 data=PublicEventData(capability_id=route.skill_id),
             )
         )
-        if isinstance(self.extraction_output, FinancialStatementResult):
+        if self.emit_output_preview:
+            await emit(
+                RunEvent(
+                    run_id=run_id,
+                    event_type="output.snapshot",
+                    stage="extraction",
+                    status="running",
+                    message="正在生成 JSON",
+                    data=PublicEventData(
+                        result_format="json",
+                        partial=True,
+                        result={"status": "partial"},
+                    ),
+                )
+            )
+        output = self.extraction_output
+        if isinstance(output, str):
             return RuntimeRunResult(
-                output=self.extraction_output,
+                output=output,
                 usage_delta=UsageSnapshot.from_usage(delta),
                 loaded_capabilities={route.skill_id},
                 model_request_count=2,
             )
         return RuntimeRunResult(
-            output=self.extraction_output,
+            output=output,
             usage_delta=UsageSnapshot.from_usage(delta),
             loaded_capabilities={route.skill_id},
             model_request_count=2,
@@ -282,9 +242,9 @@ class FakeTraceManager:
 @pytest.fixture
 def fake_runtime(
     balance_intent: IntentResult,
-    unbalanced_result: FinancialStatementResult,
+    unbalanced_result: dict[str, Any],
 ) -> FakeRuntime:
-    return FakeRuntime(balance_intent, unbalanced_result)
+    return FakeRuntime(RouteDecision(intent=balance_intent), unbalanced_result)
 
 
 @pytest.fixture
@@ -324,12 +284,10 @@ def fetch_runner(
     return FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=run_store,
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8, total_tokens_limit=1_000),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
 
@@ -357,13 +315,123 @@ async def test_success_runs_intent_then_one_business_skill(
     result = await fetch_runner.run(sample_request, emit=AsyncMock())
 
     assert fake_runtime.calls == [
-        ("intent", "document-type-routing", "medium"),
-        ("extraction", "balance-sheet-extraction", "medium"),
+        ("intent", "document-type-routing", "low"),
+        ("extraction", "balance-sheet-extraction", "low"),
     ]
-    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert result == _balance_sheet_result()
 
 
-async def test_unsupported_type_never_calls_second_run(
+async def test_direct_answer_completes_after_one_run(
+    fetch_runner: FetchAgentRunner,
+    fake_runtime: FakeRuntime,
+    sample_request: FetchRunRequest,
+    run_store: InMemoryRunStore,
+    emitted_events: list[RunEvent],
+) -> None:
+    fake_runtime.intent_output = RespondDecision(
+        response=ModelDirectAnswerResult(
+            reason=DirectAnswerReason.CHAT,
+            answer="我可以识别材料并提取结构化数据。",
+        )
+    )
+
+    result = await fetch_runner.run(sample_request, emit=emitted_events.append)
+
+    assert isinstance(result, DirectAnswerResult)
+    assert result.result_type == "direct_answer"
+    assert result.reason is DirectAnswerReason.CHAT
+    assert [call[0] for call in fake_runtime.calls] == ["intent"]
+    record = await _stored_record(run_store, emitted_events)
+    assert record.status == "completed"
+    assert record.extraction_stage is None
+    completed = record.events[-1]
+    assert completed.event_type == "run.completed"
+    assert completed.data is not None
+    assert completed.data.run_count == 1
+    assert completed.data.model_request_count == record.usage.requests == 2
+    assert isinstance(completed.data.result, DirectAnswerResult)
+    assert completed.data.result.model_dump() == result.model_dump()
+    assert completed.data.result_format == "text"
+    direct_event = next(
+        event for event in record.events if event.event_type == "direct_answer.completed"
+    )
+    assert direct_event.data is None or direct_event.data.result is None
+
+
+@pytest.mark.parametrize("document_text", [None, "", " \t\r\n"])
+async def test_blank_document_route_decision_is_forced_to_missing_document_answer(
+    fetch_runner: FetchAgentRunner,
+    fake_runtime: FakeRuntime,
+    balance_intent: IntentResult,
+    sample_request: FetchRunRequest,
+    run_store: InMemoryRunStore,
+    emitted_events: list[RunEvent],
+    document_text: str | None,
+) -> None:
+    fake_runtime.intent_output = RouteDecision(intent=balance_intent)
+    request = sample_request.model_copy(update={"document_text": document_text})
+
+    result = await fetch_runner.run(request, emit=emitted_events.append)
+
+    assert isinstance(result, DirectAnswerResult)
+    assert result.reason is DirectAnswerReason.MISSING_DOCUMENT
+    assert [call[0] for call in fake_runtime.calls] == ["intent"]
+    record = await _stored_record(run_store, emitted_events)
+    assert record.intent is None
+    assert record.selected_skill_id is None
+    assert record.extraction_stage is None
+    assert all(
+        event.event_type not in {"intent.completed", "skill.selected"}
+        for event in record.events
+    )
+    assert any(
+        event.event_type == "direct_answer.completed" for event in record.events
+    )
+    completed = record.events[-1]
+    assert completed.event_type == "run.completed"
+    assert completed.usage_delta == record.usage
+    assert completed.data is not None
+    assert completed.data.run_count == 1
+    assert completed.data.model_request_count == record.usage.requests == 2
+    assert completed.data.result == result
+
+
+async def test_runner_rejects_model_unsupported_material_response(
+    fetch_runner: FetchAgentRunner,
+    fake_runtime: FakeRuntime,
+    sample_request: FetchRunRequest,
+    run_store: InMemoryRunStore,
+    emitted_events: list[RunEvent],
+) -> None:
+    fake_runtime.intent_output = RespondDecision.model_construct(
+        response=DirectAnswerResult(
+            reason=DirectAnswerReason.UNSUPPORTED_MATERIAL,
+            answer="模型越权回复",
+        )
+    )
+
+    with pytest.raises(IntentRunFailedError):
+        await fetch_runner.run(sample_request, emit=emitted_events.append)
+
+    assert [call[0] for call in fake_runtime.calls] == ["intent"]
+    record = await _stored_record(run_store, emitted_events)
+    assert record.status == "failed"
+    assert record.intent is None
+    assert record.selected_skill_id is None
+    assert all(
+        event.event_type != "direct_answer.completed" for event in record.events
+    )
+    failed = record.events[-1]
+    assert failed.event_type == "run.failed"
+    assert failed.error is not None
+    assert failed.error.code == "intent_run_failed"
+    assert failed.usage_delta == record.usage
+    assert failed.data is not None
+    assert failed.data.run_count == 1
+    assert failed.data.model_request_count == record.usage.requests == 2
+
+
+async def test_unsupported_type_returns_direct_answer_without_second_run(
     fetch_runner: FetchAgentRunner,
     fake_runtime: FakeRuntime,
     invoice_intent: IntentResult,
@@ -371,37 +439,38 @@ async def test_unsupported_type_never_calls_second_run(
     run_store: InMemoryRunStore,
     emitted_events: list[RunEvent],
 ) -> None:
-    fake_runtime.intent_output = invoice_intent
+    fake_runtime.intent_output = RouteDecision(intent=invoice_intent)
 
-    with pytest.raises(UnsupportedMaterialTypeError) as error_info:
-        await fetch_runner.run(sample_request, emit=emitted_events.append)
+    result = await fetch_runner.run(sample_request, emit=emitted_events.append)
 
-    assert error_info.value.code == "unsupported_material_type"
+    assert isinstance(result, DirectAnswerResult)
+    assert result.reason is DirectAnswerReason.UNSUPPORTED_MATERIAL
+    assert result.detected_document_type is MaterialType.VALUE_ADDED_INVOICE
     assert [call[0] for call in fake_runtime.calls] == ["intent"]
     record = await _stored_record(run_store, emitted_events)
-    assert record.status == "failed"
-    assert record.error is not None
-    assert record.error.code == "unsupported_material_type"
-    assert record.events[-1].event_type == "run.failed"
+    assert record.status == "completed"
+    assert record.error is None
+    assert record.events[-1].event_type == "run.completed"
     assert record.events[-1].data is not None
-    assert record.events[-1].data.trace_available is True
+    assert record.events[-1].data.run_count == 1
+    assert record.events[-1].data.model_request_count == record.usage.requests == 2
+    direct_event = next(
+        event for event in record.events if event.event_type == "direct_answer.completed"
+    )
+    assert direct_event.data is None or direct_event.data.result is None
 
 
-async def test_financial_validation_warning_keeps_extracted_data(
+async def test_generic_json_output_is_returned_without_business_rewriting(
     fetch_runner: FetchAgentRunner,
     fake_runtime: FakeRuntime,
-    unbalanced_result: FinancialStatementResult,
+    unbalanced_result: dict[str, Any],
     sample_request: FetchRunRequest,
 ) -> None:
     fake_runtime.extraction_output = unbalanced_result
 
     result = await fetch_runner.run(sample_request, emit=AsyncMock())
 
-    assert result.status == "validation_warning"
-    assert isinstance(result, FinancialStatementResult)
-    assert result.periods[0].fields
-    assert result.validation is not None
-    assert result.validation.status == "failed"
+    assert result == unbalanced_result
 
 
 async def test_stage_messages_match_public_contract(
@@ -418,7 +487,6 @@ async def test_stage_messages_match_public_contract(
         "正在加载 balance-sheet-extraction",
         "已加载 balance-sheet-extraction",
         "正在执行结构化提取",
-        "正在校验输出",
         "处理完成",
     ]
     started = emitted_events[0]
@@ -426,9 +494,16 @@ async def test_stage_messages_match_public_contract(
     assert started.event_type == "run.started"
     assert started.data is not None
     assert started.data.trace_available is True
+    assert started.data.run_count is None
+    selected = next(
+        event for event in emitted_events if event.event_type == "skill.selected"
+    )
+    assert selected.data is not None
+    assert selected.data.run_count is None
     assert completed.event_type == "run.completed"
     assert completed.data is not None
     assert completed.data.trace_available is True
+    assert completed.data.result_format == "json"
 
 
 async def test_shared_usage_and_stage_deltas_equal_record_total(
@@ -441,7 +516,6 @@ async def test_shared_usage_and_stage_deltas_equal_record_total(
     await fetch_runner.run(sample_request, emit=emitted_events.append)
 
     assert fake_runtime.usage_objects[0] is fake_runtime.usage_objects[1]
-    assert fake_runtime.limit_objects[0] is fake_runtime.limit_objects[1]
     record = await _stored_record(run_store, emitted_events)
     assert record.usage == UsageSnapshot(
         requests=4,
@@ -461,7 +535,7 @@ async def test_shared_usage_and_stage_deltas_equal_record_total(
     assert completed.data.run_count == 2
 
 
-async def test_each_request_gets_fresh_usage_and_limits(
+async def test_each_request_gets_fresh_usage_tracker(
     fetch_runner: FetchAgentRunner,
     fake_runtime: FakeRuntime,
     sample_request: FetchRunRequest,
@@ -472,9 +546,33 @@ async def test_each_request_gets_fresh_usage_and_limits(
     assert fake_runtime.usage_objects[0] is fake_runtime.usage_objects[1]
     assert fake_runtime.usage_objects[2] is fake_runtime.usage_objects[3]
     assert fake_runtime.usage_objects[0] is not fake_runtime.usage_objects[2]
-    assert fake_runtime.limit_objects[0] is fake_runtime.limit_objects[1]
-    assert fake_runtime.limit_objects[2] is fake_runtime.limit_objects[3]
-    assert fake_runtime.limit_objects[0] is not fake_runtime.limit_objects[2]
+
+
+async def test_usage_above_old_token_threshold_is_observed_without_rejection(
+    fetch_runner: FetchAgentRunner,
+    fake_runtime: FakeRuntime,
+    sample_request: FetchRunRequest,
+    emitted_events: list[RunEvent],
+) -> None:
+    fake_runtime.intent_usage = RunUsage(
+        requests=2,
+        input_tokens=40_000,
+        output_tokens=20_000,
+    )
+    fake_runtime.extraction_usage = RunUsage(
+        requests=2,
+        input_tokens=40_000,
+        output_tokens=20_000,
+    )
+
+    result = await fetch_runner.run(sample_request, emit=emitted_events.append)
+
+    assert result == _balance_sheet_result()
+    completed = emitted_events[-1]
+    assert completed.event_type == "run.completed"
+    assert completed.usage_delta is not None
+    assert completed.usage_delta.total_tokens == 120_000
+    assert completed.usage_delta.output_tokens == 40_000
 
 
 async def test_effective_thinking_comes_from_resolver(
@@ -489,8 +587,8 @@ async def test_effective_thinking_comes_from_resolver(
     await fetch_runner.run(sample_request, emit=emitted_events.append)
 
     record = await _stored_record(run_store, emitted_events)
-    assert thinking_resolver.calls == [ThinkingLevel.MEDIUM]
-    assert record.requested_thinking is ThinkingLevel.MEDIUM
+    assert thinking_resolver.calls == [ThinkingLevel.LOW]
+    assert record.requested_thinking is ThinkingLevel.LOW
     assert record.effective_thinking == "provider_default"
 
 
@@ -533,7 +631,7 @@ async def test_invalid_trace_url_is_ignored_without_failing_business_run(
         result = await fetch_runner.run(sample_request, emit=emitted_events.append)
 
     record = await _stored_record(run_store, emitted_events)
-    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert result == _balance_sheet_result()
     assert record.status == "completed"
     assert record.logfire_url is None
     assert "ValidationError" in caplog.text
@@ -554,8 +652,8 @@ async def test_completed_business_result_excludes_platform_metadata(
     completed = record.events[-1]
     assert completed.data is not None
     assert completed.data.result == business_result
-    assert completed.data.result is not None
-    result_payload = completed.data.result.model_dump(mode="json")
+    assert isinstance(completed.data.result, dict)
+    result_payload = completed.data.result
     forbidden = {
         "run_id",
         "conversation_id",
@@ -626,26 +724,13 @@ async def test_extraction_retry_exhaustion_is_safe(
     assert record.error is not None
     assert record.error.code == "extraction_run_failed"
     assert all(event.message != "正在校验输出" for event in record.events)
-
-
-async def test_usage_limit_exceeded_uses_stable_error(
-    fetch_runner: FetchAgentRunner,
-    fake_runtime: FakeRuntime,
-    sample_request: FetchRunRequest,
-    run_store: InMemoryRunStore,
-    emitted_events: list[RunEvent],
-) -> None:
-    fake_runtime.extraction_error = UsageLimitExceeded("SECRET usage detail")
-
-    with pytest.raises(UsageLimitExceededError) as error_info:
-        await fetch_runner.run(sample_request, emit=emitted_events.append)
-
-    assert error_info.value.code == "usage_limit_exceeded"
-    record = await _stored_record(run_store, emitted_events)
-    assert record.status == "failed"
-    assert record.error is not None
-    assert record.error.code == "usage_limit_exceeded"
-    assert "SECRET" not in record.events[-1].message
+    failed = record.events[-1]
+    assert failed.event_type == "run.failed"
+    assert failed.usage_delta == record.usage
+    assert failed.data is not None
+    assert failed.data.run_count == 2
+    assert failed.data.model_request_count == record.usage.requests == 2
+    assert failed.data.duration_ms == record.duration_ms
 
 
 async def test_cancelled_run_is_persisted_without_further_external_emit(
@@ -666,6 +751,10 @@ async def test_cancelled_run_is_persisted_without_further_external_emit(
     assert record.error.code == "client_disconnected"
     assert record.events[-1].event_type == "run.failed"
     assert record.events[-1].status == "cancelled"
+    assert record.events[-1].usage_delta == record.usage
+    assert record.events[-1].data is not None
+    assert record.events[-1].data.run_count == 2
+    assert record.events[-1].data.model_request_count == record.usage.requests == 2
     assert all(event.event_type != "run.failed" for event in emitted_events)
 
 
@@ -710,13 +799,30 @@ async def test_events_are_persisted_before_external_emit(
     assert seen_event_ids
 
 
+async def test_output_preview_is_streamed_without_persisting_high_frequency_event(
+    fetch_runner: FetchAgentRunner,
+    fake_runtime: FakeRuntime,
+    sample_request: FetchRunRequest,
+    run_store: InMemoryRunStore,
+    emitted_events: list[RunEvent],
+) -> None:
+    fake_runtime.emit_output_preview = True
+
+    await fetch_runner.run(sample_request, emit=emitted_events.append)
+
+    record = await _stored_record(run_store, emitted_events)
+    assert any(event.event_type == "output.snapshot" for event in emitted_events)
+    assert all(event.event_type != "output.snapshot" for event in record.events)
+    assert record.events[-1].event_type == "run.completed"
+
+
 async def test_prompt_contains_only_current_request_not_conversation_history(
     fetch_runner: FetchAgentRunner,
     fake_runtime: FakeRuntime,
     sample_request: FetchRunRequest,
 ) -> None:
     first_request = sample_request.model_copy(
-        update={"message": "上一轮中文消息", "document_payload": {"old_secret": "OLD-DOC"}}
+        update={"message": "上一轮中文消息", "document_text": "OLD-DOC"}
     )
     first_events: list[RunEvent] = []
     await fetch_runner.run(first_request, emit=first_events.append)
@@ -726,8 +832,8 @@ async def test_prompt_contains_only_current_request_not_conversation_history(
     second_request = FetchRunRequest(
         conversation_id=first_conversation_id,
         message="本轮中文消息",
-        document_payload={"new_document": ["本轮", 2]},
-        thinking_level=ThinkingLevel.MEDIUM,
+        document_text='{"new_document":["本轮",2]}',
+        thinking_level=ThinkingLevel.LOW,
     )
 
     await fetch_runner.run(second_request, emit=AsyncMock())
@@ -737,98 +843,52 @@ async def test_prompt_contains_only_current_request_not_conversation_history(
     assert "本轮中文消息" in second_run_prompts[0]
     assert "OLD-DOC" not in second_run_prompts[0]
     assert json.loads(second_run_prompts[0]) == {
-        "document_payload": {"new_document": ["本轮", 2]},
+        "document_text": '{"new_document":["本轮",2]}',
         "message": "本轮中文消息",
     }
 
 
-async def test_other_result_tags_are_pinned_to_intent_tags(
+@pytest.mark.parametrize(
+    ("document_type", "output", "expected_format"),
+    (
+        (
+            MaterialType.BANK_STATEMENT,
+            "## 模块一：单据基础信息\n\n| 字段 | 值 |\n| --- | --- |",
+            "markdown",
+        ),
+        (MaterialType.OTHER, "返回其他材料，无法识别", "text"),
+    ),
+)
+async def test_text_skill_output_is_returned_without_rewriting(
+    document_type: MaterialType,
+    output: str,
+    expected_format: str,
     fetch_runner: FetchAgentRunner,
     fake_runtime: FakeRuntime,
     sample_request: FetchRunRequest,
+    emitted_events: list[RunEvent],
 ) -> None:
     intent = IntentResult(
-        document_type=MaterialType.OTHER,
-        tags=[OtherTag.FINANCIAL_INFORMATION],
-        confidence=0.8,
-        reason_summary="其他材料",
-    )
-    extracted = OtherMaterialResult(
-        result_kind="other_material",
-        tags=[OtherTag.OPERATIONS_AND_PRODUCTS],
-        summary="摘要",
-        sections=[],
-        error_message="保留模型提示",
-    )
-    fake_runtime.intent_output = intent
-    fake_runtime.extraction_output = extracted
-
-    result = await fetch_runner.run(sample_request, emit=AsyncMock())
-
-    assert isinstance(result, OtherMaterialResult)
-    assert extracted.tags == [OtherTag.OPERATIONS_AND_PRODUCTS]
-    assert result.tags == [OtherTag.FINANCIAL_INFORMATION]
-    assert result.status == "validation_warning"
-    assert result.error_message == (
-        '保留模型提示；原始 tags（模型提取）：["经营与产品信息"]；'
-        '已规范化为 Run 1 tags：["财务信息"]'
-    )
-    assert result.validation is not None
-    tags_check = next(
-        check
-        for check in result.validation.checks
-        if check.name == "other.original_tags_match_run_one"
-    )
-    assert tags_check.status == "failed"
-
-    validated_again = DEFAULT_FETCH_VALIDATORS[ValidatorId.OTHER_MATERIAL](result, intent)
-
-    assert validated_again == result
-
-
-def test_other_result_with_matching_tags_is_pure_and_idempotent() -> None:
-    intent = IntentResult(
-        document_type=MaterialType.OTHER,
-        tags=[OtherTag.FINANCIAL_INFORMATION],
-        confidence=0.8,
-        reason_summary="其他材料",
-    )
-    extracted = OtherMaterialResult(
-        result_kind="other_material",
-        status="validation_warning",
-        tags=[OtherTag.FINANCIAL_INFORMATION],
-        summary="摘要",
-        sections=[],
-        validation=ValidationSummary(
-            status="failed",
-            checks=[
-                ValidationCheck(
-                    name="other.original_tags_match_run_one",
-                    status="failed",
-                )
-            ],
+        document_type=document_type,
+        tags=(
+            [OtherTag.FINANCIAL_INFORMATION]
+            if document_type is MaterialType.OTHER
+            else []
         ),
+        confidence=0.8,
+        reason_summary="文本材料",
     )
-    original_dump = extracted.model_dump()
+    fake_runtime.intent_output = RouteDecision(intent=intent)
+    fake_runtime.extraction_output = output
 
-    validated = DEFAULT_FETCH_VALIDATORS[ValidatorId.OTHER_MATERIAL](extracted, intent)
-    validated_again = DEFAULT_FETCH_VALIDATORS[ValidatorId.OTHER_MATERIAL](validated, intent)
+    result = await fetch_runner.run(sample_request, emit=emitted_events.append)
 
-    assert isinstance(validated, OtherMaterialResult)
-    assert isinstance(validated_again, OtherMaterialResult)
-    assert extracted.model_dump() == original_dump
-    assert validated.tags == intent.tags
-    assert validated.status == "success"
-    assert validated.error_message is None
-    assert validated.validation is not None
-    tags_check = next(
-        check
-        for check in validated.validation.checks
-        if check.name == "other.original_tags_match_run_one"
-    )
-    assert tags_check.status == "passed"
-    assert validated_again == validated
-
+    assert result == output
+    assert all(event.stage != "validation" for event in emitted_events)
+    completed = emitted_events[-1]
+    assert completed.data is not None
+    assert completed.data.result == output
+    assert completed.data.result_format == expected_format
 
 class FailCompletedEventOnceStore(InMemoryRunStore):
     def __init__(self) -> None:
@@ -842,6 +902,13 @@ class FailCompletedEventOnceStore(InMemoryRunStore):
             if not self.failed:
                 self.failed = True
                 raise OSError("SECRET store path")
+        await super().append_event(run_id, event)
+
+
+class AlwaysFailStartedEventStore(InMemoryRunStore):
+    async def append_event(self, run_id: UUID, event: RunEvent) -> None:
+        if event.event_type == "run.started":
+            raise OSError("SECRET started event persistence")
         await super().append_event(run_id, event)
 
 
@@ -1154,19 +1221,17 @@ async def test_completed_append_precommit_failure_retries_once(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
 
     result = await runner.run(sample_request, emit=emitted.append)
 
-    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert result == _balance_sheet_result()
     assert run_store.completed_append_attempts == 2
     run_id = emitted[0].run_id
     record = await run_store.get(run_id)
@@ -1191,19 +1256,17 @@ async def test_completed_append_postcommit_failure_is_reconciled(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
 
     result = await runner.run(sample_request, emit=emitted.append)
 
-    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert result == _balance_sheet_result()
     assert run_store.completed_append_attempts == 1
     record = await run_store.get(emitted[0].run_id)
     assert record is not None
@@ -1228,12 +1291,10 @@ async def test_completed_append_postcommit_cancellation_keeps_single_completed_t
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1266,12 +1327,10 @@ async def test_completed_append_unknown_reconciliation_does_not_retry_or_flip_te
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1310,12 +1369,10 @@ async def test_completed_append_cancelled_unknown_reconciliation_preserves_compl
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1353,12 +1410,10 @@ async def test_completed_append_permanent_failure_becomes_single_internal_failur
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1392,12 +1447,10 @@ async def test_completed_update_failure_does_not_append_second_terminal(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1406,7 +1459,7 @@ async def test_completed_update_failure_does_not_append_second_terminal(
 
     record = await run_store.get(emitted[0].run_id)
     assert record is not None
-    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert result == _balance_sheet_result()
     assert record.status == "completed"
     terminal_events = [
         event for event in record.events if event.event_type in {"run.completed", "run.failed"}
@@ -1427,19 +1480,17 @@ async def test_completed_update_postcommit_failure_is_reconciled_before_retry(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
 
     result = await runner.run(sample_request, emit=emitted.append)
 
-    assert result.document_type is MaterialType.BALANCE_SHEET
+    assert result == _balance_sheet_result()
     assert run_store.terminal_update_attempts == 1
     record = await run_store.get(emitted[0].run_id)
     assert record is not None
@@ -1462,12 +1513,10 @@ async def test_completed_update_postcommit_cancellation_completes_then_propagate
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1501,12 +1550,10 @@ async def test_completed_update_unknown_reconciliation_does_not_flip_terminal(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1544,12 +1591,10 @@ async def test_persistent_completed_update_failure_is_internal_and_not_emitted(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1584,12 +1629,10 @@ async def test_cancellation_during_failure_persistence_wins_and_is_recorded(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1619,12 +1662,10 @@ async def test_cancelled_terminal_update_cancellation_is_retried(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1661,12 +1702,10 @@ async def test_persistent_cancelled_store_failure_is_safe_and_never_completed(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1701,12 +1740,10 @@ async def test_failed_terminal_update_transient_failure_recovers_consistently(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1740,12 +1777,10 @@ async def test_failed_terminal_update_postcommit_failure_is_reconciled_before_re
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1779,12 +1814,10 @@ async def test_failed_terminal_update_postcommit_cancellation_preserves_business
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1820,12 +1853,10 @@ async def test_failed_terminal_update_unknown_reconciliation_preserves_failed_re
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1865,12 +1896,10 @@ async def test_failed_terminal_append_precommit_failure_recovers_consistently(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1890,6 +1919,36 @@ async def test_failed_terminal_append_precommit_failure_recovers_consistently(
     assert [event.event_type for event in emitted].count("run.failed") == 1
 
 
+async def test_started_event_persistence_failure_does_not_count_unstarted_run(
+    fake_runtime: FakeRuntime,
+    route_table: FetchRouteTable,
+    conversation_store: InMemoryConversationStore,
+    trace_manager: FakeTraceManager,
+    thinking_resolver: FakeThinkingResolver,
+    sample_request: FetchRunRequest,
+) -> None:
+    run_store = AlwaysFailStartedEventStore()
+    runner = FetchAgentRunner(
+        runtime=cast(PydanticFetchRuntime, fake_runtime),
+        route_table=route_table,
+        conversation_store=conversation_store,
+        run_store=run_store,
+        trace_manager=cast(TraceManager, trace_manager),
+        model_name="deepseek-test",
+        thinking_resolver=cast(ModelRuntime, thinking_resolver),
+    )
+    emitted: list[RunEvent] = []
+
+    with pytest.raises(InternalError):
+        await runner.run(sample_request, emit=emitted.append)
+
+    assert fake_runtime.calls == []
+    assert [event.event_type for event in emitted] == ["run.failed"]
+    terminal = emitted[0]
+    assert terminal.data is not None
+    assert terminal.data.run_count == 0
+
+
 async def test_failed_terminal_append_postcommit_failure_is_reconciled(
     fake_runtime: FakeRuntime,
     route_table: FetchRouteTable,
@@ -1903,12 +1962,10 @@ async def test_failed_terminal_append_postcommit_failure_is_reconciled(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1941,12 +1998,10 @@ async def test_failed_terminal_append_postcommit_cancellation_keeps_failed_termi
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -1982,12 +2037,10 @@ async def test_cancelled_terminal_update_transient_store_failure_recovers(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -2023,12 +2076,10 @@ async def test_cancelled_terminal_update_postcommit_failure_is_reconciled_before
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -2065,12 +2116,10 @@ async def test_cancelled_terminal_update_unknown_reconciliation_does_not_retry(
     runner = FetchAgentRunner(
         runtime=cast(PydanticFetchRuntime, fake_runtime),
         route_table=route_table,
-        validators=DEFAULT_FETCH_VALIDATORS,
         conversation_store=conversation_store,
         run_store=cast(RunStore, run_store),
         trace_manager=cast(TraceManager, trace_manager),
         model_name="deepseek-test",
-        usage_limits=UsageLimits(request_limit=8),
         thinking_resolver=cast(ModelRuntime, thinking_resolver),
     )
     emitted: list[RunEvent] = []
@@ -2118,6 +2167,8 @@ async def test_external_emit_failure_keeps_stable_internal_error(
     assert record.events[-1].event_type == "run.failed"
     assert record.events[-1].error is not None
     assert record.events[-1].error.code == "internal_error"
+    assert record.events[-1].data is not None
+    assert record.events[-1].data.run_count == 0
 
 
 async def test_runtime_callback_emit_failure_is_not_model_failure(
@@ -2230,13 +2281,11 @@ async def test_completed_emit_cancellation_preserves_completed_store_terminal(
     ("error", "code"),
     [
         (ModelNotConfiguredError(), "model_not_configured"),
-        (InvalidDocumentPayloadError(), "invalid_document_payload"),
         (IntentRunFailedError(), "intent_run_failed"),
-        (UnsupportedMaterialTypeError(), "unsupported_material_type"),
         (ExtractionRunFailedError(), "extraction_run_failed"),
-        (UsageLimitExceededError(), "usage_limit_exceeded"),
         (ClientDisconnectedError(), "client_disconnected"),
         (RunNotFoundError(), "run_not_found"),
+        (_TestCaseNotFoundError(), "test_case_not_found"),
         (InternalError(), "internal_error"),
     ],
 )

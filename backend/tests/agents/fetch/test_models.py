@@ -1,84 +1,21 @@
-from collections import UserDict, deque
-from decimal import Decimal
-from typing import cast
+from collections import UserDict
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from app.agents.fetch.models import (
-    AccountStatementResult,
-    AmountField,
-    BoundingBox,
+    DirectAnswerReason,
     FetchBusinessResult,
+    FetchDecision,
     FetchRunRequest,
-    FinancialStatementResult,
     IntentResult,
     MaterialType,
-    OtherMaterialResult,
+    ModelDirectAnswerResult,
     OtherTag,
-    StatementPeriod,
-    ValidationCheck,
-    ValidationSummary,
+    RespondDecision,
+    RouteDecision,
+    ThinkingLevel,
 )
-
-
-def _financial_statement_data() -> dict[str, object]:
-    return {
-        "result_kind": "financial_statement",
-        "document_type": MaterialType.BALANCE_SHEET,
-        "report_info": [],
-        "periods": [
-            {
-                "report_year": "2023",
-                "report_date": "2023-12-31",
-                "fields": [],
-            }
-        ],
-        "confidence_score": 95,
-    }
-
-
-def _account_statement_data() -> dict[str, object]:
-    return {
-        "result_kind": "account_statement",
-        "document_type": MaterialType.BANK_STATEMENT,
-        "metadata": [],
-        "columns": ["交易日期"],
-        "transactions": [],
-        "confidence_score": 95,
-    }
-
-
-def _other_material_data() -> dict[str, object]:
-    return {
-        "result_kind": "other_material",
-        "tags": [OtherTag.FINANCIAL_INFORMATION],
-        "summary": "材料摘要",
-        "sections": [],
-    }
-
-
-def _document_payload_value_schema() -> dict[str, object]:
-    schema = FetchRunRequest.model_json_schema()
-    properties = cast(dict[str, dict[str, object]], schema["properties"])
-    payload_schema = properties["document_payload"]
-    branches = cast(list[dict[str, object]], payload_schema["anyOf"])
-    assert {branch["type"] for branch in branches} == {"object", "array"}
-
-    value_refs = {
-        cast(
-            str,
-            cast(
-                dict[str, object],
-                branch.get("additionalProperties", branch.get("items")),
-            )["$ref"],
-        )
-        for branch in branches
-    }
-    assert len(value_refs) == 1
-    definition_name = value_refs.pop().rsplit("/", maxsplit=1)[-1]
-    definitions = cast(dict[str, dict[str, object]], schema["$defs"])
-    return definitions[definition_name]
 
 
 def test_intent_tags_are_only_allowed_for_other() -> None:
@@ -107,342 +44,136 @@ def test_intent_tags_cannot_bypass_validation_with_mapping_input() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "tag",
-    [OtherTag.FINANCIAL_INFORMATION, "财务信息"],
-)
-def test_raw_other_intent_accepts_typed_or_string_tag(tag: OtherTag | str) -> None:
+@pytest.mark.parametrize("tag", [OtherTag.FINANCIAL_INFORMATION, "财务信息"])
+def test_other_intent_accepts_typed_or_string_tag(tag: OtherTag | str) -> None:
     result = IntentResult.model_validate(
         {
             "document_type": "other",
             "tags": [tag],
             "confidence": 0.9,
-            "reason_summary": "材料不属于已支持的标准报表或流水类型",
+            "reason_summary": "其他材料",
         }
     )
 
     assert result.tags == [OtherTag.FINANCIAL_INFORMATION]
-    assert result.reason_summary == "材料不属于已支持的标准报表或流水类型"
-
-
-def test_missing_intent_document_type_reports_document_type() -> None:
-    with pytest.raises(ValidationError) as error:
-        IntentResult.model_validate(
-            {
-                "tags": [OtherTag.FINANCIAL_INFORMATION],
-                "confidence": 0.9,
-                "reason_summary": "公开分类依据",
-            }
-        )
-
-    assert {item["loc"] for item in error.value.errors()} == {("document_type",)}
-
-
-def test_invalid_intent_document_type_reports_document_type() -> None:
-    with pytest.raises(ValidationError) as error:
-        IntentResult.model_validate(
-            {
-                "document_type": "Unsupported_Statement",
-                "tags": [OtherTag.FINANCIAL_INFORMATION],
-                "confidence": 0.9,
-                "reason_summary": "公开分类依据",
-            }
-        )
-
-    assert {item["loc"] for item in error.value.errors()} == {("document_type",)}
-
-
-def test_intent_reason_summary_remains_required() -> None:
-    with pytest.raises(ValidationError, match="reason_summary"):
-        IntentResult.model_validate(
-            {
-                "document_type": MaterialType.BALANCE_SHEET,
-                "confidence": 0.9,
-            }
-        )
-
-
-def test_statement_period_rejects_duplicate_field_ids() -> None:
-    field = AmountField(
-        field_id="Total_Assets",
-        label="资产合计",
-        row_no="0038",
-        section="balance_sheet_reconciliation",
-        calculation_role="total",
-        value=Decimal("100.00"),
-        confidence=99,
-        bbox=BoundingBox((0, 0, 10, 10)),
-    )
-    with pytest.raises(ValidationError, match="duplicate field_id"):
-        StatementPeriod(report_year="2023", report_date="2023-12-31", fields=[field, field])
-
-
-def test_fetch_request_accepts_object_or_array_but_not_scalar() -> None:
-    assert FetchRunRequest(message="提取", document_payload=[]).document_payload == []
-    assert FetchRunRequest(message="提取", document_payload={}).document_payload == {}
-    with pytest.raises(ValidationError):
-        FetchRunRequest.model_validate(
-            {"message": "提取", "document_payload": "raw text"}
-        )
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "document_text",
+    ["普通材料文本", "# Markdown 标题\n\n材料正文", '{"rows":[1,2,3]}'],
+)
+def test_fetch_request_accepts_any_document_text(document_text: str) -> None:
+    request = FetchRunRequest(message="提取", document_text=document_text)
+
+    assert request.document_text == document_text
+    assert request.thinking_level is ThinkingLevel.LOW
+
+
+@pytest.mark.parametrize("message", ["", "   ", "\u2003\t\r\n"])
+def test_fetch_request_rejects_blank_message(message: str) -> None:
+    with pytest.raises(ValidationError, match="message"):
+        FetchRunRequest(message=message, document_text="有效材料")
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
     [
-        ({"value": 1},),
-        {float("nan")},
-        deque([{"value": 1}]),
-        ({"nested": [float("inf")]} for _ in range(1)),
+        ({}, None),
+        ({"document_text": None}, None),
+        ({"document_text": ""}, ""),
+        ({"document_text": "   "}, "   "),
     ],
-    ids=["tuple", "set-with-nan", "deque", "generator-with-inf"],
 )
-def test_fetch_request_rejects_non_object_or_array_python_payloads(
-    payload: object,
+def test_fetch_request_allows_missing_null_or_blank_document_text(
+    payload: dict[str, object],
+    expected: str | None,
 ) -> None:
-    with pytest.raises(ValidationError):
-        FetchRunRequest.model_validate(
-            {"message": "提取", "document_payload": payload}
-        )
+    request = FetchRunRequest.model_validate({"message": "你好", **payload})
+
+    assert request.document_text == expected
 
 
-@pytest.mark.parametrize("payload", ["{}", "[]"], ids=["object", "array"])
-def test_fetch_request_accepts_json_object_or_array_payload(payload: str) -> None:
-    request = FetchRunRequest.model_validate_json(
-        f'{{"message":"提取","document_payload":{payload}}}'
-    )
+def test_fetch_request_has_no_application_message_length_limit() -> None:
+    message = "字" * 50_001
 
-    assert request.document_payload in ({}, [])
+    assert FetchRunRequest(message=message).message == message
 
 
-@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
-def test_fetch_request_rejects_non_finite_numbers_in_nested_json_payload(
-    token: str,
-) -> None:
-    payload = (
-        '{"message":"提取","document_payload":{"nested":[{"value":'
-        f"{token}"
-        "}]}}"
-    )
+def test_fetch_decision_is_a_discriminated_union() -> None:
+    schema = TypeAdapter[FetchDecision](FetchDecision).json_schema()
 
-    with pytest.raises(ValidationError, match="finite"):
-        FetchRunRequest.model_validate_json(payload)
+    assert schema["discriminator"]["propertyName"] == "decision"
+    assert len(schema["oneOf"]) == 2
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        Decimal("1.2"),
-        b"raw bytes",
-        (1, 2),
-        {1, 2},
-        deque([1, 2]),
-        (value for value in (1, 2)),
-    ],
-    ids=["decimal", "bytes", "tuple", "set", "deque", "generator"],
-)
-def test_fetch_request_preserves_json_value_input_boundary(value: object) -> None:
-    with pytest.raises(ValidationError, match="valid.*JSON value"):
-        FetchRunRequest.model_validate(
-            {"message": "提取", "document_payload": {"value": value}}
-        )
+def test_fetch_decision_respond_reason_excludes_router_only_reason() -> None:
+    schema = TypeAdapter[FetchDecision](FetchDecision).json_schema()
+    response_ref = schema["$defs"]["RespondDecision"]["properties"]["response"]["$ref"]
+    response_name = response_ref.rsplit("/", maxsplit=1)[-1]
+    reason_schema = schema["$defs"][response_name]["properties"]["reason"]
+    if reason_ref := reason_schema.get("$ref"):
+        reason_name = reason_ref.rsplit("/", maxsplit=1)[-1]
+        reason_schema = schema["$defs"][reason_name]
+
+    assert set(reason_schema["enum"]) == {"chat", "missing_document", "out_of_scope"}
 
 
-@pytest.mark.parametrize(
-    "value",
-    [float("nan"), float("inf"), float("-inf")],
-)
-def test_fetch_request_rejects_nested_non_finite_python_values(value: float) -> None:
-    with pytest.raises(ValidationError, match="finite"):
-        FetchRunRequest.model_validate(
-            {
-                "message": "提取",
-                "document_payload": {"nested": [{"value": value}]},
-            }
-        )
-
-
-def test_fetch_request_schema_has_no_overlapping_numeric_one_of() -> None:
-    value_schema = _document_payload_value_schema()
-    one_of = cast(list[dict[str, object]], value_schema.get("oneOf", []))
-    branch_types = {branch.get("type") for branch in one_of}
-
-    assert not {"integer", "number"}.issubset(branch_types)
-
-
-def test_fetch_request_schema_expresses_every_nested_json_value_kind() -> None:
-    assert _document_payload_value_schema() == {}
-
-    values: list[object] = [1, 1.5, True, "text", None, {}, []]
-    request = FetchRunRequest.model_validate(
+def test_fetch_decision_parses_route_and_direct_answer() -> None:
+    adapter = TypeAdapter[FetchDecision](FetchDecision)
+    route = adapter.validate_python(
         {
-            "message": "提取",
-            "document_payload": {"values": values},
+            "decision": "route",
+            "intent": {
+                "document_type": "Balance_Sheet",
+                "confidence": 0.99,
+                "reason_summary": "资产负债表",
+            },
+        }
+    )
+    respond = adapter.validate_python(
+        {
+            "decision": "respond",
+            "response": {
+                "reason": "chat",
+                "answer": "我可以帮助识别并提取材料。",
+            },
         }
     )
 
-    assert request.document_payload == {"values": values}
+    assert isinstance(route, RouteDecision)
+    assert route.intent.document_type is MaterialType.BALANCE_SHEET
+    assert isinstance(respond, RespondDecision)
+    assert isinstance(respond.response, ModelDirectAnswerResult)
 
 
-def test_bounding_box_requires_ordered_coordinates() -> None:
-    assert BoundingBox.model_validate([0, 1, 10, 20]).root == (0, 1, 10, 20)
-
-    with pytest.raises(ValidationError, match="bbox coordinates must be ordered"):
-        BoundingBox.model_validate([10, 1, 0, 20])
-
-
-@pytest.mark.parametrize(
-    "coordinates",
-    [
-        (float("nan"), 0, 1, 1),
-        (0, 0, float("inf"), 1),
-        (float("-inf"), 0, 0, 1),
-    ],
-)
-def test_bounding_box_rejects_non_finite_coordinates(
-    coordinates: tuple[float, float, float, float],
-) -> None:
-    with pytest.raises(ValidationError, match="finite"):
-        BoundingBox(coordinates)
+def test_model_respond_decision_rejects_router_only_unsupported_reason() -> None:
+    with pytest.raises(ValidationError, match="unsupported_material"):
+        RespondDecision.model_validate(
+            {
+                "response": {
+                    "reason": DirectAnswerReason.UNSUPPORTED_MATERIAL,
+                    "answer": "当前未配置该材料类型",
+                }
+            }
+        )
 
 
-def test_business_results_have_no_platform_metadata() -> None:
-    forbidden = {"run_id", "trace_url", "logfire_url", "token_usage", "duration_ms"}
-    assert forbidden.isdisjoint(FinancialStatementResult.model_fields)
-    assert forbidden.isdisjoint(AccountStatementResult.model_fields)
-    assert forbidden.isdisjoint(OtherMaterialResult.model_fields)
+def test_fetch_request_no_longer_accepts_document_payload() -> None:
+    with pytest.raises(ValidationError, match="document_payload"):
+        FetchRunRequest.model_validate(
+            {
+                "message": "提取",
+                "document_text": "有效材料",
+                "document_payload": {"legacy": True},
+            }
+        )
 
 
-@pytest.mark.parametrize(
-    ("model", "data", "field", "invalid_value"),
-    [
-        (
-            FinancialStatementResult,
-            _financial_statement_data(),
-            "document_type",
-            MaterialType.BANK_STATEMENT,
-        ),
-        (
-            AccountStatementResult,
-            _account_statement_data(),
-            "document_type",
-            MaterialType.BALANCE_SHEET,
-        ),
-        (
-            OtherMaterialResult,
-            _other_material_data(),
-            "document_type",
-            MaterialType.INCOME_STATEMENT,
-        ),
-        (
-            FinancialStatementResult,
-            _financial_statement_data(),
-            "status",
-            "failed",
-        ),
-        (
-            AccountStatementResult,
-            _account_statement_data(),
-            "status",
-            "partial",
-        ),
-        (
-            OtherMaterialResult,
-            _other_material_data(),
-            "status",
-            "skipped",
-        ),
-    ],
-)
-def test_business_result_document_types_and_statuses_are_finite(
-    model: type[
-        FinancialStatementResult | AccountStatementResult | OtherMaterialResult
-    ],
-    data: dict[str, object],
-    field: str,
-    invalid_value: object,
-) -> None:
-    invalid_data = {**data, field: invalid_value}
-
-    with pytest.raises(ValidationError, match=field):
-        model.model_validate(invalid_data)
-
-
-def test_fetch_business_result_schema_is_a_discriminated_union() -> None:
+def test_fetch_business_result_is_generic_json_object_or_string() -> None:
     adapter = TypeAdapter[FetchBusinessResult](FetchBusinessResult)
-    schema = adapter.json_schema()
+    json_result = {"status": "success", "arbitrary": {"future_skill": True}}
 
-    assert schema["discriminator"]["propertyName"] == "result_kind"
-    assert len(schema["oneOf"]) == 3
-    assert {
-        "FinancialStatementResult",
-        "AccountStatementResult",
-        "OtherMaterialResult",
-    }.issubset(schema["$defs"])
-    for definition_name in (
-        "FinancialStatementResult",
-        "AccountStatementResult",
-        "OtherMaterialResult",
-    ):
-        assert "result_kind" in schema["$defs"][definition_name]["required"]
-
-
-def test_fetch_business_result_parses_all_tagged_branches() -> None:
-    adapter = TypeAdapter[FetchBusinessResult](FetchBusinessResult)
-
-    assert isinstance(
-        adapter.validate_python(_financial_statement_data()),
-        FinancialStatementResult,
-    )
-    assert isinstance(
-        adapter.validate_python(_account_statement_data()),
-        AccountStatementResult,
-    )
-    assert isinstance(
-        adapter.validate_python(_other_material_data()),
-        OtherMaterialResult,
-    )
-
-
-def test_fetch_business_result_rejects_missing_discriminator() -> None:
-    adapter = TypeAdapter[FetchBusinessResult](FetchBusinessResult)
-    data = _financial_statement_data()
-    data.pop("result_kind")
-
-    with pytest.raises(ValidationError) as error:
-        adapter.validate_python(data)
-
-    assert error.value.errors()[0]["type"] == "union_tag_not_found"
-
-
-def test_validation_summary_has_explicit_decimal_and_missing_field_contract() -> None:
-    check = ValidationCheck(
-        name="assets_equal_liabilities_and_equity",
-        status="failed",
-        expected=Decimal("100.00"),
-        actual=Decimal("99.89"),
-        difference=Decimal("0.11"),
-        missing_fields=["Total_Equity"],
-    )
-    summary = ValidationSummary(
-        status="partial",
-        checks=[check],
-        missing_fields=["Total_Equity"],
-    )
-
-    assert summary.status == "partial"
-    assert summary.checks[0].difference == Decimal("0.11")
-    assert summary.checks[0].expected == Decimal("100.00")
-    assert summary.checks[0].actual == Decimal("99.89")
-    assert summary.missing_fields == ["Total_Equity"]
-
-
-@pytest.mark.parametrize("status", ["success", "warning", "partial"])
-def test_validation_check_rejects_unknown_status(status: str) -> None:
-    with pytest.raises(ValidationError, match="status"):
-        ValidationCheck.model_validate({"name": "check", "status": status})
-
-
-@pytest.mark.parametrize("status", ["success", "warning", "skipped"])
-def test_validation_summary_rejects_unknown_status(status: str) -> None:
-    with pytest.raises(ValidationError, match="status"):
-        ValidationSummary.model_validate({"status": status, "checks": []})
+    assert adapter.validate_python(json_result) == json_result
+    assert adapter.validate_python("原始文本结果") == "原始文本结果"
+    with pytest.raises(ValidationError):
+        adapter.validate_python(["顶层数组不在合同内"])

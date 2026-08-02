@@ -8,6 +8,7 @@ from app.observability.tracing import TraceManager
 from app.runtime.model import ModelRuntime
 from app.runtime.pydantic_runtime import PydanticFetchRuntime
 from app.runtime.skills import SkillRegistry
+from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import ConversationStore, RunStore
 
 
@@ -16,6 +17,7 @@ class AppServices:
     settings: Settings
     registry: AgentRegistry
     skill_registry: SkillRegistry
+    test_case_registry: TestCaseRegistry
     route_table: FetchRouteTable
     conversation_store: ConversationStore
     run_store: RunStore

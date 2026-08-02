@@ -21,9 +21,11 @@ def _contains_key(value: object, target: str) -> bool:
     return False
 
 
-def test_balance_sheet_example_is_valid_json(project_root: Path) -> None:
+def test_balance_sheet_text_case_preserves_json_style_source(project_root: Path) -> None:
     decoded: object = json.loads(
-        (project_root / "examples/fetch-agent/balance-sheet-input.json").read_text("utf-8")
+        (project_root / "examples/fetch-agent/test-cases/texts/balance-sheet.txt").read_text(
+            "utf-8"
+        )
     )
     assert isinstance(decoded, list)
     payload = cast(list[dict[str, object]], decoded)
@@ -33,7 +35,7 @@ def test_balance_sheet_example_is_valid_json(project_root: Path) -> None:
 def test_balance_sheet_example_contains_only_the_fenced_payload(
     project_root: Path,
 ) -> None:
-    example_path = project_root / "examples/fetch-agent/balance-sheet-input.json"
+    example_path = project_root / "examples/fetch-agent/test-cases/texts/balance-sheet.txt"
     raw = example_path.read_text("utf-8")
     payload: object = json.loads(raw)
 
@@ -49,7 +51,9 @@ def test_balance_sheet_example_preserves_all_source_blocks_and_metadata(
     project_root: Path,
 ) -> None:
     decoded: object = json.loads(
-        (project_root / "examples/fetch-agent/balance-sheet-input.json").read_text("utf-8")
+        (project_root / "examples/fetch-agent/test-cases/texts/balance-sheet.txt").read_text(
+            "utf-8"
+        )
     )
     assert isinstance(decoded, list)
     payload = cast(list[dict[str, object]], decoded)
@@ -75,7 +79,9 @@ def test_balance_sheet_table_html_is_complete_and_byte_stable(
     project_root: Path,
 ) -> None:
     decoded: object = json.loads(
-        (project_root / "examples/fetch-agent/balance-sheet-input.json").read_text("utf-8")
+        (project_root / "examples/fetch-agent/test-cases/texts/balance-sheet.txt").read_text(
+            "utf-8"
+        )
     )
     assert isinstance(decoded, list)
     payload = cast(list[dict[str, object]], decoded)
@@ -106,5 +112,7 @@ def test_balance_sheet_example_preserves_source_values_exactly(
     project_root: Path,
     source_value: str,
 ) -> None:
-    raw = (project_root / "examples/fetch-agent/balance-sheet-input.json").read_text("utf-8")
+    raw = (
+        project_root / "examples/fetch-agent/test-cases/texts/balance-sheet.txt"
+    ).read_text("utf-8")
     assert source_value in raw

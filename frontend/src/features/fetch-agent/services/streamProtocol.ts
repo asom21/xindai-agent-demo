@@ -1,14 +1,14 @@
 import type {
   EffectiveThinking,
-  FetchBusinessResult,
+  FetchResult,
   IntentResult,
   PublicError,
+  ResultFormat,
   RunEvent,
   RunEventType,
   RunStageName,
   ThinkingLevel,
   UsageSnapshot,
-  ValidationSummary,
 } from "../types";
 
 export interface SseFrame {
@@ -35,10 +35,10 @@ export class StreamProtocolError extends Error {
 const PROCESS_EVENT_TYPES = new Set<RunEventType>([
   "stage.started",
   "intent.completed",
+  "direct_answer.completed",
   "skill.selected",
   "capability.loaded",
   "model.request.completed",
-  "validation.completed",
   "stage.completed",
 ]);
 
@@ -46,11 +46,13 @@ const PUBLIC_EVENT_TYPES = new Set<RunEventType>([
   "run.started",
   "stage.started",
   "intent.completed",
+  "direct_answer.completed",
   "skill.selected",
   "capability.loaded",
   "model.request.completed",
-  "validation.completed",
   "stage.completed",
+  "output.snapshot",
+  "output.delta",
   "run.completed",
   "run.failed",
 ]);
@@ -134,7 +136,12 @@ export const parseSseFrames = (
   };
 };
 
-export type FetchRunUiStatus = "idle" | "running" | "success" | "failed";
+export type FetchRunUiStatus =
+  | "idle"
+  | "running"
+  | "success"
+  | "failed"
+  | "cancelled";
 
 export interface RunProcessItem {
   eventId: string;
@@ -166,8 +173,10 @@ export interface FetchRunState {
   intent?: IntentResult;
   selectedSkillId?: string;
   capabilities: string[];
-  validation?: ValidationSummary;
-  result?: FetchBusinessResult;
+  resultFormat?: ResultFormat;
+  result?: FetchResult;
+  resultPartial: boolean;
+  previewIncomplete: boolean;
   metrics: RunMetrics;
   error?: PublicError;
 }
@@ -177,6 +186,8 @@ export const initialRunState = (): FetchRunState => ({
   process: [],
   status: "idle",
   capabilities: [],
+  resultPartial: false,
+  previewIncomplete: false,
   metrics: {},
 });
 
@@ -251,7 +262,11 @@ export const consumeRunEvent = (
   if (activeRunId !== undefined && event.run_id !== activeRunId) {
     return state;
   }
-  if (state.status === "success" || state.status === "failed") {
+  if (
+    state.status === "success" ||
+    state.status === "failed" ||
+    state.status === "cancelled"
+  ) {
     return state;
   }
 
@@ -302,10 +317,6 @@ export const consumeRunEvent = (
   ) {
     next.capabilities = [...state.capabilities, event.data.capability_id];
   }
-  if (event.data?.validation) {
-    next.validation = event.data.validation;
-  }
-
   if (event.event_type === "run.started") {
     next.status = "running";
     next.runId = event.run_id;
@@ -315,6 +326,32 @@ export const consumeRunEvent = (
     next.effectiveThinking = event.data?.effective_thinking ?? undefined;
     next.error = undefined;
     next.result = undefined;
+    next.resultFormat = undefined;
+    next.resultPartial = false;
+    next.previewIncomplete = false;
+  } else if (event.event_type === "output.snapshot") {
+    if (event.data?.result_format === "json" && event.data.result != null) {
+      next.resultFormat = "json";
+      next.result = event.data.result;
+      next.resultPartial = true;
+      next.previewIncomplete = false;
+    }
+  } else if (event.event_type === "output.delta") {
+    if (
+      (event.data?.result_format === "markdown" ||
+        event.data?.result_format === "text") &&
+      event.data.delta
+    ) {
+      const previousText =
+        state.resultFormat === event.data.result_format &&
+        typeof state.result === "string"
+          ? state.result
+          : "";
+      next.resultFormat = event.data.result_format;
+      next.result = previousText + event.data.delta;
+      next.resultPartial = true;
+      next.previewIncomplete = false;
+    }
   } else if (event.event_type === "run.completed") {
     next.status = "success";
     next.runId = event.run_id;
@@ -323,16 +360,19 @@ export const consumeRunEvent = (
     next.requestedThinking = event.data?.requested_thinking ?? next.requestedThinking;
     next.effectiveThinking = event.data?.effective_thinking ?? next.effectiveThinking;
     next.result = event.data?.result ?? undefined;
-    next.validation = event.data?.validation ?? next.validation;
+    next.resultFormat = event.data?.result_format ?? undefined;
+    next.resultPartial = false;
+    next.previewIncomplete = false;
     next.metrics = terminalMetrics(event, state.metrics);
     next.error = undefined;
   } else if (event.event_type === "run.failed") {
-    next.status = "failed";
+    next.status = event.status === "cancelled" ? "cancelled" : "failed";
     next.runId = event.run_id;
     next.model = event.data?.model ?? next.model;
     next.requestedThinking = event.data?.requested_thinking ?? next.requestedThinking;
     next.effectiveThinking = event.data?.effective_thinking ?? next.effectiveThinking;
     next.metrics = terminalMetrics(event, state.metrics);
+    next.previewIncomplete = state.result !== undefined && state.resultPartial;
     next.error = event.error ?? {
       code: "run_failed",
       message: event.message,

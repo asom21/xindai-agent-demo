@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
-from app.agents.fetch.models import IntentResult, MaterialType, ThinkingLevel, ValidationSummary
+from app.agents.fetch.models import IntentResult, MaterialType, ThinkingLevel
 from app.runtime.events import (
     PublicError,
     RunEvent,
@@ -65,6 +65,36 @@ class SkillCatalog(BaseModel):
     items: list[SkillCatalogItem]
 
 
+class FetchTestCaseMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=300)
+    char_count: int = Field(ge=1)
+
+
+class FetchTestCaseCatalog(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[FetchTestCaseMetadata]
+
+
+class FetchTestCaseContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    name: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1)
+
+
+class StreamingHealthStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    heartbeat_interval_ms: int = Field(gt=0)
+    stale_after_ms: int = Field(gt=0)
+
+
 class HealthStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -73,6 +103,7 @@ class HealthStatus(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     skill_count: int = Field(ge=0)
     storage: Literal["memory"] = "memory"
+    streaming: StreamingHealthStatus
 
 
 class ErrorEnvelope(BaseModel):
@@ -98,7 +129,6 @@ class PublicRunRecord(BaseModel):
     extraction_stage: StageSnapshot | None = None
     events: list[RunEvent]
     usage: UsageSnapshot
-    validation: ValidationSummary | None = None
     trace_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     span_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
     logfire_url: HttpUrl | None = None

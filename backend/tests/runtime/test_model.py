@@ -62,7 +62,6 @@ def test_model_runtime_uses_one_configured_deepseek_model() -> None:
 def test_thinking_level_maps_to_native_run_settings() -> None:
     assert model_settings_for_thinking(ThinkingLevel.OFF) == ModelSettings(thinking=False)
     assert model_settings_for_thinking(ThinkingLevel.LOW) == ModelSettings(thinking="low")
-    assert model_settings_for_thinking(ThinkingLevel.MEDIUM) == ModelSettings(thinking="medium")
     assert model_settings_for_thinking(ThinkingLevel.HIGH) == ModelSettings(thinking="high")
 
 
@@ -82,7 +81,7 @@ def test_model_runtime_reports_effective_thinking() -> None:
     )
 
     assert runtime is not None
-    assert runtime.effective_thinking(ThinkingLevel.MEDIUM) == "medium"
+    assert runtime.effective_thinking(ThinkingLevel.LOW) == "low"
 
 
 async def test_model_runtime_closes_client() -> None:

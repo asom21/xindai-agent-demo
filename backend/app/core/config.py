@@ -1,4 +1,12 @@
-from pydantic import AnyHttpUrl, Field, PositiveInt, SecretStr, TypeAdapter, field_validator
+from pydantic import (
+    AnyHttpUrl,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    SecretStr,
+    TypeAdapter,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _CORS_ORIGINS_ADAPTER = TypeAdapter(list[str])
@@ -34,14 +42,17 @@ class Settings(BaseSettings):
         default_factory=lambda: ["http://localhost:5173"],
         validation_alias="CORS_ORIGINS",
     )
-    run_request_limit: PositiveInt = Field(default=8, validation_alias="RUN_REQUEST_LIMIT")
-    run_total_token_limit: PositiveInt = Field(
-        default=120_000,
-        validation_alias="RUN_TOTAL_TOKEN_LIMIT",
+    fetch_agent_retries: NonNegativeInt = Field(
+        default=2,
+        validation_alias="FETCH_AGENT_RETRIES",
     )
-    run_output_token_limit: PositiveInt = Field(
-        default=30_000,
-        validation_alias="RUN_OUTPUT_TOKEN_LIMIT",
+    sse_heartbeat_interval_ms: PositiveInt = Field(
+        default=5_000,
+        validation_alias="SSE_HEARTBEAT_INTERVAL_MS",
+    )
+    sse_stale_after_ms: PositiveInt = Field(
+        default=20_000,
+        validation_alias="SSE_STALE_AFTER_MS",
     )
 
     @field_validator("cors_origins", mode="before")

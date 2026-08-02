@@ -1,25 +1,13 @@
-from decimal import Decimal
 from enum import StrEnum
-from math import isfinite
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    JsonValue,
-    PositiveInt,
-    RootModel,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ThinkingLevel(StrEnum):
     OFF = "off"
     LOW = "low"
-    MEDIUM = "medium"
     HIGH = "high"
 
 
@@ -48,40 +36,20 @@ class OtherTag(StrEnum):
     FINANCIAL_INFORMATION = "财务信息"
 
 
-DocumentPayload = Annotated[dict[str, JsonValue], Field(strict=True)] | Annotated[
-    list[JsonValue],
-    Field(strict=True),
-]
-
-
-def _reject_non_finite_json_numbers(value: object) -> object:
-    if isinstance(value, float):
-        if not isfinite(value):
-            raise ValueError("JSON numbers must be finite")
-        return value
-    if isinstance(value, dict):
-        mapping = cast(dict[object, object], value)
-        for nested_value in mapping.values():
-            _reject_non_finite_json_numbers(nested_value)
-        return mapping
-    if isinstance(value, list):
-        sequence = cast(list[object], value)
-        for nested_value in sequence:
-            _reject_non_finite_json_numbers(nested_value)
-        return sequence
-    return value
-
-
 class FetchRunRequest(BaseModel):
-    conversation_id: UUID | None = None
-    message: str = Field(min_length=1, max_length=4_000)
-    document_payload: DocumentPayload
-    thinking_level: ThinkingLevel = ThinkingLevel.MEDIUM
+    model_config = ConfigDict(extra="forbid")
 
-    @field_validator("document_payload", mode="before")
+    conversation_id: UUID | None = None
+    message: str = Field(min_length=1)
+    document_text: str | None = None
+    thinking_level: ThinkingLevel = ThinkingLevel.LOW
+
+    @field_validator("message")
     @classmethod
-    def validate_finite_document_payload(cls, value: object) -> object:
-        return _reject_non_finite_json_numbers(value)
+    def reject_blank_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message must not be blank")
+        return value
 
 
 class IntentResult(BaseModel):
@@ -97,132 +65,46 @@ class IntentResult(BaseModel):
         return self
 
 
-class BoundingBox(RootModel[tuple[float, float, float, float]]):
-    model_config = ConfigDict(allow_inf_nan=False)
-
-    @model_validator(mode="after")
-    def validate_order(self) -> Self:
-        x1, y1, x2, y2 = self.root
-        if x2 < x1 or y2 < y1:
-            raise ValueError("bbox coordinates must be ordered")
-        return self
+class DirectAnswerReason(StrEnum):
+    CHAT = "chat"
+    MISSING_DOCUMENT = "missing_document"
+    OUT_OF_SCOPE = "out_of_scope"
+    UNSUPPORTED_MATERIAL = "unsupported_material"
 
 
-class SourceField(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    value: str | None = None
-    confidence: int = Field(ge=0, le=100)
-    bbox: BoundingBox | None = None
+class DirectAnswerResult(BaseModel):
+    result_type: Literal["direct_answer"] = "direct_answer"
+    reason: DirectAnswerReason
+    answer: str = Field(min_length=1)
+    detected_document_type: MaterialType | None = None
 
 
-class AmountField(BaseModel):
-    field_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
-    label: str = Field(min_length=1, max_length=200)
-    row_no: str = Field(pattern=r"^(|[0-9]{4,})$")
-    section: Literal[
-        "current_assets",
-        "noncurrent_assets",
-        "current_liabilities",
-        "noncurrent_liabilities",
-        "equity",
-        "balance_sheet_reconciliation",
-        "operating_cash_flow",
-        "investing_cash_flow",
-        "financing_cash_flow",
-        "cash_reconciliation",
-        "income_statement",
-        "other",
+class ModelDirectAnswerResult(BaseModel):
+    result_type: Literal["direct_answer"] = "direct_answer"
+    reason: Literal[
+        DirectAnswerReason.CHAT,
+        DirectAnswerReason.MISSING_DOCUMENT,
+        DirectAnswerReason.OUT_OF_SCOPE,
     ]
-    calculation_role: Literal["header", "component", "subtotal", "total", "memo"]
-    sign: Literal[-1, 1] = 1
-    value: Decimal | None = None
-    confidence: int = Field(ge=0, le=100)
-    bbox: BoundingBox | None = None
+    answer: str = Field(min_length=1)
+    detected_document_type: MaterialType | None = None
 
 
-class StatementPeriod(BaseModel):
-    report_year: str = Field(pattern=r"^[0-9]{4}$")
-    report_date: str | None = None
-    fields: list[AmountField]
-
-    @model_validator(mode="after")
-    def validate_unique_field_ids(self) -> Self:
-        field_ids = [field.field_id for field in self.fields]
-        if len(field_ids) != len(set(field_ids)):
-            raise ValueError("duplicate field_id values are not allowed")
-        return self
+class RouteDecision(BaseModel):
+    decision: Literal["route"] = "route"
+    intent: IntentResult
 
 
-class ValidationCheck(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    status: Literal["passed", "failed", "skipped"]
-    expected: Decimal | None = None
-    actual: Decimal | None = None
-    difference: Decimal | None = None
-    missing_fields: list[str] = Field(default_factory=list[str])
+class RespondDecision(BaseModel):
+    decision: Literal["respond"] = "respond"
+    response: ModelDirectAnswerResult
 
 
-class ValidationSummary(BaseModel):
-    status: Literal["passed", "failed", "partial"]
-    checks: list[ValidationCheck]
-    missing_fields: list[str] = Field(default_factory=list[str])
-
-
-class FinancialStatementResult(BaseModel):
-    result_kind: Literal["financial_statement"]
-    status: Literal["success", "validation_warning"] = "success"
-    document_type: Literal[
-        MaterialType.BALANCE_SHEET,
-        MaterialType.CASH_FLOW_STATEMENT,
-        MaterialType.INCOME_STATEMENT,
-    ]
-    report_info: list[SourceField]
-    periods: list[StatementPeriod] = Field(min_length=1)
-    confidence_score: int = Field(ge=0, le=100)
-    validation: ValidationSummary | None = None
-    error_message: str | None = None
-
-
-class TransactionRow(BaseModel):
-    row_index: PositiveInt
-    cells: list[SourceField] = Field(min_length=1)
-
-
-class AccountStatementResult(BaseModel):
-    result_kind: Literal["account_statement"]
-    status: Literal["success", "validation_warning"] = "success"
-    document_type: Literal[
-        MaterialType.BANK_STATEMENT,
-        MaterialType.ALIPAY_STATEMENT,
-        MaterialType.WECHAT_PAY_STATEMENT,
-    ]
-    metadata: list[SourceField]
-    columns: list[str] = Field(min_length=1)
-    transactions: list[TransactionRow]
-    confidence_score: int = Field(ge=0, le=100)
-    validation: ValidationSummary | None = None
-    error_message: str | None = None
-
-
-class ExtractedSection(BaseModel):
-    title: str
-    content: str
-    confidence: int = Field(ge=0, le=100)
-    page_indexes: list[int] = Field(default_factory=list[int])
-
-
-class OtherMaterialResult(BaseModel):
-    result_kind: Literal["other_material"]
-    status: Literal["success", "validation_warning"] = "success"
-    document_type: Literal[MaterialType.OTHER] = MaterialType.OTHER
-    tags: list[OtherTag]
-    summary: str
-    sections: list[ExtractedSection]
-    validation: ValidationSummary | None = None
-    error_message: str | None = None
-
-
-FetchBusinessResult = Annotated[
-    FinancialStatementResult | AccountStatementResult | OtherMaterialResult,
-    Field(discriminator="result_kind"),
+FetchDecision = Annotated[
+    RouteDecision | RespondDecision,
+    Field(discriminator="decision"),
 ]
+
+ResultFormat = Literal["json", "markdown", "text"]
+FetchBusinessResult = dict[str, Any] | str
+FetchResult = DirectAnswerResult | FetchBusinessResult

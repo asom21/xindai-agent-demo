@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, CircleCheck, CircleX, LoaderCircle } from "lucide-react";
 
-import type { FetchRunStatus } from "../hooks/useFetchRun";
+import type {
+  FetchConnectionStatus,
+  FetchRunStatus,
+} from "../hooks/useFetchRun";
 import type { RunMetrics, RunProcessItem } from "../services/streamProtocol";
 import type { PublicError, RunEventType, RunStageName } from "../types";
 
@@ -10,6 +13,7 @@ interface ExecutionTimelineProps {
   status: FetchRunStatus;
   metrics: RunMetrics;
   error?: PublicError;
+  connectionStatus?: FetchConnectionStatus;
 }
 
 const STAGE_LABELS: Record<RunStageName, string> = {
@@ -17,10 +21,12 @@ const STAGE_LABELS: Record<RunStageName, string> = {
   intent: "意图识别",
   router: "Skill 加载",
   extraction: "结构化提取",
-  validation: "输出校验",
 };
 
 const phaseLabel = (item: RunProcessItem): string => {
+  if (item.type === "direct_answer.completed") {
+    return "直接回答";
+  }
   if (item.type === "skill.selected" || item.type === "capability.loaded") {
     return "Skill 加载";
   }
@@ -33,14 +39,14 @@ const eventDescription = (type: RunEventType, label: string): string => {
       return `${label}进行中`;
     case "intent.completed":
       return "意图识别完成";
+    case "direct_answer.completed":
+      return "已生成自然语言回复";
     case "skill.selected":
       return "业务 Skill 已选择";
     case "capability.loaded":
       return "业务能力已加载";
     case "model.request.completed":
       return "模型请求完成";
-    case "validation.completed":
-      return "输出校验完成";
     case "stage.completed":
       return `${label}完成`;
     default:
@@ -51,7 +57,12 @@ const eventDescription = (type: RunEventType, label: string): string => {
 const durationText = (durationMs: number | undefined): string =>
   `${((durationMs ?? 0) / 1000).toFixed(2)} 秒`;
 
-const summaryText = (status: FetchRunStatus, metrics: RunMetrics): string => {
+const summaryText = (
+  status: FetchRunStatus,
+  metrics: RunMetrics,
+  process: RunProcessItem[],
+  connectionStatus: FetchConnectionStatus,
+): string => {
   if (status === "success") {
     return `处理完成 · ${metrics.runCount ?? 0} 次 Run · ${durationText(metrics.durationMs)}`;
   }
@@ -61,7 +72,13 @@ const summaryText = (status: FetchRunStatus, metrics: RunMetrics): string => {
   if (status === "cancelled") {
     return "处理已取消";
   }
-  return "正在处理";
+  const currentStage = process.length > 0
+    ? phaseLabel(process[process.length - 1])
+    : "准备运行";
+  const connectionText = connectionStatus === "healthy"
+    ? "连接正常"
+    : "正在确认运行状态";
+  return `当前阶段：${currentStage} · 已运行 ${durationText(metrics.durationMs)} · ${connectionText}`;
 };
 
 export const ExecutionTimeline = ({
@@ -69,6 +86,7 @@ export const ExecutionTimeline = ({
   status,
   metrics,
   error,
+  connectionStatus = "healthy",
 }: ExecutionTimelineProps) => {
   const [expanded, setExpanded] = useState(status === "running" || status === "failed");
   const previousStatus = useRef<FetchRunStatus>(status);
@@ -84,6 +102,9 @@ export const ExecutionTimeline = ({
       return true;
     });
   }, [process]);
+  const isDirectAnswer = uniqueProcess.some(
+    (item) => item.type === "direct_answer.completed",
+  );
 
   useEffect(() => {
     if (previousStatus.current === status) {
@@ -119,7 +140,9 @@ export const ExecutionTimeline = ({
           {status === "running" && <LoaderCircle className="execution-timeline__spinner" size={17} aria-hidden="true" />}
           {status === "success" && <CircleCheck size={17} aria-hidden="true" />}
           {(status === "failed" || status === "cancelled") && <CircleX size={17} aria-hidden="true" />}
-          <span>{summaryText(status, metrics)}</span>
+          <span role="status" aria-live="polite" aria-atomic="true">
+            {summaryText(status, metrics, uniqueProcess, connectionStatus)}
+          </span>
           <ChevronDown className="execution-timeline__chevron" size={17} aria-hidden="true" />
         </button>
         <small>{metrics.modelRequestCount ?? 0} 次模型请求</small>
@@ -147,7 +170,12 @@ export const ExecutionTimeline = ({
           {status === "success" && (
             <li className="execution-timeline__item execution-timeline__item--completed">
               <span className="execution-timeline__dot" aria-hidden="true" />
-              <div><strong>完成</strong><span>结构化结果已生成</span></div>
+              <div>
+                <strong>完成</strong>
+                <span>
+                  {isDirectAnswer ? "处理完成" : "结构化结果已生成"}
+                </span>
+              </div>
             </li>
           )}
           {status === "failed" && (

@@ -1,0 +1,6 @@
+[[cases]]
+id = "balance-sheet"
+name = "资产负债表"
+description = "结构化资产负债表测试材料"
+order = 10
+file = "texts/balance-sheet.txt"

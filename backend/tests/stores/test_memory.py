@@ -50,8 +50,8 @@ def sample_run_record() -> RunRecord:
         run_id=run_id,
         conversation_id=uuid4(),
         status="running",
-        requested_thinking=ThinkingLevel.MEDIUM,
-        effective_thinking="medium",
+        requested_thinking=ThinkingLevel.LOW,
+        effective_thinking="low",
         model_name="deepseek-v4-flash",
         events=[_event(run_id)],
     )

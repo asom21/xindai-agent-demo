@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection, Hashable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -13,7 +13,6 @@ from yaml.nodes import MappingNode, Node, SequenceNode
 from app.agents.fetch.models import MaterialType
 
 _STABLE_ID_PATTERN: Final = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
-_STABLE_VALIDATOR_ID_PATTERN: Final = r"^[a-z0-9]+(?:_[a-z0-9]+)*$"
 _YAML_MERGE_TAG: Final = "tag:yaml.org,2002:merge"
 _ALLOWED_ERROR_PATH_SEGMENTS: Final = frozenset(
     {
@@ -21,8 +20,7 @@ _ALLOWED_ERROR_PATH_SEGMENTS: Final = frozenset(
         "routes",
         "unsupported_types",
         "skill_id",
-        "output_kind",
-        "validator",
+        "output_mode",
         *(material_type.value for material_type in MaterialType),
     }
 )
@@ -36,30 +34,14 @@ class UnsupportedMaterialTypeError(LookupError):
     """Raised when intent routing recognizes a deliberately unsupported material."""
 
 
-class OutputKind(str):
-    FINANCIAL_STATEMENT: Final = "financial_statement"
-    ACCOUNT_STATEMENT: Final = "account_statement"
-    OTHER_MATERIAL: Final = "other_material"
-
-
-class ValidatorId(str):
-    BALANCE_SHEET: Final = "balance_sheet"
-    CASH_FLOW_STATEMENT: Final = "cash_flow_statement"
-    INCOME_STATEMENT: Final = "income_statement"
-    ACCOUNT_STATEMENT: Final = "account_statement"
-    OTHER_MATERIAL: Final = "other_material"
+type OutputMode = Literal["json", "markdown", "text"]
 
 
 class FetchRoute(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     skill_id: str = Field(pattern=_STABLE_ID_PATTERN)
-    output_kind: str = Field(
-        pattern=r"^(financial_statement|account_statement|other_material)$"
-    )
-    validator: str = Field(
-        pattern=_STABLE_VALIDATOR_ID_PATTERN,
-    )
+    output_mode: OutputMode
 
 
 class _FetchRouteConfig(BaseModel):
@@ -304,23 +286,22 @@ class FetchRouteTable:
                 )
             raise FetchRouteConfigError("; ".join(details))
 
-        output_kinds_by_skill: dict[str, str] = {}
+        output_modes_by_skill: dict[str, str] = {}
         for route in config.routes.values():
-            existing_output_kind = output_kinds_by_skill.get(route.skill_id)
+            existing_output_mode = output_modes_by_skill.get(route.skill_id)
             if (
-                existing_output_kind is not None
-                and existing_output_kind != route.output_kind
+                existing_output_mode is not None
+                and existing_output_mode != route.output_mode
             ):
                 raise FetchRouteConfigError(
-                    "business Skill is mapped to multiple output kinds"
+                    "business Skill is mapped to multiple output modes"
                 )
-            output_kinds_by_skill[route.skill_id] = route.output_kind
+            output_modes_by_skill[route.skill_id] = route.output_mode
 
     def validate_references(
         self,
         *,
         skill_ids: Collection[str],
-        validator_ids: Collection[str],
     ) -> None:
         registered_skill_ids = set(skill_ids)
         if self._intent_skill not in registered_skill_ids:
@@ -328,13 +309,6 @@ class FetchRouteTable:
 
         if any(route.skill_id not in registered_skill_ids for route in self._routes.values()):
             raise FetchRouteConfigError("business Skill reference is not registered")
-
-        registered_validator_ids = set(validator_ids)
-        if any(
-            route.validator not in registered_validator_ids
-            for route in self._routes.values()
-        ):
-            raise FetchRouteConfigError("validator reference is not registered")
 
     def select(self, material_type: MaterialType) -> FetchRoute:
         material_type = _require_material_type(material_type)

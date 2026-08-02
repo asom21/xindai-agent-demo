@@ -11,12 +11,11 @@ from pydantic_ai.settings import ThinkingLevel as NativeThinkingLevel
 from app.agents.fetch.models import ThinkingLevel
 from app.core.config import Settings
 
-type EffectiveThinking = Literal["provider_default", "off", "low", "medium", "high"]
+type EffectiveThinking = Literal["provider_default", "off", "low", "high"]
 
 _NATIVE_THINKING_BY_LEVEL: Mapping[ThinkingLevel, NativeThinkingLevel] = {
     ThinkingLevel.OFF: False,
     ThinkingLevel.LOW: "low",
-    ThinkingLevel.MEDIUM: "medium",
     ThinkingLevel.HIGH: "high",
 }
 

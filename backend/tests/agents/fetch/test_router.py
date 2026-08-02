@@ -14,32 +14,25 @@ intent_skill: document-type-routing
 routes:
   Balance_Sheet:
     skill_id: balance-sheet-extraction
-    output_kind: financial_statement
-    validator: balance_sheet
+    output_mode: json
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
   Income_Statement:
     skill_id: income-statement-extraction
-    output_kind: financial_statement
-    validator: income_statement
+    output_mode: json
   Bank_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
   Alipay_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
   WeChatPay_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
   other:
     skill_id: other-material-handling
-    output_kind: other_material
-    validator: other_material
+    output_mode: text
 unsupported_types:
   - Valueadded_invoice
   - Common_invoice
@@ -75,14 +68,12 @@ def _config_with_financial_merge() -> str:
     cash_flow_route = """\
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
 """
     merged_cash_flow_route = """\
   Cash_Flow_Statement:
     <<: *financial-route
     skill_id: cash-flow-statement-extraction
-    validator: cash_flow_statement
 """
     return VALID_CONFIG.replace(
         "  Balance_Sheet:\n",
@@ -134,8 +125,7 @@ def test_standard_yaml_merge_key_and_explicit_overrides_are_supported(tmp_path: 
     route = route_table.select(MaterialType.CASH_FLOW_STATEMENT)
     assert route.model_dump(mode="json") == {
         "skill_id": "cash-flow-statement-extraction",
-        "output_kind": "financial_statement",
-        "validator": "cash_flow_statement",
+        "output_mode": "json",
     }
 
 
@@ -143,32 +133,27 @@ def test_mapping_and_value_aliases_preserve_valid_route_configuration(tmp_path: 
     bank_route = """\
   Bank_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
 """
     anchored_bank_route = """\
   Bank_Statement: &account-route
     skill_id: &account-skill account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
 """
     alipay_route = """\
   Alipay_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
 """
     wechat_route = """\
   WeChatPay_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
 """
     aliased_wechat_route = """\
   WeChatPay_Statement:
     skill_id: *account-skill
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
 """
     contents = (
         VALID_CONFIG.replace(bank_route, anchored_bank_route)
@@ -189,73 +174,68 @@ def test_mapping_and_value_aliases_preserve_valid_route_configuration(tmp_path: 
 
 def test_explicit_duplicate_key_inside_merge_source_is_rejected(tmp_path: Path) -> None:
     contents = _config_with_financial_merge().replace(
-        "    output_kind: financial_statement\n",
-        "    output_kind: financial_statement\n"
-        "    output_kind: financial_statement\n",
+        "    output_mode: json\n",
+        "    output_mode: json\n"
+        "    output_mode: json\n",
         1,
     )
     message = _load_error(tmp_path, contents)
     assert "duplicate mapping key" in message
-    assert "output_kind" not in message
+    assert "output_mode" not in message
 
 
 def test_duplicate_key_inside_inline_merge_source_is_rejected(tmp_path: Path) -> None:
     cash_flow_route = """\
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
 """
     inline_merge_route = (
         "  Cash_Flow_Statement:\n"
         "    <<: {skill_id: cash-flow-statement-extraction, "
-        "output_kind: account_statement, output_kind: financial_statement, "
-        "validator: cash_flow_statement}\n"
+        "output_mode: markdown, output_mode: json}\n"
     )
     message = _load_error(
         tmp_path,
         VALID_CONFIG.replace(cash_flow_route, inline_merge_route),
     )
     assert "duplicate mapping key" in message
-    assert "output_kind" not in message
-    assert "account_statement" not in message
+    assert "output_mode" not in message
+    assert "markdown" not in message
 
 
 def test_duplicate_key_inside_merge_sequence_source_is_rejected(tmp_path: Path) -> None:
     cash_flow_route = """\
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
 """
     sequence_merge_route = (
         "  Cash_Flow_Statement:\n"
         "    <<:\n"
         "      - {skill_id: cash-flow-statement-extraction, "
-        "output_kind: account_statement, output_kind: financial_statement, "
-        "validator: cash_flow_statement}\n"
-        "      - {output_kind: other_material}\n"
+        "output_mode: markdown, output_mode: json}\n"
+        "      - {output_mode: text}\n"
     )
     message = _load_error(
         tmp_path,
         VALID_CONFIG.replace(cash_flow_route, sequence_merge_route),
     )
     assert "duplicate mapping key" in message
-    assert "output_kind" not in message
-    assert "account_statement" not in message
+    assert "output_mode" not in message
+    assert "markdown" not in message
 
 
 def test_two_explicit_merge_keys_in_one_mapping_are_rejected(tmp_path: Path) -> None:
     cash_flow_route = """\
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
 """
     duplicate_merge_route = """\
   Cash_Flow_Statement:
     <<: *financial-route
-    <<: {skill_id: cash-flow-statement-extraction, validator: cash_flow_statement}
+    <<: {skill_id: cash-flow-statement-extraction}
 """
     contents = VALID_CONFIG.replace(
         "  Balance_Sheet:\n",
@@ -272,13 +252,12 @@ def test_single_merge_sequence_with_two_sources_is_supported(tmp_path: Path) -> 
     cash_flow_route = """\
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
 """
     sequence_merge_route = """\
   Cash_Flow_Statement:
     <<:
-      - {skill_id: cash-flow-statement-extraction, validator: cash_flow_statement}
+      - {skill_id: cash-flow-statement-extraction}
       - *financial-route
 """
     contents = VALID_CONFIG.replace(
@@ -289,8 +268,7 @@ def test_single_merge_sequence_with_two_sources_is_supported(tmp_path: Path) -> 
     route = _load_config(tmp_path, contents).select(MaterialType.CASH_FLOW_STATEMENT)
     assert route.model_dump(mode="json") == {
         "skill_id": "cash-flow-statement-extraction",
-        "output_kind": "financial_statement",
-        "validator": "cash_flow_statement",
+        "output_mode": "json",
     }
 
 
@@ -298,8 +276,7 @@ def test_business_skill_id_can_be_changed_by_configuration(tmp_path: Path) -> No
     original = (
         "  Bank_Statement:\n"
         "    skill_id: account-statement-extraction\n"
-        "    output_kind: account_statement\n"
-        "    validator: account_statement\n"
+        "    output_mode: markdown\n"
     )
     mutated = original.replace(
         "skill_id: account-statement-extraction",
@@ -344,8 +321,7 @@ def test_route_config_covers_every_material_type_once(
                 "  Cash_Flow_Statement:\n",
                 "  Balance_Sheet:\n"
                 "    skill_id: duplicated-route\n"
-                "    output_kind: financial_statement\n"
-                "    validator: balance_sheet\n"
+                "    output_mode: json\n"
                 "  Cash_Flow_Statement:\n",
             ),
             "Balance_Sheet",
@@ -388,8 +364,7 @@ def test_missing_material_type_is_rejected(tmp_path: Path) -> None:
     balance_route = """\
   Balance_Sheet:
     skill_id: balance-sheet-extraction
-    output_kind: financial_statement
-    validator: balance_sheet
+    output_mode: json
 """
     contents = VALID_CONFIG.replace(balance_route, "")
     with pytest.raises(FetchRouteConfigError, match="missing.*Balance_Sheet"):
@@ -400,8 +375,7 @@ def test_configuration_can_mark_a_type_unsupported_without_fallback(tmp_path: Pa
     balance_route = """\
   Balance_Sheet:
     skill_id: balance-sheet-extraction
-    output_kind: financial_statement
-    validator: balance_sheet
+    output_mode: json
 """
     contents = VALID_CONFIG.replace(balance_route, "").replace(
         "unsupported_types:\n",
@@ -413,27 +387,27 @@ def test_configuration_can_mark_a_type_unsupported_without_fallback(tmp_path: Pa
         route_table.select(MaterialType.BALANCE_SHEET)
 
 
-def test_unknown_output_kind_is_rejected(tmp_path: Path) -> None:
+def test_unknown_output_mode_is_rejected(tmp_path: Path) -> None:
     contents = VALID_CONFIG.replace(
-        "    output_kind: financial_statement\n",
-        "    output_kind: executable_path\n",
+        "    output_mode: json\n",
+        "    output_mode: executable_path\n",
         1,
     )
     message = _load_error(tmp_path, contents)
-    assert "string_pattern_mismatch" in message
-    assert "routes.Balance_Sheet.output_kind" in message
+    assert "literal_error" in message
+    assert "routes.Balance_Sheet.output_mode" in message
     assert "executable_path" not in message
 
 
-def test_validator_id_rejects_path_like_values(tmp_path: Path) -> None:
+def test_legacy_validator_field_is_rejected_without_disclosing_value(tmp_path: Path) -> None:
     contents = VALID_CONFIG.replace(
-        "    validator: balance_sheet\n",
-        "    validator: ../../dynamic-import\n",
+        "    output_mode: json\n",
+        "    output_mode: json\n    validator: ../../dynamic-import\n",
         1,
     )
     message = _load_error(tmp_path, contents)
-    assert "string_pattern_mismatch" in message
-    assert "routes.Balance_Sheet.validator" in message
+    assert "extra_forbidden" in message
+    assert "routes.Balance_Sheet.<invalid>" in message
     assert "../../dynamic-import" not in message
 
 
@@ -467,17 +441,15 @@ def test_intent_skill_can_be_changed_by_configuration(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("missing_skill_ids", "missing_validator_ids", "expected"),
+    ("missing_skill_ids", "expected"),
     [
-        ({"document-type-routing"}, set[str](), "intent Skill"),
-        ({"balance-sheet-extraction"}, set[str](), "business Skill"),
-        (set[str](), {"balance_sheet"}, "validator"),
+        ({"document-type-routing"}, "intent Skill"),
+        ({"balance-sheet-extraction"}, "business Skill"),
     ],
 )
 def test_route_references_must_exist_in_runtime_registries(
     route_table: FetchRouteTable,
     missing_skill_ids: set[str],
-    missing_validator_ids: set[str],
     expected: str,
 ) -> None:
     skill_ids = {
@@ -488,19 +460,8 @@ def test_route_references_must_exist_in_runtime_registries(
         "account-statement-extraction",
         "other-material-handling",
     } - missing_skill_ids
-    validator_ids = {
-        "balance_sheet",
-        "cash_flow_statement",
-        "income_statement",
-        "account_statement",
-        "other_material",
-    } - missing_validator_ids
-
     with pytest.raises(FetchRouteConfigError, match=expected):
-        route_table.validate_references(
-            skill_ids=skill_ids,
-            validator_ids=validator_ids,
-        )
+        route_table.validate_references(skill_ids=skill_ids)
 
 
 def test_route_references_accept_registered_configured_ids(tmp_path: Path) -> None:
@@ -510,10 +471,6 @@ def test_route_references_accept_registered_configured_ids(tmp_path: Path) -> No
     ).replace(
         "skill_id: balance-sheet-extraction",
         "skill_id: alternate-balance-extraction",
-        1,
-    ).replace(
-        "validator: balance_sheet",
-        "validator: alternate_balance_validator",
         1,
     )
     route_table = _load_config(tmp_path, contents)
@@ -527,17 +484,10 @@ def test_route_references_accept_registered_configured_ids(tmp_path: Path) -> No
             "account-statement-extraction",
             "other-material-handling",
         },
-        validator_ids={
-            "alternate_balance_validator",
-            "cash_flow_statement",
-            "income_statement",
-            "account_statement",
-            "other_material",
-        },
     )
 
 
-def test_one_business_skill_cannot_declare_multiple_output_kinds(
+def test_one_business_skill_cannot_declare_multiple_output_modes(
     tmp_path: Path,
 ) -> None:
     contents = VALID_CONFIG.replace(
@@ -545,7 +495,7 @@ def test_one_business_skill_cannot_declare_multiple_output_kinds(
         "  Bank_Statement:\n    skill_id: balance-sheet-extraction\n",
     )
 
-    with pytest.raises(FetchRouteConfigError, match="multiple output kinds"):
+    with pytest.raises(FetchRouteConfigError, match="multiple output modes"):
         _load_config(tmp_path, contents)
 
 
@@ -612,8 +562,7 @@ def test_other_has_an_explicit_route_and_unsupported_never_falls_back(
     other_route = route_table.select(MaterialType.OTHER)
     assert other_route.model_dump(mode="json") == {
         "skill_id": "other-material-handling",
-        "output_kind": "other_material",
-        "validator": "other_material",
+        "output_mode": "text",
     }
 
     with pytest.raises(UnsupportedMaterialTypeError):
@@ -626,8 +575,7 @@ def test_route_model_exposes_only_stable_dispatch_metadata(
     route = route_table.select(MaterialType.BALANCE_SHEET)
     assert route.model_dump(mode="json") == {
         "skill_id": "balance-sheet-extraction",
-        "output_kind": "financial_statement",
-        "validator": "balance_sheet",
+        "output_mode": "json",
     }
 
 
@@ -635,8 +583,8 @@ def test_route_rejects_configuration_fields_that_could_enter_path_execution(
     tmp_path: Path,
 ) -> None:
     contents = VALID_CONFIG.replace(
-        "    validator: balance_sheet\n",
-        "    validator: balance_sheet\n    executable_path: ../../skills/evil.py\n",
+        "    output_mode: json\n",
+        "    output_mode: json\n    executable_path: ../../skills/evil.py\n",
         1,
     )
     message = _load_error(tmp_path, contents)

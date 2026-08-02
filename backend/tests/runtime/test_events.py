@@ -1,6 +1,6 @@
 import json
 from datetime import UTC, datetime, timedelta, timezone
-from typing import get_args
+from typing import cast, get_args
 from uuid import uuid4
 
 import pytest
@@ -8,12 +8,9 @@ from pydantic import SecretStr, ValidationError
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
-    FinancialStatementResult,
     IntentResult,
     MaterialType,
-    StatementPeriod,
     ThinkingLevel,
-    ValidationSummary,
 )
 from app.runtime.events import (
     PUBLIC_EVENT_TYPES,
@@ -31,11 +28,13 @@ EXPECTED_EVENT_TYPES = (
     "run.started",
     "stage.started",
     "intent.completed",
+    "direct_answer.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
-    "validation.completed",
     "stage.completed",
+    "output.snapshot",
+    "output.delta",
     "run.completed",
     "run.failed",
 )
@@ -63,14 +62,117 @@ def sample_stage_event() -> RunEvent:
     )
 
 
-def _financial_result() -> FinancialStatementResult:
-    return FinancialStatementResult(
-        result_kind="financial_statement",
-        document_type=MaterialType.BALANCE_SHEET,
-        report_info=[],
-        periods=[StatementPeriod(report_year="2025", fields=[])],
-        confidence_score=95,
+def _financial_result() -> dict[str, object]:
+    return {
+        "status": "success",
+        "data": {"report_name": "资产负债表", "year_data": []},
+    }
+
+
+def test_completed_event_exposes_result_format_without_public_validation() -> None:
+    event = RunEvent(
+        run_id=uuid4(),
+        event_type="run.completed",
+        stage="run",
+        status="completed",
+        message="处理完成",
+        usage_delta=UsageSnapshot(requests=1),
+        data=PublicEventData(
+            model_request_count=1,
+            run_count=1,
+            duration_ms=1,
+            result_format="json",
+            result=_financial_result(),
+        ),
     )
+
+    assert event.data is not None
+    assert event.data.result_format == "json"
+    assert "validation" not in PublicEventData.model_fields
+    assert "validation" not in RunRecord.model_fields
+
+
+def test_completed_event_requires_result_format() -> None:
+    with pytest.raises(ValidationError, match="result_format"):
+        RunEvent(
+            run_id=uuid4(),
+            event_type="run.completed",
+            stage="run",
+            status="completed",
+            message="处理完成",
+            usage_delta=UsageSnapshot(requests=1),
+            data=PublicEventData(
+                model_request_count=1,
+                run_count=1,
+                duration_ms=1,
+                result=_financial_result(),
+            ),
+        )
+
+
+def _valid_process_event_payload(event_type: str) -> dict[str, object]:
+    intent = IntentResult(
+        document_type=MaterialType.BALANCE_SHEET,
+        confidence=0.98,
+        reason_summary="材料属于资产负债表",
+    )
+    common: dict[str, object] = {
+        "run_id": uuid4(),
+        "event_type": event_type,
+        "message": "过程事件",
+    }
+    match event_type:
+        case "run.started":
+            return {**common, "stage": "run", "status": "running"}
+        case "stage.started":
+            return {**common, "stage": "intent", "status": "running"}
+        case "intent.completed":
+            return {
+                **common,
+                "stage": "intent",
+                "status": "completed",
+                "data": {"intent": intent.model_dump(mode="json")},
+            }
+        case "direct_answer.completed":
+            return {**common, "stage": "router", "status": "completed"}
+        case "skill.selected":
+            return {
+                **common,
+                "stage": "router",
+                "status": "completed",
+                "data": {"skill_id": "balance-sheet-extraction"},
+            }
+        case "capability.loaded":
+            return {
+                **common,
+                "stage": "intent",
+                "status": "completed",
+                "data": {"capability_id": "document-type-routing"},
+            }
+        case "model.request.completed":
+            return {
+                **common,
+                "stage": "intent",
+                "status": "completed",
+                "usage_delta": {"requests": 1},
+                "data": {"model_request_count": 1},
+            }
+        case "stage.completed":
+            return {**common, "stage": "extraction", "status": "completed"}
+        case _:
+            raise AssertionError(f"unsupported process event fixture: {event_type}")
+
+
+PROCESS_EVENT_TYPES = (
+    "run.started",
+    "stage.started",
+    "intent.completed",
+    "direct_answer.completed",
+    "skill.selected",
+    "capability.loaded",
+    "model.request.completed",
+    "stage.completed",
+)
 
 
 def test_public_event_types_match_the_complete_stable_contract() -> None:
@@ -164,15 +266,16 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         "model_request_count",
         "run_count",
         "duration_ms",
-        "validation",
+        "result_format",
         "result",
+        "partial",
+        "delta",
     }
     intent = IntentResult(
         document_type=MaterialType.BALANCE_SHEET,
         confidence=0.98,
         reason_summary="材料属于资产负债表",
     )
-    validation = ValidationSummary(status="passed", checks=[])
     result = _financial_result()
 
     data = PublicEventData(
@@ -187,15 +290,15 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         model_request_count=2,
         run_count=2,
         duration_ms=12.5,
-        validation=validation,
+        result_format="json",
         result=result,
     )
 
     assert set(PublicEventData.model_fields) == expected_fields
     assert data.trace_available is True
     assert data.intent is intent
-    assert data.validation is validation
-    assert data.result is result
+    assert data.result_format == "json"
+    assert data.result == result
 
 
 @pytest.mark.parametrize(
@@ -206,7 +309,6 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         {"duration_ms": -1},
         {"duration_ms": float("nan")},
         {"model": "model name with spaces"},
-        {"result": {"model_response": "placeholder"}},
     ),
 )
 def test_public_event_data_rejects_invalid_public_fields(
@@ -241,7 +343,7 @@ def test_run_record_rejects_events_from_another_run() -> None:
             run_id=run_id,
             conversation_id=uuid4(),
             status="running",
-            requested_thinking=ThinkingLevel.MEDIUM,
+            requested_thinking=ThinkingLevel.LOW,
             model_name="deepseek-v4-flash",
             events=[
                 RunEvent(
@@ -323,13 +425,257 @@ def test_usage_delta_is_fieldwise_and_never_negative() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "invalid_event",
+    (
+        {
+            "usage_delta": None,
+            "data": {"model_request_count": 1},
+        },
+        {
+            "usage_delta": {"requests": 2},
+            "data": {"model_request_count": 2},
+        },
+        {
+            "usage_delta": {"requests": 1},
+            "data": None,
+        },
+    ),
+    ids=["missing-usage", "non-unit-request-delta", "missing-request-count"],
+)
+def test_model_request_completed_requires_single_request_usage_contract(
+    invalid_event: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError, match="model.request.completed"):
+        RunEvent.model_validate(
+            {
+                "run_id": uuid4(),
+                "event_type": "model.request.completed",
+                "stage": "intent",
+                "status": "completed",
+                "message": "模型请求已完成",
+                **invalid_event,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_event",
+    (
+        {
+            "event_type": "run.completed",
+            "status": "completed",
+            "usage_delta": None,
+            "data": None,
+        },
+        {
+            "event_type": "run.completed",
+            "status": "completed",
+            "usage_delta": {"requests": 1},
+            "data": {
+                "model_request_count": 2,
+                "run_count": 1,
+                "duration_ms": 1,
+                "result_format": "json",
+                "result": _financial_result(),
+            },
+        },
+        {
+            "event_type": "run.completed",
+            "status": "completed",
+            "usage_delta": {"requests": 1},
+            "data": {
+                "model_request_count": 1,
+                "run_count": 1,
+                "duration_ms": 1,
+            },
+        },
+        {
+            "event_type": "run.failed",
+            "status": "failed",
+            "usage_delta": {"requests": 1},
+            "data": {
+                "model_request_count": 1,
+                "run_count": 1,
+                "duration_ms": 1,
+            },
+        },
+    ),
+    ids=["missing-metrics", "request-count-mismatch", "missing-result", "missing-error"],
+)
+def test_terminal_events_require_authoritative_snapshot_contract(
+    invalid_event: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError, match=r"run\.(completed|failed)"):
+        RunEvent.model_validate(
+            {
+                "run_id": uuid4(),
+                "stage": "run",
+                "message": "终态",
+                **invalid_event,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    (
+        {"stage": "run"},
+        {"status": "running"},
+        {"data": {"model_request_count": 0}},
+        {
+            "error": {
+                "code": "internal_error",
+                "message": "处理失败，请稍后重试",
+                "stage": "intent",
+            }
+        },
+        {
+            "data": {
+            "model_request_count": 1,
+            "result_format": "json",
+                "result": _financial_result(),
+            }
+        },
+    ),
+    ids=["wrong-stage", "wrong-status", "zero-count", "has-error", "has-result"],
+)
+def test_model_request_completed_rejects_semantic_contradictions(
+    override: dict[str, object],
+) -> None:
+    event: dict[str, object] = {
+        "run_id": uuid4(),
+        "event_type": "model.request.completed",
+        "stage": "intent",
+        "status": "completed",
+        "message": "模型请求已完成",
+        "usage_delta": {"requests": 1},
+        "data": {"model_request_count": 1},
+    }
+    event.update(override)
+
+    with pytest.raises(ValidationError, match="model.request.completed"):
+        RunEvent.model_validate(event)
+
+
+@pytest.mark.parametrize(
+    "override",
+    (
+        {"stage": "intent"},
+        {"status": "failed"},
+    ),
+    ids=["wrong-stage", "wrong-status"],
+)
+def test_run_completed_rejects_semantic_contradictions(
+    override: dict[str, object],
+) -> None:
+    event: dict[str, object] = {
+        "run_id": uuid4(),
+        "event_type": "run.completed",
+        "stage": "run",
+        "status": "completed",
+        "message": "处理完成",
+        "usage_delta": {"requests": 1},
+        "data": {
+            "model_request_count": 1,
+            "run_count": 1,
+            "duration_ms": 1,
+            "result_format": "json",
+                "result": _financial_result(),
+        },
+    }
+    event.update(override)
+
+    with pytest.raises(ValidationError, match="run.completed"):
+        RunEvent.model_validate(event)
+
+
+def test_run_failed_rejects_completed_status_but_keeps_specific_failure_stage() -> None:
+    common: dict[str, object] = {
+        "run_id": uuid4(),
+        "event_type": "run.failed",
+        "stage": "intent",
+        "message": "意图识别失败",
+        "usage_delta": {"requests": 1},
+        "error": {
+            "code": "intent_run_failed",
+            "message": "意图识别失败",
+            "stage": "intent",
+        },
+        "data": {
+            "model_request_count": 1,
+            "run_count": 1,
+            "duration_ms": 1,
+        },
+    }
+
+    with pytest.raises(ValidationError, match="run.failed"):
+        RunEvent.model_validate({**common, "status": "completed"})
+
+    event = RunEvent.model_validate({**common, "status": "failed"})
+    assert event.stage == "intent"
+
+
+@pytest.mark.parametrize("event_type", PROCESS_EVENT_TYPES)
+@pytest.mark.parametrize("forbidden_field", ("error", "result"))
+def test_nonterminal_process_events_reject_error_and_result(
+    event_type: str,
+    forbidden_field: str,
+) -> None:
+    payload = _valid_process_event_payload(event_type)
+    if forbidden_field == "error":
+        payload["error"] = {
+            "code": "internal_error",
+            "message": "处理失败，请稍后重试",
+            "stage": "run",
+        }
+    else:
+        data = cast(dict[str, object], payload.setdefault("data", {}))
+        data["result"] = _financial_result()
+
+    with pytest.raises(ValidationError, match=event_type.replace(".", r"\.")):
+        RunEvent.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("event_type", "override"),
+    (
+        ("run.started", {"stage": "intent"}),
+        ("run.started", {"status": "completed"}),
+        ("stage.started", {"stage": "router"}),
+        ("stage.started", {"status": "completed"}),
+        ("intent.completed", {"stage": "router"}),
+        ("intent.completed", {"status": "running"}),
+        ("intent.completed", {"data": None}),
+        ("direct_answer.completed", {"stage": "intent"}),
+        ("direct_answer.completed", {"status": "running"}),
+        ("skill.selected", {"stage": "intent"}),
+        ("skill.selected", {"status": "running"}),
+        ("skill.selected", {"data": None}),
+        ("capability.loaded", {"stage": "router"}),
+        ("capability.loaded", {"status": "running"}),
+        ("capability.loaded", {"data": None}),
+        ("stage.completed", {"stage": "router"}),
+        ("stage.completed", {"status": "running"}),
+    ),
+)
+def test_process_event_types_reject_invalid_stage_status_or_required_data(
+    event_type: str,
+    override: dict[str, object],
+) -> None:
+    payload = _valid_process_event_payload(event_type)
+    payload.update(override)
+
+    with pytest.raises(ValidationError, match=event_type.replace(".", r"\.")):
+        RunEvent.model_validate(payload)
+
+
 def test_run_record_reuses_business_models_and_only_accepts_public_statuses() -> None:
     intent = IntentResult(
         document_type=MaterialType.BALANCE_SHEET,
         confidence=0.98,
         reason_summary="材料属于资产负债表",
     )
-    validation = ValidationSummary(status="passed", checks=[])
     stage = StageSnapshot(
         name="intent",
         status="completed",
@@ -340,25 +686,24 @@ def test_run_record_reuses_business_models_and_only_accepts_public_statuses() ->
         run_id=uuid4(),
         conversation_id=uuid4(),
         status="completed",
-        requested_thinking=ThinkingLevel.MEDIUM,
-        effective_thinking="medium",
+        requested_thinking=ThinkingLevel.LOW,
+        effective_thinking="low",
         model_name="deepseek-v4-flash",
         intent=intent,
         selected_skill_id="balance-sheet-extraction",
         intent_stage=stage,
-        validation=validation,
         error=PublicError(code="none", message="无错误", stage="run"),
     )
 
     assert record.intent is intent
-    assert record.validation is validation
-    assert record.requested_thinking is ThinkingLevel.MEDIUM
-    assert record.effective_thinking == "medium"
+    assert "validation" not in RunRecord.model_fields
+    assert record.requested_thinking is ThinkingLevel.LOW
+    assert record.effective_thinking == "low"
     assert record.intent_stage is stage
     assert {
         "prompt",
         "message",
-        "document_payload",
+        "document_text",
         "skill_content",
         "raw_model_output",
         "thinking_content",
@@ -369,7 +714,7 @@ def test_run_record_reuses_business_models_and_only_accepts_public_statuses() ->
             run_id=uuid4(),
             conversation_id=uuid4(),
             status="unknown",  # pyright: ignore[reportArgumentType]
-            requested_thinking=ThinkingLevel.MEDIUM,
+            requested_thinking=ThinkingLevel.LOW,
             model_name="deepseek-v4-flash",
         )
 

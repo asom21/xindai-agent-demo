@@ -2,12 +2,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { API_BASE_URL, ApiError } from "../../../api/http";
 import {
-  fetchBalanceSheetExample,
   fetchHealthStatus,
   fetchRunTrace,
   fetchSkillCatalog,
+  fetchTestCase,
+  fetchTestCaseCatalog,
 } from "./fetchAgentApi";
-import type { RunRecordResponse, UsageSnapshot } from "../types";
+import type {
+  PublicEventData,
+  RunEvent,
+  RunRecordResponse,
+  UsageSnapshot,
+} from "../types";
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -52,7 +58,6 @@ const runUsage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
   total_tokens: 0,
   ...overrides,
 });
-
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 const RETURNED_RUN_ID = "33333333-3333-4333-8333-333333333333";
 const CASED_RUN_ID = "abcdefab-cdef-4abc-8def-abcdefabcdef";
@@ -64,7 +69,7 @@ const runTrace = (): RunRecordResponse => ({
   status: "completed",
   started_at: "2026-08-01T08:00:00Z",
   duration_ms: 1530.5,
-  requested_thinking: "medium",
+  requested_thinking: "low",
   effective_thinking: "provider_default",
   model_name: "deepseek-v4-flash",
   intent: {
@@ -98,9 +103,10 @@ const runTrace = (): RunRecordResponse => ({
       usage_delta: null,
       error: null,
       data: {
+        trace_available: true,
         conversation_id: CONVERSATION_ID,
         model: "deepseek-v4-flash",
-        requested_thinking: "medium",
+        requested_thinking: "low",
         effective_thinking: "provider_default",
       },
     },
@@ -165,31 +171,6 @@ const runTrace = (): RunRecordResponse => ({
       data: { model_request_count: 2 },
     },
     {
-      event_id: "99999999-9999-4999-8999-999999999999",
-      run_id: RUN_ID,
-      timestamp: "2026-08-01T08:00:06Z",
-      event_type: "validation.completed",
-      stage: "validation",
-      status: "completed",
-      message: "校验完成",
-      usage_delta: null,
-      error: null,
-      data: {
-        validation: {
-          status: "passed",
-          checks: [{
-            name: "资产 = 负债 + 所有者权益",
-            status: "passed",
-            expected: "100",
-            actual: "100",
-            difference: "0",
-            missing_fields: [],
-          }],
-          missing_fields: [],
-        },
-      },
-    },
-    {
       event_id: "88888888-8888-4888-8888-888888888888",
       run_id: RUN_ID,
       timestamp: "2026-08-01T08:00:07Z",
@@ -200,95 +181,92 @@ const runTrace = (): RunRecordResponse => ({
       usage_delta: runUsage({ requests: 2, tool_calls: 1, input_tokens: 30, output_tokens: 15, cache_read_tokens: 3, cache_write_tokens: 2, total_tokens: 45 }),
       error: null,
       data: {
+        trace_available: true,
         conversation_id: CONVERSATION_ID,
         model: "deepseek-v4-flash",
-        requested_thinking: "medium",
+        requested_thinking: "low",
         effective_thinking: "provider_default",
         model_request_count: 2,
         run_count: 2,
         duration_ms: 1530.5,
-        result: {
-          result_kind: "other_material",
-          status: "success",
-          document_type: "other",
-          tags: [],
-          summary: "公开摘要",
-          sections: [],
-        },
+        result_format: "text",
+        result: "公开摘要",
       },
     },
   ],
   usage: runUsage({ requests: 2, tool_calls: 1, input_tokens: 30, output_tokens: 15, cache_read_tokens: 3, cache_write_tokens: 2, total_tokens: 45 }),
-  validation: {
-    status: "passed",
-    checks: [{
-      name: "资产 = 负债 + 所有者权益",
-      status: "passed",
-      expected: "100",
-      actual: "100",
-      difference: "0",
-      missing_fields: [],
-    }],
-    missing_fields: [],
-  },
   trace_id: "1".repeat(32),
   span_id: "2".repeat(16),
   logfire_url: `https://logfire.example/runs/${RUN_ID}`,
   error: null,
 });
 
-const holeWithExtraKey = new Array(1);
-Object.defineProperty(holeWithExtraKey, "extra", {
-  value: 1,
-  enumerable: true,
-});
+const completedRecordEvent = (): RunEvent =>
+  runTrace().events.find((event) => event.event_type === "run.completed")!;
 
-const customPrototypeArray = [1];
-Object.setPrototypeOf(customPrototypeArray, Object.create(Array.prototype));
+const modelRequestRecordEvent = (): RunEvent =>
+  runTrace().events.find(
+    (event) => event.event_type === "model.request.completed",
+  )!;
 
-const nullPrototypeArray = [1];
-Object.setPrototypeOf(nullPrototypeArray, null);
-
-const nullPrototypeObject = Object.assign(Object.create(null), { value: 1 });
-
-const arrayWithSymbol = [1];
-Object.defineProperty(arrayWithSymbol, Symbol("secret-symbol"), {
-  value: 2,
-  enumerable: true,
-});
-
-const arrayWithNonEnumerableIndex = new Array(1);
-Object.defineProperty(arrayWithNonEnumerableIndex, "0", {
-  value: 1,
-  enumerable: false,
-});
-
-const throwingObject = new Proxy(
-  {},
-  {
-    ownKeys() {
-      throw new Error("secret-proxy-payload");
-    },
+const failedRecordEvent = (): RunEvent => ({
+  event_id: "77777777-7777-4777-8777-777777777777",
+  run_id: RUN_ID,
+  timestamp: "2026-08-01T08:00:08Z",
+  event_type: "run.failed",
+  stage: "run",
+  status: "failed",
+  message: "运行失败",
+  usage_delta: runUsage({ requests: 1, total_tokens: 8 }),
+  error: { code: "run_failed", message: "运行失败", stage: "run" },
+  data: {
+    trace_available: true,
+    model_request_count: 1,
+    run_count: 1,
+    duration_ms: 50,
   },
-);
+});
 
-const revokedArray = Proxy.revocable([1], {});
-revokedArray.revoke();
+const serializedEventData = (
+  overrides: Partial<PublicEventData> = {},
+): PublicEventData => ({
+  trace_available: null,
+  conversation_id: null,
+  model: null,
+  requested_thinking: null,
+  effective_thinking: null,
+  intent: null,
+  skill_id: null,
+  capability_id: null,
+  model_request_count: null,
+  run_count: null,
+  duration_ms: null,
+  result_format: null,
+  result: null,
+  ...overrides,
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("fetch Agent read-only API helpers", () => {
-  it("loads a finite JSON object or array example with AbortSignal", async () => {
-    const payload = [{ report_year: "2025", value: 1.25 }];
+  it("loads test case catalog metadata without bulk content", async () => {
+    const payload = {
+      items: [{
+        id: "balance-sheet",
+        name: "资产负债表",
+        description: "结构化资产负债表测试材料",
+        char_count: 14_541,
+      }],
+    };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
     vi.stubGlobal("fetch", fetchMock);
     const controller = new AbortController();
 
-    await expect(fetchBalanceSheetExample(controller.signal)).resolves.toEqual(payload);
+    await expect(fetchTestCaseCatalog(controller.signal)).resolves.toEqual(payload);
     expect(fetchMock).toHaveBeenCalledWith(
-      `${API_BASE_URL}/examples/fetch/balance-sheet`,
+      `${API_BASE_URL}/agents/fetch/test-cases`,
       expect.objectContaining({
         method: "GET",
         headers: { Accept: "application/json" },
@@ -297,59 +275,66 @@ describe("fetch Agent read-only API helpers", () => {
     );
   });
 
-  it.each([
-    ["primitive", "secret-example"],
-    ["non-finite", [{ amount: Number.POSITIVE_INFINITY }]],
-    ["unknown value", [{ value: undefined }]],
-    ["non-plain object", { created_at: new Date("2026-08-01T00:00:00Z") }],
-    ["sparse array", new Array(1)],
-    ["hole plus extra enumerable key", holeWithExtraKey],
-    ["custom array prototype", customPrototypeArray],
-    ["null array prototype", nullPrototypeArray],
-    ["null object prototype", nullPrototypeObject],
-    ["extra symbol key", arrayWithSymbol],
-    ["non-enumerable array index", arrayWithNonEnumerableIndex],
-    ["throwing object reflection", throwingObject],
-    ["revoked array proxy", revokedArray.proxy],
-  ])("rejects malformed example %s without retaining its payload", async (_name, payload) => {
-    const response = jsonResponse({});
-    vi.spyOn(response, "json").mockResolvedValue(payload);
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+  it("loads one test case body on demand without parsing JSON-looking text", async () => {
+    const payload = {
+      id: "balance-sheet",
+      name: "资产负债表",
+      content: '{"type":"text","value":"原样正文"}',
+    };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
+    vi.stubGlobal("fetch", fetchMock);
 
-    let thrown: unknown;
-    try {
-      await fetchBalanceSheetExample();
-    } catch (error) {
-      thrown = error;
-    }
-
-    expect(thrown).toBeInstanceOf(ApiError);
-    expect(thrown).toMatchObject({ code: "invalid_response", status: 200 });
-    expect(String(thrown)).not.toContain("secret-example");
+    await expect(fetchTestCase("balance-sheet")).resolves.toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${API_BASE_URL}/agents/fetch/test-cases/balance-sheet`,
+      expect.objectContaining({ method: "GET" }),
+    );
   });
 
-  it("uses the shared safe HTTP error parser for non-2xx example responses", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        jsonResponse({ error: { code: "temporarily_unavailable", message: "请稍后重试" } }, 503),
-      ),
-    );
+  it.each([
+    ["catalog content leak", { items: [{ id: "a", name: "A", description: "B", char_count: 1, content: "secret" }] }],
+    ["duplicate id", { items: [
+      { id: "a", name: "A", description: "B", char_count: 1 },
+      { id: "a", name: "C", description: "D", char_count: 2 },
+    ] }],
+    ["invalid id", { items: [{ id: "../secret", name: "A", description: "B", char_count: 1 }] }],
+    ["invalid count", { items: [{ id: "a", name: "A", description: "B", char_count: 0 }] }],
+  ])("rejects malformed test case catalog: %s", async (_name, payload) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
 
-    await expect(fetchBalanceSheetExample()).rejects.toMatchObject({
-      code: "temporarily_unavailable",
-      message: "请稍后重试",
-      status: 503,
+    await expect(fetchTestCaseCatalog()).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 200,
     });
   });
 
-  it("preserves AbortError thrown while decoding JSON", async () => {
-    const abortError = new DOMException("Aborted", "AbortError");
-    const response = jsonResponse({});
-    vi.spyOn(response, "json").mockRejectedValue(abortError);
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+  it.each([
+    { id: "balance-sheet", name: "资产负债表", content: "" },
+    { id: "../secret", name: "资产负债表", content: "正文" },
+    { id: "balance-sheet", name: "", content: "正文" },
+    { id: "balance-sheet", name: "资产负债表", content: "正文", extra: "secret" },
+  ])("rejects malformed test case content %#", async (payload) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
 
-    await expect(fetchBalanceSheetExample()).rejects.toBe(abortError);
+    await expect(fetchTestCase("balance-sheet")).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 200,
+    });
+  });
+
+  it("uses the shared safe HTTP error parser for non-2xx test case responses", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse({ error: { code: "test_case_not_found", message: "测试案例不存在" } }, 404),
+      ),
+    );
+
+    await expect(fetchTestCase("missing")).rejects.toMatchObject({
+      code: "test_case_not_found",
+      message: "测试案例不存在",
+      status: 404,
+    });
   });
 
   it.each([
@@ -392,6 +377,10 @@ describe("fetch Agent read-only API helpers", () => {
       model: "deepseek-v4-flash",
       skill_count: 6,
       storage: "memory",
+      streaming: {
+        heartbeat_interval_ms: 5_000,
+        stale_after_ms: 20_000,
+      },
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(health)));
 
@@ -404,6 +393,9 @@ describe("fetch Agent read-only API helpers", () => {
     { status: "ok", model_configured: true, model: " ", skill_count: 6, storage: "memory" },
     { status: "ok", model_configured: true, model: "m", skill_count: -1, storage: "memory" },
     { status: "ok", model_configured: true, model: "m", skill_count: 6, storage: "disk" },
+    { status: "ok", model_configured: true, model: "m", skill_count: 6, storage: "memory", input_limits: { fetch_message_max_chars: 1 } },
+    { status: "ok", model_configured: true, model: "m", skill_count: 6, storage: "memory", streaming: { heartbeat_interval_ms: 0, stale_after_ms: 20_000 } },
+    { status: "ok", model_configured: true, model: "m", skill_count: 6, storage: "memory", streaming: { heartbeat_interval_ms: 5_000, stale_after_ms: -1 } },
     { status: "ok", model_configured: true, model: "m", skill_count: 6, storage: "memory", extra: true },
   ])("rejects malformed health payload %#", async (payload) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
@@ -495,7 +487,56 @@ describe("fetch Agent read-only API helpers", () => {
     });
   });
 
-  it("accepts RunRecord events allowed by the backend schema without SSE-only terminal data", async () => {
+  it("accepts backend RunRecord JSON with explicit null optional event data", async () => {
+    const source = runTrace();
+    const started = source.events.find(
+      (event) => event.event_type === "run.started",
+    )!;
+    const modelRequest = modelRequestRecordEvent();
+    const failed = failedRecordEvent();
+    const payload: RunRecordResponse = {
+      ...source,
+      status: "failed",
+      duration_ms: 50,
+      selected_skill_id: null,
+      extraction_stage: null,
+      events: [
+        {
+          ...started,
+          data: serializedEventData({
+            trace_available: true,
+            conversation_id: CONVERSATION_ID,
+            model: "deepseek-v4-flash",
+            requested_thinking: "low",
+            effective_thinking: "provider_default",
+          }),
+        },
+        {
+          ...modelRequest,
+          data: serializedEventData({ model_request_count: 1 }),
+        },
+        {
+          ...failed,
+          data: serializedEventData({
+            trace_available: true,
+            model: "deepseek-v4-flash",
+            requested_thinking: "low",
+            effective_thinking: "provider_default",
+            model_request_count: 1,
+            run_count: 1,
+            duration_ms: 50,
+          }),
+        },
+      ],
+      usage: runUsage({ requests: 1, total_tokens: 8 }),
+      error: { code: "run_failed", message: "运行失败", stage: "run" },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+    await expect(fetchRunTrace(RUN_ID)).resolves.toEqual(payload);
+  });
+
+  it("rejects a run.completed record event with null terminal snapshots", async () => {
     const payload = runTrace();
     payload.events = [{
       event_id: "77777777-7777-4777-8777-777777777777",
@@ -511,8 +552,94 @@ describe("fetch Agent read-only API helpers", () => {
     }];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
 
-    await expect(fetchRunTrace(RUN_ID)).resolves.toEqual(payload);
+    await expect(fetchRunTrace(RUN_ID)).rejects.toMatchObject({
+      code: "invalid_response",
+      status: 200,
+    });
   });
+
+  it.each([
+    ["run.completed missing usage", () => ({ ...completedRecordEvent(), usage_delta: null })],
+    ["run.completed missing data", () => ({ ...completedRecordEvent(), data: null })],
+    ["run.completed missing result", () => {
+      const completed = completedRecordEvent();
+      const data = { ...completed.data };
+      delete data.result;
+      return { ...completed, data };
+    }],
+    ["run.completed missing result format", () => {
+      const completed = completedRecordEvent();
+      const data = { ...completed.data };
+      delete data.result_format;
+      return { ...completed, data };
+    }],
+    ["run.completed result format mismatch", () => ({
+      ...completedRecordEvent(),
+      data: { ...completedRecordEvent().data, result_format: "json" },
+    })],
+    ["run.completed wrong stage", () => ({ ...completedRecordEvent(), stage: "extraction" as const })],
+    ["run.completed wrong status", () => ({ ...completedRecordEvent(), status: "failed" as const })],
+    ["run.completed has error", () => ({
+      ...completedRecordEvent(),
+      error: { code: "run_failed", message: "运行失败", stage: "run" as const },
+    })],
+    ["run.completed request count mismatch", () => {
+      const completed = completedRecordEvent();
+      return { ...completed, data: { ...completed.data, model_request_count: 1 } };
+    }],
+    ["run.failed missing usage", () => ({ ...failedRecordEvent(), usage_delta: null })],
+    ["run.failed missing data", () => ({ ...failedRecordEvent(), data: null })],
+    ["run.failed missing error", () => ({ ...failedRecordEvent(), error: null })],
+    ["run.failed wrong status", () => ({ ...failedRecordEvent(), status: "completed" as const })],
+    ["run.failed has result", () => ({
+      ...failedRecordEvent(),
+      data: {
+        ...failedRecordEvent().data,
+        result: completedRecordEvent().data?.result,
+      },
+    })],
+    ["run.failed request count mismatch", () => ({
+      ...failedRecordEvent(),
+      data: { ...failedRecordEvent().data, model_request_count: 2 },
+    })],
+    ["model request wrong stage", () => ({ ...modelRequestRecordEvent(), stage: "router" as const })],
+    ["model request wrong status", () => ({ ...modelRequestRecordEvent(), status: "running" as const })],
+    ["model request has zero request delta", () => ({
+      ...modelRequestRecordEvent(),
+      usage_delta: { ...modelRequestRecordEvent().usage_delta!, requests: 0 },
+    })],
+    ["model request has multiple request delta", () => ({
+      ...modelRequestRecordEvent(),
+      usage_delta: { ...modelRequestRecordEvent().usage_delta!, requests: 2 },
+    })],
+    ["model request count is zero", () => ({
+      ...modelRequestRecordEvent(),
+      data: { ...modelRequestRecordEvent().data, model_request_count: 0 },
+    })],
+    ["model request has error", () => ({
+      ...modelRequestRecordEvent(),
+      error: { code: "run_failed", message: "运行失败", stage: "intent" as const },
+    })],
+    ["model request has result", () => ({
+      ...modelRequestRecordEvent(),
+      data: {
+        ...modelRequestRecordEvent().data,
+        result: completedRecordEvent().data?.result,
+      },
+    })],
+  ] satisfies Array<[string, () => RunEvent]>)(
+    "rejects invalid RunRecord event contract: %s",
+    async (_name, makeEvent) => {
+      const payload = runTrace();
+      payload.events = [makeEvent()];
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+      await expect(fetchRunTrace(RUN_ID)).rejects.toMatchObject({
+        code: "invalid_response",
+        status: 200,
+      });
+    },
+  );
 
   it.each([
     ["extra top-level field", { ...runTrace(), secret_payload: "SECRET-TOP" }],
@@ -527,8 +654,7 @@ describe("fetch Agent read-only API helpers", () => {
     ["invalid stage status", { ...runTrace(), extraction_stage: { ...runTrace().extraction_stage!, status: "skipped" } }],
     ["event run id mismatch", { ...runTrace(), events: runTrace().events.map((item, index) => index === 0 ? { ...item, run_id: CONVERSATION_ID } : item) }],
     ["event has extra field", { ...runTrace(), events: runTrace().events.map((item, index) => index === 0 ? { ...item, secret: "SECRET-EVENT" } : item) }],
-    ["invalid validation status", { ...runTrace(), validation: { ...runTrace().validation!, status: "unknown" } }],
-    ["non-decimal validation value", { ...runTrace(), validation: { ...runTrace().validation!, checks: [{ ...runTrace().validation!.checks[0], actual: "not-a-number" }] } }],
+    ["removed public validation field", { ...runTrace(), validation: { status: "passed" } }],
     ["javascript URL", { ...runTrace(), logfire_url: "javascript:alert(1)" }],
     ["data URL", { ...runTrace(), logfire_url: "data:text/html,secret" }],
     ["credential URL", { ...runTrace(), logfire_url: "https://user:password@logfire.example/run" }],

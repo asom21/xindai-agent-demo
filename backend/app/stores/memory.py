@@ -21,7 +21,7 @@ def _as_utc(value: datetime) -> datetime:
 class ConversationTurn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    user_message: str = Field(min_length=1, max_length=4_000)
+    user_message: str = Field(min_length=1)
     run_id: UUID
     created_at: datetime = Field(default_factory=_utc_now)
 

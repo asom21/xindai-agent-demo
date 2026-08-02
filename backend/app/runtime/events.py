@@ -14,10 +14,11 @@ from pydantic import (
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
-    FetchBusinessResult,
+    DirectAnswerResult,
+    FetchResult,
     IntentResult,
+    ResultFormat,
     ThinkingLevel,
-    ValidationSummary,
 )
 from app.runtime.model import EffectiveThinking
 
@@ -25,11 +26,13 @@ RunEventType = Literal[
     "run.started",
     "stage.started",
     "intent.completed",
+    "direct_answer.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
-    "validation.completed",
     "stage.completed",
+    "output.snapshot",
+    "output.delta",
     "run.completed",
     "run.failed",
 ]
@@ -38,17 +41,32 @@ PUBLIC_EVENT_TYPES: tuple[RunEventType, ...] = (
     "run.started",
     "stage.started",
     "intent.completed",
+    "direct_answer.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
-    "validation.completed",
     "stage.completed",
+    "output.snapshot",
+    "output.delta",
     "run.completed",
     "run.failed",
 )
 
+_NONTERMINAL_PROCESS_EVENT_TYPES = frozenset(
+    {
+        "run.started",
+        "stage.started",
+        "intent.completed",
+        "direct_answer.completed",
+        "skill.selected",
+        "capability.loaded",
+        "model.request.completed",
+        "stage.completed",
+    }
+)
+
 RunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
-RunStageName = Literal["run", "intent", "router", "extraction", "validation"]
+RunStageName = Literal["run", "intent", "router", "extraction"]
 RunEventStatus = Literal[
     "pending",
     "running",
@@ -158,8 +176,10 @@ class PublicEventData(BaseModel):
     model_request_count: int | None = Field(default=None, ge=0)
     run_count: int | None = Field(default=None, ge=0)
     duration_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    validation: ValidationSummary | None = None
-    result: FetchBusinessResult | None = None
+    result_format: ResultFormat | None = None
+    result: FetchResult | None = None
+    partial: bool | None = None
+    delta: str | None = None
 
 
 class RunEvent(BaseModel):
@@ -181,6 +201,190 @@ class RunEvent(BaseModel):
     def normalize_timestamp(cls, value: datetime) -> datetime:
         return _as_utc(value)
 
+    @model_validator(mode="after")
+    def validate_event_contract(self) -> Self:
+        if self.event_type in _NONTERMINAL_PROCESS_EVENT_TYPES:
+            if self.error is not None:
+                raise ValueError(f"{self.event_type} must not include error")
+            if self.data is not None and self.data.result is not None:
+                raise ValueError(f"{self.event_type} must not include data.result")
+
+        if self.event_type == "run.started" and (
+            self.stage != "run" or self.status != "running"
+        ):
+            raise ValueError("run.started requires run stage and running status")
+
+        if self.event_type == "stage.started" and (
+            self.stage not in {"intent", "extraction"}
+            or self.status != "running"
+        ):
+            raise ValueError(
+                "stage.started requires a runnable stage and running status"
+            )
+
+        if self.event_type == "intent.completed":
+            if self.stage != "intent" or self.status != "completed":
+                raise ValueError(
+                    "intent.completed requires intent stage and completed status"
+                )
+            if self.data is None or self.data.intent is None:
+                raise ValueError("intent.completed requires data.intent")
+
+        if self.event_type == "direct_answer.completed" and (
+            self.stage != "router" or self.status != "completed"
+        ):
+            raise ValueError(
+                "direct_answer.completed requires router stage and completed status"
+            )
+
+        if self.event_type == "skill.selected":
+            if self.stage != "router" or self.status != "completed":
+                raise ValueError(
+                    "skill.selected requires router stage and completed status"
+                )
+            if self.data is None or self.data.skill_id is None:
+                raise ValueError("skill.selected requires data.skill_id")
+
+        if self.event_type == "capability.loaded":
+            if (
+                self.stage not in {"intent", "extraction"}
+                or self.status != "completed"
+            ):
+                raise ValueError(
+                    "capability.loaded requires an agent stage and completed status"
+                )
+            if self.data is None or self.data.capability_id is None:
+                raise ValueError("capability.loaded requires data.capability_id")
+
+        if self.event_type == "model.request.completed":
+            if self.stage not in {"intent", "extraction"}:
+                raise ValueError(
+                    "model.request.completed requires intent or extraction stage"
+                )
+            if self.status != "completed":
+                raise ValueError("model.request.completed requires completed status")
+            if self.usage_delta is None or self.usage_delta.requests != 1:
+                raise ValueError(
+                    "model.request.completed requires a one-request usage_delta"
+                )
+            if (
+                self.data is None
+                or self.data.model_request_count is None
+                or self.data.model_request_count < 1
+            ):
+                raise ValueError(
+                    "model.request.completed requires positive data.model_request_count"
+                )
+            if self.error is not None:
+                raise ValueError("model.request.completed must not include error")
+            if self.data.result is not None:
+                raise ValueError("model.request.completed must not include data.result")
+
+        if self.event_type == "stage.completed" and (
+            self.stage not in {"intent", "extraction"}
+            or self.status != "completed"
+        ):
+            raise ValueError(
+                "stage.completed requires a runnable stage and completed status"
+            )
+
+        if self.event_type == "output.snapshot":
+            if self.stage != "extraction" or self.status != "running":
+                raise ValueError(
+                    "output.snapshot requires extraction stage and running status"
+                )
+            if (
+                self.data is None
+                or self.data.result_format != "json"
+                or self.data.partial is not True
+                or not isinstance(self.data.result, dict)
+                or self.data.delta is not None
+            ):
+                raise ValueError(
+                    "output.snapshot requires a partial JSON object without delta"
+                )
+            if self.error is not None or self.usage_delta is not None:
+                raise ValueError("output.snapshot must not include error or usage")
+
+        if self.event_type == "output.delta":
+            if self.stage != "extraction" or self.status != "running":
+                raise ValueError(
+                    "output.delta requires extraction stage and running status"
+                )
+            if (
+                self.data is None
+                or self.data.result_format not in {"markdown", "text"}
+                or self.data.partial is not True
+                or not self.data.delta
+                or self.data.result is not None
+            ):
+                raise ValueError(
+                    "output.delta requires a partial text delta without result"
+                )
+            if self.error is not None or self.usage_delta is not None:
+                raise ValueError("output.delta must not include error or usage")
+
+        if self.event_type in {"run.completed", "run.failed"}:
+            if self.usage_delta is None or self.data is None:
+                raise ValueError(
+                    f"{self.event_type} requires usage_delta and terminal data"
+                )
+            if (
+                self.data.model_request_count is None
+                or self.data.run_count is None
+                or self.data.duration_ms is None
+            ):
+                raise ValueError(
+                    f"{self.event_type} requires terminal metrics"
+                )
+            if self.data.model_request_count != self.usage_delta.requests:
+                raise ValueError(
+                    f"{self.event_type} model_request_count must match usage requests"
+                )
+
+        if self.event_type == "run.completed":
+            if self.stage != "run" or self.status != "completed":
+                raise ValueError(
+                    "run.completed requires run stage and completed status"
+                )
+            if self.data is None or self.data.result is None:
+                raise ValueError("run.completed requires data.result")
+            if self.data.result_format is None:
+                raise ValueError("run.completed requires data.result_format")
+            is_direct_answer = isinstance(self.data.result, DirectAnswerResult) or (
+                isinstance(self.data.result, dict)
+                and self.data.result.get("result_type") == "direct_answer"
+            )
+            if is_direct_answer:
+                if self.data.result_format != "text":
+                    raise ValueError("direct answer requires text result_format")
+            elif isinstance(self.data.result, dict):
+                if self.data.result_format != "json":
+                    raise ValueError("JSON result requires json result_format")
+            elif self.data.result_format not in {"markdown", "text"}:
+                raise ValueError("text result requires markdown or text result_format")
+            if self.error is not None:
+                raise ValueError("run.completed must not include error")
+            if self.data.partial is not None or self.data.delta is not None:
+                raise ValueError("run.completed must not include partial output fields")
+
+        if self.event_type == "run.failed":
+            if self.status not in {"failed", "cancelled"}:
+                raise ValueError("run.failed requires failed or cancelled status")
+            if self.error is None:
+                raise ValueError("run.failed requires error")
+            if self.data is not None and self.data.result is not None:
+                raise ValueError("run.failed must not include data.result")
+            if self.data is not None and self.data.result_format is not None:
+                raise ValueError("run.failed must not include data.result_format")
+            if self.data is not None and (
+                self.data.partial is not None or self.data.delta is not None
+            ):
+                raise ValueError("run.failed must not include partial output fields")
+
+        return self
+
+
 class RunRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -198,7 +402,6 @@ class RunRecord(BaseModel):
     extraction_stage: StageSnapshot | None = None
     events: list[RunEvent] = Field(default_factory=list[RunEvent])
     usage: UsageSnapshot = Field(default_factory=UsageSnapshot)
-    validation: ValidationSummary | None = None
     trace_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     span_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
     logfire_url: HttpUrl | None = None

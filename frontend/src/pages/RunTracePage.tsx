@@ -4,18 +4,20 @@ import {
   ArrowLeft,
   ExternalLink,
   GitBranch,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 
 import { ApiError } from "../api/http";
 import { fetchRunTrace } from "../features/fetch-agent/services/fetchAgentApi";
+import {
+  orderedUniqueEvents,
+  selectAuthoritativeTerminal,
+} from "../features/fetch-agent/services/runRecord";
 import type {
   RunEvent,
   RunRecordResponse,
   StageSnapshot,
   UsageSnapshot,
-  ValidationCheck,
 } from "../features/fetch-agent/types";
 import "../styles/run-trace.css";
 
@@ -38,18 +40,19 @@ const STAGE_STATUS_LABELS: Record<StageSnapshot["status"], string> = {
   cancelled: "已取消",
 };
 
-const VALIDATION_STATUS_LABELS: Record<ValidationCheck["status"], string> = {
-  passed: "通过",
-  failed: "失败",
-  skipped: "跳过",
-};
-
-type RouterState = "pending" | "running" | "completed" | "failed" | "cancelled";
+type RouterState =
+  | "pending"
+  | "running"
+  | "completed"
+  | "responded"
+  | "failed"
+  | "cancelled";
 
 const ROUTER_STATE_LABELS: Record<RouterState, string> = {
   pending: "未执行",
   running: "执行中",
   completed: "已执行",
+  responded: "直接回复",
   failed: "失败",
   cancelled: "已取消",
 };
@@ -100,15 +103,28 @@ const formatStartedAt = (value: string): string => {
   }
 };
 
-const uniqueEvents = (events: RunEvent[]): RunEvent[] => {
-  const seen = new Set<string>();
-  return events.filter((event) => {
-    if (seen.has(event.event_id)) {
-      return false;
-    }
-    seen.add(event.event_id);
-    return true;
-  });
+const terminalRunCount = (terminal: RunEvent | undefined): number | undefined => {
+  const runCount = terminal?.data?.run_count;
+  return runCount != null && Number.isInteger(runCount) && runCount > 0
+    ? runCount
+    : undefined;
+};
+
+const isDirectAnswerTerminal = (terminal: RunEvent | undefined): boolean => {
+  const result = terminal?.data?.result;
+  return (
+    typeof result === "object" &&
+    result !== null &&
+    "result_type" in result &&
+    result.result_type === "direct_answer"
+  );
+};
+
+const runTimelineHeading = (runCount: number | undefined): string => {
+  if (runCount != null) {
+    return `${runCount} 次 Run 与 Python 阶段`;
+  }
+  return "Run 与 Python 阶段";
 };
 
 const stageEvents = (events: RunEvent[], stage: "intent" | "extraction") => ({
@@ -129,11 +145,17 @@ const stageEvents = (events: RunEvent[], stage: "intent" | "extraction") => ({
   ),
 });
 
-const usageMismatches = (record: RunRecordResponse): string[] => {
+const usageMismatches = (
+  record: RunRecordResponse,
+  includeExtraction: boolean,
+): string[] => {
   if (record.status === "pending" || record.status === "running") {
     return [];
   }
-  const stageUsages = [record.intent_stage?.usage, record.extraction_stage?.usage];
+  const stageUsages = [
+    record.intent_stage?.usage,
+    ...(includeExtraction ? [record.extraction_stage?.usage] : []),
+  ];
   return USAGE_COLUMNS.filter(({ key }) => {
     const stageTotal = stageUsages.reduce(
       (total, stageUsage) => total + (stageUsage?.[key] ?? 0),
@@ -143,9 +165,15 @@ const usageMismatches = (record: RunRecordResponse): string[] => {
   }).map(({ label }) => label);
 };
 
-const deriveRouterState = (record: RunRecordResponse): RouterState => {
+const deriveRouterState = (
+  record: RunRecordResponse,
+  isDirectAnswer: boolean,
+): RouterState => {
   if (record.error?.stage === "router") {
     return record.status === "cancelled" ? "cancelled" : "failed";
+  }
+  if (isDirectAnswer) {
+    return "responded";
   }
   if (record.selected_skill_id) {
     return "completed";
@@ -314,18 +342,31 @@ export const RunTracePage = () => {
   }
 
   const { record } = state;
-  const events = uniqueEvents(record.events);
+  const events = orderedUniqueEvents(record.events);
+  const terminal = selectAuthoritativeTerminal(events, record.status);
+  const runCount = terminalRunCount(terminal);
+  const isDirectAnswer = isDirectAnswerTerminal(terminal);
+  const includeExtraction =
+    runCount != null ? runCount >= 2 : record.extraction_stage !== null;
   const view = {
     intent: stageEvents(events, "intent"),
     extraction: stageEvents(events, "extraction"),
-    mismatches: usageMismatches(record),
+    mismatches: usageMismatches(record, includeExtraction),
   };
-  const routerState = deriveRouterState(record);
+  const routerState = deriveRouterState(record, isDirectAnswer);
   const usageRows: Array<{ label: string; usage: UsageSnapshot | null }> = [
     { label: "Run 1 · 意图识别", usage: record.intent_stage?.usage ?? null },
-    { label: "Run 2 · 结构化提取", usage: record.extraction_stage?.usage ?? null },
+    ...(includeExtraction
+      ? [{ label: "Run 2 · 结构化提取", usage: record.extraction_stage?.usage ?? null }]
+      : []),
     { label: "运行总计", usage: record.usage },
   ];
+  const usageCaption =
+    runCount === 1
+      ? "Run 1 与运行总计的 Usage 对比"
+      : includeExtraction
+        ? "两个运行阶段与运行总计的 Usage 对比"
+        : "已记录运行阶段与运行总计的 Usage 对比";
 
   return (
     <main className="run-trace-page">
@@ -393,7 +434,7 @@ export const RunTracePage = () => {
           <GitBranch size={20} aria-hidden="true" />
           <div>
             <p>执行时间线</p>
-            <h2 id="timeline-heading">两次 Run 与 Python 阶段</h2>
+            <h2 id="timeline-heading">{runTimelineHeading(runCount)}</h2>
           </div>
         </div>
         <div className="run-trace-timeline__grid">
@@ -417,41 +458,31 @@ export const RunTracePage = () => {
             <dl className="run-trace-step__meta">
               <div>
                 <dt>Intent</dt>
-                <dd>{record.intent?.document_type ?? "未识别"}</dd>
+                <dd>
+                  {isDirectAnswer
+                    ? "无需材料识别"
+                    : record.intent?.document_type ?? "未识别"}
+                </dd>
               </div>
               <div>
                 <dt>Selected Skill</dt>
-                <dd>{record.selected_skill_id ?? "未选择"}</dd>
+                <dd>
+                  {isDirectAnswer
+                    ? "未进入提取"
+                    : record.selected_skill_id ?? "未选择"}
+                </dd>
               </div>
             </dl>
           </article>
-          <RunStageCard
-            title="Run 2 · 结构化提取"
-            subtitle="PydanticAI Run"
-            snapshot={record.extraction_stage}
-            capabilities={view.extraction.capabilities}
-            requests={view.extraction.requests}
-          />
-          <article className="run-trace-step run-trace-step--python">
-            <header>
-              <div>
-                <p>确定性业务逻辑</p>
-                <h2>Python validation</h2>
-              </div>
-              <span className={`run-trace-badge run-trace-badge--${record.validation?.status ?? "pending"}`}>
-                {record.validation?.status === "passed"
-                  ? "通过"
-                  : record.validation?.status === "failed"
-                    ? "失败"
-                    : record.validation?.status === "partial"
-                      ? "部分通过"
-                      : "未执行"}
-              </span>
-            </header>
-            <p className="run-trace-step__description">
-              Python 规则校验独立于模型推理，结果见下方校验明细。
-            </p>
-          </article>
+          {includeExtraction && (
+            <RunStageCard
+              title="Run 2 · 结构化提取"
+              subtitle="PydanticAI Run"
+              snapshot={record.extraction_stage}
+              capabilities={view.extraction.capabilities}
+              requests={view.extraction.requests}
+            />
+          )}
         </div>
       </section>
 
@@ -474,7 +505,7 @@ export const RunTracePage = () => {
         )}
         <div className="run-trace-table-scroll">
           <table>
-            <caption>两个运行阶段与运行总计的 Usage 对比</caption>
+            <caption>{usageCaption}</caption>
             <thead>
               <tr>
                 <th scope="col">阶段</th>
@@ -495,51 +526,6 @@ export const RunTracePage = () => {
             </tbody>
           </table>
         </div>
-      </section>
-
-      <section className="run-trace-panel" aria-labelledby="validation-heading">
-        <div className="run-trace-section-heading">
-          <ShieldCheck size={20} aria-hidden="true" />
-          <div>
-            <p>确定性检查</p>
-            <h2 id="validation-heading">校验结果</h2>
-          </div>
-        </div>
-        {record.validation ? (
-          <div className="run-trace-table-scroll">
-            <table>
-              <caption>Python 校验规则及其结构化结果</caption>
-              <thead>
-                <tr>
-                  <th scope="col">校验项</th>
-                  <th scope="col">状态</th>
-                  <th scope="col">Expected</th>
-                  <th scope="col">Actual</th>
-                  <th scope="col">Difference</th>
-                  <th scope="col">Missing fields</th>
-                </tr>
-              </thead>
-              <tbody>
-                {record.validation.checks.map((check, index) => (
-                  <tr key={`${check.name}-${index}`}>
-                    <th scope="row">{check.name}</th>
-                    <td>
-                      <span className={`run-trace-check run-trace-check--${check.status}`}>
-                        {VALIDATION_STATUS_LABELS[check.status]}
-                      </span>
-                    </td>
-                    <td>{check.expected ?? "—"}</td>
-                    <td>{check.actual ?? "—"}</td>
-                    <td>{check.difference ?? "—"}</td>
-                    <td>{check.missing_fields.join("、") || "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="run-trace-empty">当前运行没有校验记录。</p>
-        )}
       </section>
 
       {record.error && (

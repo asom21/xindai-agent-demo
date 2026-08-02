@@ -1,16 +1,14 @@
-import type { ThinkingLevel } from "../types";
+type VisibleThinkingLevel = "low" | "high";
 
 interface ThinkingSelectorProps {
-  value: ThinkingLevel;
-  onChange: (value: ThinkingLevel) => void;
+  value: VisibleThinkingLevel;
+  onChange: (value: VisibleThinkingLevel) => void;
   disabled?: boolean;
 }
 
-const LEVELS: ReadonlyArray<{ value: ThinkingLevel; label: string }> = [
-  { value: "off", label: "关闭" },
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
+const LEVELS: ReadonlyArray<{ value: VisibleThinkingLevel; label: string }> = [
+  { value: "low", label: "普通思考" },
+  { value: "high", label: "深度思考" },
 ];
 
 export const ThinkingSelector = ({
@@ -19,7 +17,7 @@ export const ThinkingSelector = ({
   disabled = false,
 }: ThinkingSelectorProps) => (
   <fieldset className="thinking-selector">
-    <legend>Thinking 强度</legend>
+    <legend>思考深度</legend>
     <div className="thinking-selector__segments">
       {LEVELS.map((level) => (
         <button
@@ -33,6 +31,6 @@ export const ThinkingSelector = ({
         </button>
       ))}
     </div>
-    <p>影响本次两个 Run，不切换模型</p>
+    <p>应用于本次请求的所有模型 Run，不切换模型</p>
   </fieldset>
 );

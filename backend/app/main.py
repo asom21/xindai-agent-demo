@@ -10,20 +10,23 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic_ai.usage import UsageLimits
 
 from app.agents.contracts import ErrorEnvelope
 from app.agents.fetch.router import FetchRouteTable
-from app.agents.fetch.runner import DEFAULT_FETCH_VALIDATORS, FetchAgentRunner
+from app.agents.fetch.runner import FetchAgentRunner
 from app.agents.registry import AgentRegistry
 from app.api.routes import create_api_router
 from app.core.config import Settings
-from app.core.errors import AppError, InvalidDocumentPayloadError
+from app.core.errors import (
+    AppError,
+    InvalidRunRequestError,
+)
 from app.core.services import AppServices
 from app.observability.tracing import TraceManager, configure_observability
 from app.runtime.model import ModelRuntime, create_model_runtime
 from app.runtime.pydantic_runtime import PydanticFetchRuntime
 from app.runtime.skills import SkillRegistry
+from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,8 +84,9 @@ def create_app(*, services: AppServices | None = None) -> FastAPI:
         request: Request,
         error: RequestValidationError,
     ) -> JSONResponse:
-        del request, error
-        public_error = InvalidDocumentPayloadError()
+        del request
+        del error
+        public_error = InvalidRunRequestError()
         envelope = ErrorEnvelope(error=public_error.to_public_error())
         return JSONResponse(
             status_code=public_error.http_status,
@@ -94,10 +98,12 @@ def create_app(*, services: AppServices | None = None) -> FastAPI:
 
 async def _build_default_services(settings: Settings) -> AppServices:
     skill_registry = SkillRegistry(_BACKEND_ROOT / "skills" / "fetch")
+    test_case_registry = TestCaseRegistry(
+        _BACKEND_ROOT.parent / "examples" / "fetch-agent" / "test-cases"
+    )
     route_table = FetchRouteTable.load(_BACKEND_ROOT / "config" / "fetch-routes.yml")
     route_table.validate_references(
         skill_ids={metadata.id for metadata in skill_registry.list_metadata()},
-        validator_ids=DEFAULT_FETCH_VALIDATORS,
     )
     conversation_store = InMemoryConversationStore()
     run_store = InMemoryRunStore()
@@ -117,26 +123,22 @@ async def _build_default_services(settings: Settings) -> AppServices:
                 model_runtime.model,
                 skill_registry,
                 route_table,
+                retries=settings.fetch_agent_retries,
             )
             fetch_runner = FetchAgentRunner(
                 runtime=pydantic_runtime,
                 route_table=route_table,
-                validators=DEFAULT_FETCH_VALIDATORS,
                 conversation_store=conversation_store,
                 run_store=run_store,
                 trace_manager=trace_manager,
                 model_name=model_runtime.model_name,
-                usage_limits=UsageLimits(
-                    request_limit=settings.run_request_limit,
-                    total_tokens_limit=settings.run_total_token_limit,
-                    output_tokens_limit=settings.run_output_token_limit,
-                ),
                 thinking_resolver=model_runtime,
             )
         return AppServices(
             settings=settings,
             registry=AgentRegistry(startup_model=settings.deepseek_model),
             skill_registry=skill_registry,
+            test_case_registry=test_case_registry,
             route_table=route_table,
             conversation_store=conversation_store,
             run_store=run_store,

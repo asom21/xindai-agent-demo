@@ -2,32 +2,25 @@ intent_skill: document-type-routing
 routes:
   Balance_Sheet:
     skill_id: balance-sheet-extraction
-    output_kind: financial_statement
-    validator: balance_sheet
+    output_mode: json
   Cash_Flow_Statement:
     skill_id: cash-flow-statement-extraction
-    output_kind: financial_statement
-    validator: cash_flow_statement
+    output_mode: json
   Income_Statement:
     skill_id: income-statement-extraction
-    output_kind: financial_statement
-    validator: income_statement
+    output_mode: json
   Bank_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
   Alipay_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
   WeChatPay_Statement:
     skill_id: account-statement-extraction
-    output_kind: account_statement
-    validator: account_statement
+    output_mode: markdown
   other:
     skill_id: other-material-handling
-    output_kind: other_material
-    validator: other_material
+    output_mode: text
 unsupported_types:
   - Valueadded_invoice
   - Common_invoice
