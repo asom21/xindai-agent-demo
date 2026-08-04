@@ -38,7 +38,8 @@ def test_ops_skill_contract_contains_only_frontmatter_fields(
     detail = client.get("/api/ops/fetch-skills/document-type-routing").json()
 
     assert catalog["intent_skill_id"] == "document-type-routing"
-    assert len(catalog["items"]) == 7
+    assert len(catalog["items"]) == 8
+    assert "business-license" in {item["id"] for item in catalog["items"]}
     assert set(detail) == {
         "id",
         "description",

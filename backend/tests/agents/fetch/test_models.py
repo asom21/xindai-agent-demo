@@ -94,6 +94,37 @@ def test_parse_intent_output_rejects_non_contract_text(raw_output: str) -> None:
         fetch_models.parse_intent_output(raw_output)
 
 
+@pytest.mark.parametrize(
+    ("raw_output", "expected_code"),
+    [
+        ("", "intent_output_empty"),
+        ("not json", "intent_output_invalid_json"),
+        (
+            '```json\n{"document_type":"other","tag":""}\n```',
+            "intent_output_invalid_json",
+        ),
+        ('{"document_type":"other"}', "intent_output_contract_mismatch"),
+        (
+            '{"document_type":"other","tag":"","extra":true}',
+            "intent_output_contract_mismatch",
+        ),
+        ('{"document_type":1,"tag":""}', "intent_output_contract_mismatch"),
+        (
+            '[{"document_type":"other","tag":""}]',
+            "intent_output_contract_mismatch",
+        ),
+    ],
+)
+def test_parse_intent_output_classifies_failures(
+    raw_output: str,
+    expected_code: str,
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        fetch_models.parse_intent_output(raw_output)
+
+    assert getattr(caught.value, "code", None) == expected_code
+
+
 def test_parse_intent_output_wraps_original_classification_as_route() -> None:
     raw_output = '{"document_type":"Future_Document","tag":"未来标签"}'
 

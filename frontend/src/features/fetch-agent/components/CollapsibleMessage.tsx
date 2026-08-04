@@ -12,13 +12,13 @@ export const CollapsibleMessage = ({ content }: CollapsibleMessageProps) => {
   const collapsible = shouldCollapseMessage(content);
 
   return (
-    <div className="fetch-chat-message__content">
+    <div className="fetch-chat-message__content fetch-chat-message__content--constrained">
       <p
         id={contentId}
         className={
           collapsible && !expanded
-            ? "fetch-chat-message__text fetch-chat-message__text--clamped"
-            : "fetch-chat-message__text"
+            ? "fetch-chat-message__text fetch-chat-message__text--wrapping fetch-chat-message__text--clamped"
+            : "fetch-chat-message__text fetch-chat-message__text--wrapping"
         }
       >
         {content}

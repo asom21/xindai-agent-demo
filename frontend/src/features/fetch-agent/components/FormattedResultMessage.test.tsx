@@ -56,4 +56,22 @@ describe("FormattedResultMessage", () => {
     expect(region).not.toHaveClass("formatted-result-message__content--collapsed");
     expect(screen.getByRole("button", { name: "收起结果" })).toBeInTheDocument();
   });
+
+  it("shows a truncation warning inside the final Agent message", () => {
+    render(
+      <FormattedResultMessage
+        content="模型原始字符串"
+        format="text"
+        warnings={[{
+          code: "model_output_truncated",
+          message: "模型输出达到长度上限，结果可能不完整",
+          stage: "extraction",
+        }]}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "模型输出达到长度上限，结果可能不完整",
+    );
+  });
 });

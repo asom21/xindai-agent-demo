@@ -125,6 +125,12 @@ export interface PublicError {
   stage?: RunStageName | null;
 }
 
+export interface PublicWarning {
+  code: string;
+  message: string;
+  stage: RunStageName;
+}
+
 export interface PublicEventData {
   trace_available?: boolean | null;
   conversation_id?: string | null;
@@ -140,6 +146,7 @@ export interface PublicEventData {
   duration_ms?: number | null;
   result_format?: ResultFormat | null;
   result?: FetchResult | null;
+  warnings?: PublicWarning[] | null;
   partial?: boolean | null;
   delta?: string | null;
 }

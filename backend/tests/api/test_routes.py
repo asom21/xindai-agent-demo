@@ -47,7 +47,9 @@ def test_skill_catalog_is_read_only(client: TestClient) -> None:
     response = client.get("/api/agents/fetch/skills")
 
     assert response.status_code == 200
-    assert len(response.json()["items"]) == 7
+    items = response.json()["items"]
+    assert len(items) == 8
+    assert "business-license" in {item["id"] for item in items}
     assert client.post("/api/agents/fetch/skills", json={}).status_code == 405
 
 
@@ -295,7 +297,7 @@ def test_health_reports_fixed_startup_state(client_without_model: TestClient) ->
         "status": "ok",
         "model_configured": False,
         "model": "deepseek-v4-flash",
-        "skill_count": 7,
+        "skill_count": 8,
         "storage": "memory",
         "streaming": {
             "heartbeat_interval_ms": 5_000,
@@ -650,7 +652,9 @@ async def test_default_builder_wires_runtime_metadata_and_tool_retry_config(
     assert provider_kwargs["tool_retries"] == 1
     assert "intent_output_retries" not in provider_kwargs
     assert "usage_limits" not in captured
-    assert len(services.skill_registry.list_metadata()) == 7
+    metadata = services.skill_registry.list_metadata()
+    assert len(metadata) == 8
+    assert "business-license" in {item.id for item in metadata}
     assert services.skill_workspace is not None
     assert services.skill_workspace.active_root == active_root.resolve()
 

@@ -1,15 +1,16 @@
-import { Check, ChevronDown, ChevronUp, Copy } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Copy } from "lucide-react";
 import { useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-import type { ResultFormat } from "../types";
+import type { PublicWarning, ResultFormat } from "../types";
 
 interface FormattedResultMessageProps {
   content: string;
   format: ResultFormat;
   partial?: boolean;
   incomplete?: boolean;
+  warnings?: PublicWarning[];
 }
 
 const parseJson = (content: string): unknown | undefined => {
@@ -24,6 +25,7 @@ export const FormattedResultMessage = ({
   content,
   partial = false,
   incomplete = false,
+  warnings = [],
 }: FormattedResultMessageProps) => {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -46,6 +48,20 @@ export const FormattedResultMessage = ({
 
   return (
     <section className="formatted-result-message">
+      {warnings.length > 0 && (
+        <div
+          className="formatted-result-message__warnings"
+          role="alert"
+          aria-label="结果警告"
+        >
+          <AlertTriangle size={16} aria-hidden="true" />
+          <ul>
+            {warnings.map((warning) => (
+              <li key={`${warning.code}-${warning.stage}`}>{warning.message}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {(partial || incomplete) && (
         <p
           className={`formatted-result-message__state${

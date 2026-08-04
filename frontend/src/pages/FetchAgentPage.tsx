@@ -268,6 +268,7 @@ export const FetchAgentPage = () => {
                         <FormattedResultMessage
                           content={chatMessage.content}
                           format={chatMessage.format}
+                          warnings={chatMessage.warnings}
                         />
                       ) : (
                         <CollapsibleMessage content={chatMessage.content} />
@@ -285,6 +286,7 @@ export const FetchAgentPage = () => {
                         format={fetchRun.resultFormat}
                         partial={fetchRun.resultPartial}
                         incomplete={fetchRun.previewIncomplete}
+                        warnings={fetchRun.warnings}
                       />
                     </div>
                   </article>

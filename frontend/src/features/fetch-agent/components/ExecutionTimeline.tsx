@@ -103,8 +103,7 @@ export const ExecutionTimeline = ({
     status === "running" || status === "failed" || status === "cancelled",
   );
   const previousStatus = useRef<FetchRunStatus>(status);
-  const latestItem = useRef<HTMLLIElement>(null);
-  const failedItem = useRef<HTMLLIElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const uniqueProcess = useMemo(() => {
     const seen = new Set<string>();
     return process.filter((item) => {
@@ -128,10 +127,11 @@ export const ExecutionTimeline = ({
   }, [status]);
 
   useEffect(() => {
-    if (status === "running" && expanded) {
-      latestItem.current?.scrollIntoView?.({ block: "nearest" });
-    } else if (status === "failed" && expanded) {
-      failedItem.current?.scrollIntoView?.({ block: "nearest" });
+    if (expanded && (status === "running" || status === "failed")) {
+      const content = contentRef.current;
+      if (content) {
+        content.scrollTop = content.scrollHeight;
+      }
     }
   }, [expanded, status, uniqueProcess.length]);
 
@@ -164,14 +164,13 @@ export const ExecutionTimeline = ({
         </div>
       </div>
 
-      <div className="execution-timeline__content" hidden={!expanded}>
+      <div ref={contentRef} className="execution-timeline__content" hidden={!expanded}>
         <ol>
-          {uniqueProcess.map((item, index) => {
+          {uniqueProcess.map((item) => {
             const label = phaseLabel(item);
             return (
               <li
                 key={item.eventId}
-                ref={index === uniqueProcess.length - 1 ? latestItem : undefined}
                 data-testid="execution-event"
                 className={`execution-timeline__item execution-timeline__item--${item.status}`}
               >
@@ -194,7 +193,6 @@ export const ExecutionTimeline = ({
           )}
           {status === "failed" && (
             <li
-              ref={failedItem}
               className="execution-timeline__item execution-timeline__item--failed"
               aria-label={`失败阶段：${failedLabel}`}
             >

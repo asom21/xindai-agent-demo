@@ -4,6 +4,7 @@ import type {
   FetchResult,
   IntentResult,
   PublicError,
+  PublicWarning,
   ResultFormat,
   RunEvent,
   RunEventType,
@@ -176,6 +177,7 @@ export interface FetchRunState {
   result?: FetchResult;
   resultPartial: boolean;
   previewIncomplete: boolean;
+  warnings: PublicWarning[];
   metrics: RunMetrics;
   error?: PublicError;
 }
@@ -187,6 +189,7 @@ export const initialRunState = (): FetchRunState => ({
   capabilities: [],
   resultPartial: false,
   previewIncomplete: false,
+  warnings: [],
   metrics: {},
 });
 
@@ -332,6 +335,7 @@ export const consumeRunEvent = (
     next.resultFormat = undefined;
     next.resultPartial = false;
     next.previewIncomplete = false;
+    next.warnings = [];
   } else if (event.event_type === "output.delta") {
     if (event.data?.result_format === "text" && event.data.delta) {
       const previousText =
@@ -355,6 +359,7 @@ export const consumeRunEvent = (
     next.resultFormat = event.data?.result_format ?? undefined;
     next.resultPartial = false;
     next.previewIncomplete = false;
+    next.warnings = event.data?.warnings ?? [];
     next.metrics = terminalMetrics(event, state.metrics);
     next.error = undefined;
   } else if (event.event_type === "run.failed") {

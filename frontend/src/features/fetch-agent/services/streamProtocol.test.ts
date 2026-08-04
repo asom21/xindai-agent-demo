@@ -424,6 +424,39 @@ describe("consumeRunEvent", () => {
     });
   });
 
+  it("stores terminal result warnings and clears them when the next run starts", () => {
+    const terminal = completedEvent(genericJsonResult(), "text");
+    (terminal.data as unknown as Record<string, unknown>).warnings = [{
+      code: "model_output_truncated",
+      message: "模型输出达到长度上限，结果可能不完整",
+      stage: "extraction",
+    }];
+
+    const completed = consumeRunEvent(initialRunState(), terminal) as ReturnType<
+      typeof initialRunState
+    > & { warnings?: unknown[] };
+    expect(completed.warnings).toEqual([
+      expect.objectContaining({ code: "model_output_truncated" }),
+    ]);
+
+    const staleState = {
+      ...initialRunState(),
+      warnings: completed.warnings,
+    };
+    const restarted = consumeRunEvent(
+      staleState,
+      runEvent("run.started", {
+        data: {
+          trace_available: true,
+          conversation_id: CONVERSATION_ID,
+          model: "deepseek-v4-flash",
+          requested_thinking: "low",
+        },
+      }),
+    ) as typeof completed;
+    expect(restarted.warnings).toEqual([]);
+  });
+
   it("preserves streamed content as an incomplete preview after failure", () => {
     const preview = consumeRunEvent(
       initialRunState(),

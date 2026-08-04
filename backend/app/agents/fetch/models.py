@@ -44,24 +44,60 @@ class RouteDecision(BaseModel):
 FetchDecision = RouteDecision
 
 
+type IntentOutputErrorCode = Literal[
+    "intent_output_empty",
+    "intent_output_invalid_json",
+    "intent_output_contract_mismatch",
+    "intent_output_truncated",
+]
+
+
+class IntentOutputValidationError(ValueError):
+    code: IntentOutputErrorCode
+
+    def __init__(self, code: IntentOutputErrorCode, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
 def parse_intent_output(raw_output: str) -> RouteDecision:
+    if not raw_output.strip():
+        raise IntentOutputValidationError(
+            "intent_output_empty",
+            "intent output must not be empty",
+        )
     try:
         payload: object = json.loads(raw_output)
     except json.JSONDecodeError as error:
-        raise ValueError("intent output must be one bare JSON object") from error
+        raise IntentOutputValidationError(
+            "intent_output_invalid_json",
+            "intent output must be one bare JSON object",
+        ) from error
     if not isinstance(payload, dict):
-        raise ValueError("intent output must contain only document_type and tag")
+        raise IntentOutputValidationError(
+            "intent_output_contract_mismatch",
+            "intent output must contain only document_type and tag",
+        )
     typed_payload = cast(dict[str, object], payload)
     if set(typed_payload) != {"document_type", "tag"}:
-        raise ValueError("intent output must contain only document_type and tag")
+        raise IntentOutputValidationError(
+            "intent_output_contract_mismatch",
+            "intent output must contain only document_type and tag",
+        )
     document_type = typed_payload["document_type"]
     tag = typed_payload["tag"]
     if not isinstance(document_type, str) or not isinstance(tag, str):
-        raise ValueError("intent output fields must be strings")
+        raise IntentOutputValidationError(
+            "intent_output_contract_mismatch",
+            "intent output fields must be strings",
+        )
     try:
         intent = IntentResult(document_type=document_type, tag=tag)
     except ValidationError as error:
-        raise ValueError("intent output contains an invalid document_type") from error
+        raise IntentOutputValidationError(
+            "intent_output_contract_mismatch",
+            "intent output contains an invalid document_type",
+        ) from error
     return RouteDecision(intent=intent)
 
 ResultFormat = Literal["text"]

@@ -136,6 +136,16 @@ const completedEvent = (): RunEvent =>
     },
   });
 
+const truncatedCompletedEvent = (): RunEvent => {
+  const terminal = completedEvent();
+  (terminal.data as unknown as Record<string, unknown>).warnings = [{
+    code: "model_output_truncated",
+    message: "模型输出达到长度上限，结果可能不完整",
+    stage: "extraction",
+  }];
+  return terminal;
+};
+
 const renderPage = () => render(<MemoryRouter><FetchAgentPage /></MemoryRouter>);
 
 beforeEach(() => {
@@ -169,7 +179,10 @@ describe("FetchAgentPage", () => {
     expect(fetchAgentStyles).toMatch(/\.fetch-agent-layout\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
     expect(fetchAgentStyles).toMatch(/\.fetch-agent-page\s*\{[^}]*width:\s*min\(900px,\s*100%\)/s);
     expect(fetchAgentStyles).toMatch(
-      /\.fetch-agent-chat__body\s*\{[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*auto/s,
+      /\.fetch-agent-chat\s*\{[^}]*height:\s*clamp\(560px,\s*calc\(100dvh - 200px\),\s*700px\)/s,
+    );
+    expect(fetchAgentStyles).toMatch(
+      /\.fetch-agent-chat__body\s*\{[^}]*min-height:\s*0;[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*auto/s,
     );
     expect(fetchAgentStyles).toMatch(/@media \(max-width:\s*680px\)[\s\S]*\.test-case-dialog__body\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
     expect(fetchAgentStyles).toMatch(
@@ -430,6 +443,23 @@ describe("FetchAgentPage", () => {
     expect(within(timeline).getByRole("link", { name: "查看链路" })).toHaveAttribute(
       "href",
       `/runs/${RUN_ID}`,
+    );
+  });
+
+  it("renders a terminal truncation warning inside the Agent message", async () => {
+    const user = userEvent.setup();
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(startedEvent());
+      onEvent(truncatedCompletedEvent());
+    });
+    renderPage();
+    await screen.findByRole("button", { name: /选择测试案例/ });
+
+    await user.type(screen.getByRole("textbox", { name: "消息输入" }), "长材料");
+    await user.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "模型输出达到长度上限，结果可能不完整",
     );
   });
 

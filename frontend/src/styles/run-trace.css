@@ -224,6 +224,8 @@
 }
 
 .run-trace-warning { border: 1px solid #e8c884; background: #fff9eb; color: #744400; }
+.run-trace-result-warning { margin-bottom: 18px; }
+.run-trace-result-warning ul { margin: 5px 0 0; padding-left: 18px; }
 .run-trace-empty { background: #f5f8fb; color: var(--color-muted); }
 
 .run-trace-table-scroll {

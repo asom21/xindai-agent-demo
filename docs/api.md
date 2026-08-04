@@ -43,6 +43,13 @@
       "role": "business"
     },
     {
+      "id": "business-license",
+      "description": "基于传入的证件图像结构化数据（含文本内容、区块bbox坐标信息），完成字段精准提取、字段级置信度打分、整体置信度计算、格式标准化校验、字段位置坐标绑定、标准化JSON输出。",
+      "enabled": true,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "role": "business"
+    },
+    {
       "id": "cash-flow-statement-extraction",
       "description": "处理Cash_Flow_Statement现金流量表，完整提取多年度经营、投资和筹资活动现金流数据。",
       "enabled": true,
@@ -171,6 +178,9 @@ Run1 模型先输出严格裸 JSON：
 {"document_type":"Business_License","tag":""}
 ```
 
+Run1 请求单独携带 DeepSeek JSON Output 的 `response_format={"type":"json_object"}`。平台仍按字符串接收
+模型输出，并执行下述严格 JSON 合同校验；Run2 请求不携带该参数。
+
 平台完成通用 JSON 校验并包装为 route decision，再通过 SSE 发送：
 
 ```text
@@ -194,6 +204,24 @@ id: cccccccc-cccc-4ccc-8ccc-cccccccccccc
 event: run.completed
 data: {"event_type":"run.completed","stage":"run","status":"completed","data":{"trace_available":true,"conversation_id":"22222222-2222-4222-8222-222222222222","model":"deepseek-v4-flash","requested_thinking":"low","effective_thinking":"low","model_request_count":3,"run_count":2,"duration_ms":1530,"result_format":"text","result":"{\"company_name\":\"示例企业\"}"}}
 ```
+
+Run2 达到模型输出长度上限时不改写结果，也不自动重试。终态仍为成功，并在 Agent 消息和链路页展示可选警告：
+
+```json
+{
+  "result_format": "text",
+  "result": "模型已生成的原始字符串",
+  "warnings": [
+    {
+      "code": "model_output_truncated",
+      "message": "模型输出达到长度上限，结果可能不完整",
+      "stage": "extraction"
+    }
+  ]
+}
+```
+
+`warnings` 只允许出现在 `run.completed.data`，单条警告只包含 `code`、`message` 和 `stage`。
 
 SSE 序列化省略值为 `None` 的可选字段，减少高频载荷。`GET Trace` 返回固定结构时，可选字段会以
 `null` 出现。客户端必须以事件自身的 `event_id` 去重，以 `run.completed` 或 `run.failed` 判断终态。
@@ -220,7 +248,7 @@ Capability；它不是 Run1 `FetchDecision` 的字段。高频 `output.delta` �
 | `model.request.completed` | 单次模型请求完成及 Usage 增量 |
 | `stage.completed` | 阶段完成 |
 | `output.delta` | Run2 字符串增量，`result_format=text`、`partial=true` |
-| `run.completed` | 成功权威终态 |
+| `run.completed` | 成功权威终态；可选 `data.warnings` 描述结果不完整等非失败状态 |
 | `run.failed` | 失败或取消权威终态 |
 
 `model.request.completed.data.model_request_count` 是当前阶段、单次 `agent.run()` 内的计数，每个 Run 会
@@ -244,12 +272,20 @@ Token 或百分比进度时，服务端不会填造进度数据。
 - `model_rate_limited`：模型上游返回 429。
 - `model_service_unavailable`：模型上游返回 5xx，但 504 归入超时。
 - `model_request_rejected`：模型上游返回其他 4xx。
-- `intent_run_failed`：Run1 非 HTTP 异常，或输出不是符合合同的裸 JSON。
+- `intent_output_empty`：Run1 返回空内容。
+- `intent_output_invalid_json`：Run1 返回非法 JSON 或 Markdown 代码块。
+- `intent_output_contract_mismatch`：Run1 JSON 字段、类型或稳定 ID 不符合合同。
+- `intent_output_truncated`：Run1 以 `finish_reason=length` 结束，分类结果按失败处理。
+- `model_content_filtered`：模型响应被内容安全策略拦截。
+- `model_tool_call_incomplete`：模型工具调用没有完整生成。
+- `model_response_invalid`：模型返回了框架无法接受的响应。
+- `model_request_failed`：非 HTTP 模型请求异常。
+- `intent_run_failed`：Run1 其他未分类的非 HTTP 异常。
 - `skill_edit_conflict`：`expected_hash` 已过期。
 - `run_not_found`：运行记录不存在。
 - `extraction_run_failed`：Run2 的非 HTTP 提取异常。
 
-模型 HTTP 错误会保留实际阶段 `intent` 或 `extraction`。服务端日志只记录阶段、模型名、状态码和安全的
-`retry-after`，不记录材料正文、响应 body、认证头或完整异常字符串。
+模型错误会保留实际阶段 `intent` 或 `extraction`。服务端日志只记录阶段、模型名、错误类别、HTTP 状态、
+安全的 `retry-after` 和 `finish_reason`，不记录材料正文、响应 body、认证头或完整异常字符串。
 
 JSON 字符串解析失败不是后端运行错误。前端应按原始 Markdown/文本展示，不能改写成功终态。

@@ -11,7 +11,8 @@
 成功请求固定执行 2 次 `agent.run()`；Run1 输出非法时可能在第一次 Run 后失败：
 
 1. Run1 使用 `Agent[None, str]` 做材料分类。意图 Skill 正文直接作为 Agent instructions 注入，
-   Run1 不暴露或调用 `load_capability`，也不配置输出重试。
+   Run1 不暴露或调用 `load_capability`，也不配置输出重试。模型请求单独启用 DeepSeek JSON Output，
+   只约束响应为 JSON object，不把 Run1 改回 Pydantic 结构化输出。
 2. 模型只输出 `document_type + tag` 裸 JSON。Python 使用标准 JSON 解析器检查字段集合、字符串类型和
    `document_type` 稳定 ID 格式，再包装为 `route + intent`，不维护材料类型枚举。
 3. 普通聊天、缺少材料和无法识别文本不再直接回复，统一分类为 `other` 并进入 Run2。
@@ -52,6 +53,8 @@ Skill/Tool 解耦：Skill 提供 instructions，Tool 由 Runtime 单独注册、
 
 Run2 统一输出原始字符串，不使用 Pydantic 业务 Schema 校验字段，也不配置输出重试。SSE 只发送
 `output.delta` 文本增量；`run.completed.data.result` 是权威原始字符串，`result_format` 固定为 `text`。
+Run2 不携带 JSON Output 参数。模型以 `finish_reason=length` 结束时仍保留已经生成的原始字符串并成功终止，
+同时在 `run.completed.data.warnings` 返回 `model_output_truncated`，不会自动重试或擅自补全。
 
 前端在成功终态后尝试 `JSON.parse`：合法 JSON 字符串使用格式化、折叠和复制组件；解析失败则按
 Markdown/普通文本展示原内容。JSON 解析失败只是显示分支，不会把成功运行改成失败。
@@ -59,7 +62,8 @@ Markdown/普通文本展示原内容。JSON 解析失败只是显示分支，不
 Run1 JSON 通过 `decision.completed.data.decision` 完整发送，在取数页、在线调试页和链路页展示。
 页面不展示模型原始思维链。取数页采用约 900px 的单列工作区，只保留一个执行过程面板；链路入口位于
 面板标题栏，完整 Token、耗时和模型信息仍可在链路页查看。输入器内的“深度思考”开关关闭时发送 `low`，
-开启时发送 `high`。
+开启时发送 `high`。执行过程只滚动自己的列表，不推动整页；长用户消息展开后在气泡内换行，完整正文仍可
+通过聊天区纵向滚动查看。Agent JSON 代码块和 Markdown 表格保留局部横向滚动。
 
 每次 `agent.run()` 前都会先发送 `stage.started`，因此即使模型尚未输出 Thinking 或首个 Token，页面也会
 立即显示“意图识别中”或“结构化提取中”。`model.request.completed` 只表示一次模型请求已经结束，不用于
@@ -72,7 +76,7 @@ backend/
 ├── app/agents/fetch/       # FetchDecision 与两 Run 编排
 ├── app/runtime/            # 模型、Skill 快照、事件翻译
 ├── app/api/                # 公开接口与在线 Skill 管理接口
-├── skills/fetch/           # 七个内置 Skill 基线
+├── skills/fetch/           # 八个内置 Skill 基线
 └── tests/
 frontend/
 ├── src/features/fetch-agent/

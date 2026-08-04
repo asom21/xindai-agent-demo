@@ -133,6 +133,14 @@ class PublicError(BaseModel):
     stage: RunStageName | None = None
 
 
+class PublicWarning(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")
+    message: str = Field(min_length=1, max_length=500)
+    stage: RunStageName
+
+
 class StageSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -174,6 +182,7 @@ class PublicEventData(BaseModel):
     duration_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     result_format: ResultFormat | None = None
     result: FetchResult | None = None
+    warnings: list[PublicWarning] | None = Field(default=None, min_length=1, max_length=20)
     partial: bool | None = None
     delta: str | None = None
 
@@ -204,6 +213,13 @@ class RunEvent(BaseModel):
                 raise ValueError(f"{self.event_type} must not include error")
             if self.data is not None and self.data.result is not None:
                 raise ValueError(f"{self.event_type} must not include data.result")
+
+        if (
+            self.event_type != "run.completed"
+            and self.data is not None
+            and self.data.warnings is not None
+        ):
+            raise ValueError(f"{self.event_type} must not include data.warnings")
 
         if self.event_type == "run.started" and (
             self.stage != "run" or self.status != "running"

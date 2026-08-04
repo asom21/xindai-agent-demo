@@ -228,6 +228,26 @@ describe("RunTracePage", () => {
     expect(loadTrace).toHaveBeenCalledWith(RUN_ID, expect.any(AbortSignal));
   });
 
+  it("从权威成功终态展示结果截断警告", async () => {
+    const trace = sampleTrace();
+    const terminal = trace.events.find(
+      (current) => current.event_type === "run.completed",
+    );
+    expect(terminal?.data).toBeDefined();
+    (terminal!.data as unknown as Record<string, unknown>).warnings = [{
+      code: "model_output_truncated",
+      message: "模型输出达到长度上限，结果可能不完整",
+      stage: "extraction",
+    }];
+    loadTrace.mockResolvedValue(trace);
+
+    renderTraceRoute();
+
+    expect(await screen.findByRole("alert", { name: "结果警告" })).toHaveTextContent(
+      "模型输出达到长度上限，结果可能不完整",
+    );
+  });
+
   it("未匹配业务 Skill 仍展示 Run2 成功链路", async () => {
     const unsupported = sampleTrace({
       intent: { document_type: "Future_Document", tag: "" },

@@ -404,6 +404,9 @@ def test_api_document_lists_current_routes_and_public_events() -> None:
         "Usage",
         "Run",
         "模型请求数",
+        '"warnings"',
+        "model_output_truncated",
+        "intent_output_truncated",
     ):
         assert token in content
 
@@ -567,13 +570,15 @@ def test_model_document_matches_runtime_configuration_and_protocol_boundary() ->
         "Agent[None, str]",
         "标准 JSON 解析",
         "Tool Output",
+        "response_format",
+        "json_object",
+        "finish_reason=length",
+        "PromptedOutput",
     ):
         assert token in content
 
     for removed_contract in (
         "FETCH_INTENT_OUTPUT_RETRIES",
-        "PromptedOutput",
-        'response_format={"type":"json_object"}',
     ):
         assert removed_contract not in content
 
@@ -607,6 +612,7 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         "account-statement-extraction",
         "id-card-extraction",
         "other-material-handling",
+        "business-license",
     }
     for skill_id in skill_ids:
         assert skill_id in content

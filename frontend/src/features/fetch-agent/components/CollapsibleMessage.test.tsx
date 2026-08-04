@@ -42,4 +42,36 @@ describe("CollapsibleMessage", () => {
     )).toHaveClass("fetch-chat-message__text--clamped");
     expect(screen.getByText("11 个字符")).toBeInTheDocument();
   });
+
+  it.each([
+    [
+      "18K JSON",
+      JSON.stringify({ rows: Array.from({ length: 600 }, (_, index) => ({ index, value: `字段-${index}` })) }),
+    ],
+    ["无空格长字符串", "A".repeat(18_000)],
+    [
+      "深层缩进 JSON",
+      JSON.stringify(
+        Array.from({ length: 80 }).reduce<Record<string, unknown>>(
+          (nested, _value, index) => ({ [`level_${index}`]: nested }),
+          { value: "完整正文" },
+        ),
+        null,
+        2,
+      ),
+    ],
+  ])("keeps the complete %s inside a shrinkable wrapping content layer", async (_name, content) => {
+    const user = userEvent.setup();
+    const { container } = render(<CollapsibleMessage content={content} />);
+
+    await user.click(screen.getByRole("button", { name: "展开" }));
+    const message = container.querySelector<HTMLElement>(".fetch-chat-message__text");
+    const contentLayer = container.querySelector<HTMLElement>(".fetch-chat-message__content");
+
+    expect(message?.textContent).toBe(content);
+    expect(message).not.toHaveClass("fetch-chat-message__text--clamped");
+    expect(screen.getByRole("button", { name: "收起" })).toBeVisible();
+    expect(contentLayer).toHaveClass("fetch-chat-message__content--constrained");
+    expect(message).toHaveClass("fetch-chat-message__text--wrapping");
+  });
 });

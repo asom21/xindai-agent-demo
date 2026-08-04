@@ -15,6 +15,7 @@ import type {
   HealthStatus,
   PublicEventData,
   PublicError,
+  PublicWarning,
   RunEvent,
   RunEventStatus,
   RunEventType,
@@ -81,6 +82,7 @@ const PUBLIC_EVENT_DATA_KEYS = new Set([
   "duration_ms",
   "result_format",
   "result",
+  "warnings",
   "partial",
   "delta",
 ]);
@@ -105,6 +107,7 @@ const ISO_TIMESTAMP_PATTERN =
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const SKILL_CAPABILITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PUBLIC_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/;
+const PUBLIC_WARNING_KEYS = new Set(["code", "message", "stage"]);
 const MATERIAL_TYPE_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 const SKILL_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const SKILL_ROLES = new Set(["intent", "business"]);
@@ -408,6 +411,22 @@ const isPublicError = (value: unknown): value is PublicError =>
     (typeof value.stage === "string" &&
       RUN_STAGES.has(value.stage as RunStageName)));
 
+const isPublicWarning = (value: unknown): value is PublicWarning =>
+  isRecord(value) &&
+  hasExactKeys(value, PUBLIC_WARNING_KEYS) &&
+  isBoundedString(value.code, 1, 100, PUBLIC_ERROR_CODE_PATTERN) &&
+  isBoundedString(value.message, 1, 500) &&
+  typeof value.stage === "string" &&
+  RUN_STAGES.has(value.stage as RunStageName);
+
+const isNullablePublicWarnings = (value: unknown): boolean =>
+  value === undefined ||
+  value === null ||
+  (Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= 20 &&
+    value.every(isPublicWarning));
+
 const isStageSnapshot = (
   value: unknown,
   expectedName: StageSnapshot["name"],
@@ -485,6 +504,7 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
     !isNullableNonNegativeInteger(value.model_request_count) ||
     !isNullableNonNegativeInteger(value.run_count) ||
     !isNullableNonNegativeNumber(value.duration_ms) ||
+    !isNullablePublicWarnings(value.warnings) ||
     !isNullableBoolean(value.partial) ||
     (value.delta !== undefined &&
       value.delta !== null &&
@@ -628,6 +648,8 @@ const hasNonNullResult = (event: RunEvent): boolean =>
 const hasValidEventContract = (event: RunEvent): boolean =>
   (event.event_type === "run.completed" ||
     !hasNonNullResult(event)) &&
+  (event.event_type === "run.completed" ||
+    event.data?.warnings == null) &&
   EVENT_CONTRACT_GUARDS[event.event_type](event);
 
 const isRunRecordEvent = (value: unknown, runId: string): value is RunEvent => {

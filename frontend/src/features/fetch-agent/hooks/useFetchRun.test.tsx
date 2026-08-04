@@ -100,6 +100,16 @@ const completed = (
     },
   });
 
+const completedWithWarning = (): RunEvent => {
+  const terminal = completed("截断但仍成功的原始结果");
+  (terminal.data as unknown as Record<string, unknown>).warnings = [{
+    code: "model_output_truncated",
+    message: "模型输出达到长度上限，结果可能不完整",
+    stage: "extraction",
+  }];
+  return terminal;
+};
+
 const abortError = (): DOMException => new DOMException("aborted", "AbortError");
 
 const runRecord = (
@@ -412,6 +422,26 @@ describe("useFetchRun", () => {
     expect(result.current.resultFormat).toBeUndefined();
   });
 
+  it("attaches terminal warnings to the final Agent message", async () => {
+    run.mockImplementation(async (_request, onEvent) => {
+      onEvent(started());
+      onEvent(completedWithWarning());
+    });
+    const { result } = renderHook(() => useFetchRun());
+
+    await act(async () => {
+      await result.current.start({ message: "提取长材料", thinkingLevel: "low" });
+    });
+
+    expect(result.current.messages.at(-1)).toEqual(
+      expect.objectContaining({
+        role: "assistant",
+        content: "截断但仍成功的原始结果",
+        warnings: [expect.objectContaining({ code: "model_output_truncated" })],
+      }),
+    );
+  });
+
   it("shows a normalized plain text terminal result", async () => {
     const terminal = completed("后端普通文本结果");
     run.mockImplementation(async (_request, onEvent) => {
@@ -560,6 +590,34 @@ describe("useFetchRun", () => {
     expect(result.current.metrics.modelRequestCount).toBe(2);
     expect(result.current.messages.at(-1)).toEqual(
       expect.objectContaining({ content: otherResult(), format: "text" }),
+    );
+  });
+
+  it("keeps terminal warnings when the successful result is recovered", async () => {
+    vi.useFakeTimers();
+    run.mockImplementation(
+      (_request, onEvent, signal) =>
+        new Promise<void>((_resolve, reject) => {
+          onEvent(started());
+          signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+    );
+    trace.mockResolvedValue(runRecord("completed", [started(), completedWithWarning()]));
+    const { result } = renderHook(() => useFetchRun(streaming));
+    let activeRun: Promise<boolean> | undefined;
+
+    act(() => {
+      activeRun = result.current.start({ message: "恢复截断结果", thinkingLevel: "low" });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(streaming.stale_after_ms);
+      await activeRun;
+    });
+
+    expect(result.current.messages.at(-1)).toEqual(
+      expect.objectContaining({
+        warnings: [expect.objectContaining({ code: "model_output_truncated" })],
+      }),
     );
   });
 

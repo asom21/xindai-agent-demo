@@ -58,7 +58,7 @@ async def test_empty_active_workspace_is_initialized_once_from_builtin(
 
     assert not (active_root / "routes.yml").exists()
     assert not any(active_root.glob("*/runtime.yml"))
-    assert len(first.skill_registry.list_metadata()) == 7
+    assert len(first.skill_registry.list_metadata()) == 8
     assert first.runtime_registry.intent_skill_id == "document-type-routing"
     assert "产品在线修改" in edited_skill.read_text(encoding="utf-8")
     assert second.fingerprint != first.fingerprint

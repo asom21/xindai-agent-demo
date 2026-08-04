@@ -242,7 +242,7 @@ describe("ExecutionTimeline", () => {
     expect(screen.getByText("2 次模型请求")).toBeInTheDocument();
   });
 
-  it("scrolls the appended failure item into view after a manually collapsed run fails", async () => {
+  it("scrolls only the internal process list after a manually collapsed run fails", async () => {
     const user = userEvent.setup();
     const scrollIntoView = vi.fn();
     const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -259,6 +259,14 @@ describe("ExecutionTimeline", () => {
         />,
       );
       const summary = screen.getByRole("button", { name: /当前阶段/ });
+      const timelineContent = view.container.querySelector<HTMLElement>(
+        ".execution-timeline__content",
+      );
+      expect(timelineContent).not.toBeNull();
+      Object.defineProperty(timelineContent!, "scrollHeight", {
+        configurable: true,
+        value: 640,
+      });
       await user.click(summary);
       expect(summary).toHaveAttribute("aria-expanded", "false");
       scrollIntoView.mockClear();
@@ -273,7 +281,8 @@ describe("ExecutionTimeline", () => {
       );
 
       await waitFor(() => expect(summary).toHaveAttribute("aria-expanded", "true"));
-      expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+      await waitFor(() => expect(timelineContent?.scrollTop).toBe(640));
+      expect(scrollIntoView).not.toHaveBeenCalled();
     } finally {
       if (originalScrollIntoView) {
         Object.defineProperty(Element.prototype, "scrollIntoView", {

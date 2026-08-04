@@ -18,6 +18,7 @@ from app.runtime.skills import SkillRegistry
 EXPECTED_SKILLS = {
     "document-type-routing",
     "balance-sheet-extraction",
+    "business-license",
     "cash-flow-statement-extraction",
     "income-statement-extraction",
     "account-statement-extraction",

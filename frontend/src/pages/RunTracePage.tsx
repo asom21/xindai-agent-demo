@@ -426,6 +426,21 @@ export const RunTracePage = () => {
         />
       )}
 
+      {terminal?.data?.warnings && terminal.data.warnings.length > 0 && (
+        <section
+          className="run-trace-warning run-trace-result-warning"
+          role="alert"
+          aria-label="结果警告"
+        >
+          <strong>结果警告</strong>
+          <ul>
+            {terminal.data.warnings.map((warning) => (
+              <li key={`${warning.code}-${warning.stage}`}>{warning.message}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <section className="run-trace-timeline" aria-labelledby="timeline-heading">
         <div className="run-trace-section-heading">
           <GitBranch size={20} aria-hidden="true" />

@@ -22,12 +22,13 @@ FETCH_ACTIVE_SKILLS_DIR=agent-skills/fetch
 相对路径以 `backend` 为基准，绝对路径直接使用。内置目录必须存在，活动目录允许首次启动时自动创建。
 两个目录不能相同，也不能互相嵌套，避免初始化、恢复或原子替换时覆盖基线。
 
-当前七个稳定 ID：
+当前八个稳定 ID：
 
 | ID | 角色 | 来源 |
 | --- | --- | --- |
 | `document-type-routing` | intent | `skill-01-info.md` |
 | `balance-sheet-extraction` | business | `skill-02-Balance_Sheet.md` |
+| `business-license` | business | 在线创建后提升为内置营业执照基线 |
 | `cash-flow-statement-extraction` | business | `skill-03-Cash_Flow_Statement.md` |
 | `income-statement-extraction` | business | `skill-04-Income_Statement.md` |
 | `account-statement-extraction` | business | 原三类流水 Skill |
@@ -90,6 +91,8 @@ Run1 模型只输出裸 JSON：
 Python 只做通用合同校验：顶层字段必须恰好是 `document_type` 和 `tag`，两个值必须为字符串，
 `document_type` 必须符合稳定 ID 格式。平台校验后补充 `decision=route` 包装；业务支持状态由 Run2 判断。
 非法 JSON、Markdown 代码块、缺字段或额外字段都会让 Run1 失败，不重试，也不降级为 `other`。
+Run1 请求额外启用 DeepSeek JSON Output，但仍以字符串接收并由 Python 校验；Run2 不携带 JSON Output
+参数。
 
 ## Run2 动态选择
 
@@ -114,7 +117,8 @@ Run2 使用一个通用 `Agent[None, str]`。请求级 `Skills(root, include=[..
 
 Run2 结果始终按原始字符串接收。平台不为每个 Skill 建 Pydantic 业务输出模型，也不对业务字段、勾稽
 关系或 JSON 完整性做重试校验。运行中只发送 `output.delta` 文本增量；Skill 返回合法 JSON 字符串时，
-前端在成功终态后负责格式化显示。
+前端在成功终态后负责格式化显示。Run2 达到输出长度上限时仍成功返回已经生成的原始字符串，并附带
+`model_output_truncated` 警告；平台不自动重试或补全。
 
 ## 材料类型目录
 
@@ -124,9 +128,9 @@ Run2 结果始终按原始字符串接收。平台不为每个 Skill 建 Pydanti
 `Alipay_Statement`、`WeChatPay_Statement`、`ID_Card`、`Business_License`、
 `Valueadded_invoice`、`Common_invoice`、`Quota_invoice`、`Taxi_invoice`、`Train_ticket` 和 `other`。
 
-当前启用业务 Skill 覆盖三类财务报表、三类流水、身份证和 `other`。`Business_License` 等已识别但没有
-对应业务 Skill 的类型由 Run2 返回暂不支持。第一版规模较小，直接暴露全部启用业务 Skill 摘要，不做
-向量检索；这里也没有独立 `ambiguous` 路由状态。
+当前启用业务 Skill 覆盖三类财务报表、三类流水、身份证、营业执照和 `other`。发票、出租车票、火车票
+等已识别但没有对应业务 Skill 的类型由 Run2 返回暂不支持。第一版规模较小，直接暴露全部启用业务 Skill
+摘要，不做向量检索；这里也没有独立 `ambiguous` 路由状态。
 
 ## 请求级热更新
 

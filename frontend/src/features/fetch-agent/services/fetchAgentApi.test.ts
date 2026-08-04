@@ -7,6 +7,7 @@ import {
   fetchSkillCatalog,
   fetchTestCase,
   fetchTestCaseCatalog,
+  normalizeRunEventEnvelope,
 } from "./fetchAgentApi";
 import type {
   PublicEventData,
@@ -219,6 +220,18 @@ const failedRecordEvent = (): RunEvent => ({
   },
 });
 
+const normalizeRecordEvent = (current: RunEvent): RunEvent | null =>
+  normalizeRunEventEnvelope({
+    id: current.event_id,
+    type: current.event_type,
+    data: current,
+  });
+
+const setWarnings = (current: RunEvent, warnings: unknown): RunEvent => {
+  (current.data as unknown as Record<string, unknown>).warnings = warnings;
+  return current;
+};
+
 const serializedEventData = (
   overrides: Partial<PublicEventData> = {},
 ): PublicEventData => ({
@@ -244,6 +257,59 @@ afterEach(() => {
 });
 
 describe("fetch Agent read-only API helpers", () => {
+  it("accepts a strict truncation warning on run.completed", () => {
+    const completed = setWarnings(completedRecordEvent(), [{
+      code: "model_output_truncated",
+      message: "模型输出达到长度上限，结果可能不完整",
+      stage: "extraction",
+    }]);
+
+    expect(normalizeRecordEvent(completed)).toEqual(completed);
+  });
+
+  it.each([
+    ["empty warning list", []],
+    [
+      "too many warnings",
+      Array.from({ length: 21 }, () => ({
+        code: "model_output_truncated",
+        message: "结果可能不完整",
+        stage: "extraction",
+      })),
+    ],
+    [
+      "warning with an extra field",
+      [{
+        code: "model_output_truncated",
+        message: "结果可能不完整",
+        stage: "extraction",
+        response_body: "SECRET",
+      }],
+    ],
+    [
+      "warning with an invalid stage",
+      [{
+        code: "model_output_truncated",
+        message: "结果可能不完整",
+        stage: "future-stage",
+      }],
+    ],
+  ])("rejects %s", (_name, warnings) => {
+    expect(() => normalizeRecordEvent(
+      setWarnings(completedRecordEvent(), warnings),
+    )).toThrowError("事件流中的运行事件不一致或不完整");
+  });
+
+  it("rejects warnings on a non-terminal event", () => {
+    expect(() => normalizeRecordEvent(
+      setWarnings(modelRequestRecordEvent(), [{
+        code: "model_output_truncated",
+        message: "结果可能不完整",
+        stage: "extraction",
+      }]),
+    )).toThrowError("事件流中的运行事件不一致或不完整");
+  });
+
   it("loads test case catalog metadata without bulk content", async () => {
     const payload = {
       items: [{

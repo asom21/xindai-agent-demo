@@ -1,3 +1,6 @@
+from typing import Literal
+
+from app.agents.fetch.models import IntentOutputErrorCode
 from app.runtime.events import PublicError, RunStageName
 
 
@@ -58,6 +61,23 @@ class IntentRunFailedError(AppError):
         )
 
 
+class IntentOutputError(AppError):
+    _MESSAGES: dict[IntentOutputErrorCode, str] = {
+        "intent_output_empty": "意图识别未返回内容",
+        "intent_output_invalid_json": "意图识别结果不是合法 JSON",
+        "intent_output_contract_mismatch": "意图识别结果不符合分类合同",
+        "intent_output_truncated": "意图识别结果达到长度上限",
+    }
+
+    def __init__(self, code: IntentOutputErrorCode) -> None:
+        super().__init__(
+            code=code,
+            message=self._MESSAGES[code],
+            http_status=502,
+            stage="intent",
+        )
+
+
 class ExtractionRunFailedError(AppError):
     def __init__(self) -> None:
         super().__init__(
@@ -88,6 +108,31 @@ class ModelServiceRequestError(AppError):
         super().__init__(
             code=code,
             message=message,
+            http_status=502,
+            stage=stage,
+        )
+
+
+type ModelFailureCode = Literal[
+    "model_content_filtered",
+    "model_tool_call_incomplete",
+    "model_response_invalid",
+    "model_request_failed",
+]
+
+
+class ModelFailureError(AppError):
+    _MESSAGES: dict[ModelFailureCode, str] = {
+        "model_content_filtered": "模型响应被内容安全策略拦截",
+        "model_tool_call_incomplete": "模型工具调用未完整生成",
+        "model_response_invalid": "模型返回内容无效",
+        "model_request_failed": "模型请求失败",
+    }
+
+    def __init__(self, *, code: ModelFailureCode, stage: RunStageName) -> None:
+        super().__init__(
+            code=code,
+            message=self._MESSAGES[code],
             http_status=502,
             stage=stage,
         )

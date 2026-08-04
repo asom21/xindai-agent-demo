@@ -66,6 +66,13 @@ def model_settings_for_thinking(level: ThinkingLevel) -> ModelSettings:
     return ModelSettings(thinking=_NATIVE_THINKING_BY_LEVEL[level])
 
 
+def model_settings_for_intent(level: ThinkingLevel) -> ModelSettings:
+    return ModelSettings(
+        thinking=_NATIVE_THINKING_BY_LEVEL[level],
+        extra_body={"response_format": {"type": "json_object"}},
+    )
+
+
 def resolve_effective_thinking(
     level: ThinkingLevel,
     supports_thinking: bool,

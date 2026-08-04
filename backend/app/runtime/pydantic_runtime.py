@@ -17,22 +17,25 @@ from pydantic_ai import (
     RunContext,
 )
 from pydantic_ai.messages import (
+    FinishReason,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     TextPart,
     TextPartDelta,
 )
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
     FetchDecision,
+    IntentOutputValidationError,
     ResultFormat,
     ThinkingLevel,
     parse_intent_output,
 )
 from app.runtime.events import PublicEventData, RunEvent, StageName, UsageSnapshot
-from app.runtime.model import model_settings_for_thinking
+from app.runtime.model import model_settings_for_intent, model_settings_for_thinking
 from app.runtime.skill_runtime import SkillRuntimeRegistry
 from app.runtime.skill_workspace import SkillWorkspace
 from app.runtime.skills import SkillRegistry
@@ -56,6 +59,7 @@ class RuntimeRunResult[OutputT]:
     loaded_capabilities: set[str]
     model_request_count: int
     raw_output: str | None = None
+    finish_reason: FinishReason | None = None
 
 
 type BusinessRuntimeRunResult = RuntimeRunResult[str]
@@ -248,13 +252,20 @@ class PydanticFetchRuntime:
             stage="intent",
             run_id=run_id,
             capability_policy="none",
+            model_settings=model_settings_for_intent(thinking_level),
         )
+        if raw_result.finish_reason == "length":
+            raise IntentOutputValidationError(
+                "intent_output_truncated",
+                "intent output reached the model length limit",
+            )
         return RuntimeRunResult(
             output=parse_intent_output(raw_result.output),
             usage_delta=raw_result.usage_delta,
             loaded_capabilities=raw_result.loaded_capabilities,
             model_request_count=raw_result.model_request_count,
             raw_output=raw_result.output,
+            finish_reason=raw_result.finish_reason,
         )
 
     async def run_extraction(
@@ -285,6 +296,7 @@ class PydanticFetchRuntime:
             run_id=run_id,
             capability_policy="zero_or_one",
             result_format="text",
+            model_settings=model_settings_for_thinking(thinking_level),
         )
 
     @staticmethod
@@ -298,6 +310,7 @@ class PydanticFetchRuntime:
         stage: StageName,
         run_id: UUID | None,
         capability_policy: Literal["none", "zero_or_one"],
+        model_settings: ModelSettings,
         result_format: ResultFormat | None = None,
     ) -> RuntimeRunResult[AgentOutputT]:
         resolved_run_id = run_id or uuid4()
@@ -321,7 +334,7 @@ class PydanticFetchRuntime:
         try:
             result = await agent.run(
                 prompt,
-                model_settings=model_settings_for_thinking(thinking_level),
+                model_settings=model_settings,
                 usage=usage,
                 event_stream_handler=translator,
                 run_id=str(resolved_run_id),
@@ -340,6 +353,7 @@ class PydanticFetchRuntime:
             usage_delta=usage_delta,
             loaded_capabilities=set(translator.loaded_capabilities),
             model_request_count=usage_delta.requests,
+            finish_reason=result.response.finish_reason,
         )
 
 

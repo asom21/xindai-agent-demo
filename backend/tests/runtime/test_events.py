@@ -262,6 +262,7 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         "duration_ms",
         "result_format",
         "result",
+        "warnings",
         "partial",
         "delta",
     }
@@ -581,6 +582,37 @@ def test_run_completed_rejects_semantic_contradictions(
 
     with pytest.raises(ValidationError, match="run.completed"):
         RunEvent.model_validate(event)
+
+
+def test_run_completed_accepts_safe_result_warnings() -> None:
+    event = RunEvent.model_validate(
+        {
+            "run_id": uuid4(),
+            "event_type": "run.completed",
+            "stage": "run",
+            "status": "completed",
+            "message": "处理完成",
+            "usage_delta": {"requests": 2},
+            "data": {
+                "model_request_count": 2,
+                "run_count": 2,
+                "duration_ms": 1,
+                "result_format": "text",
+                "result": "截断结果",
+                "warnings": [
+                    {
+                        "code": "model_output_truncated",
+                        "message": "模型输出达到长度上限，结果可能不完整",
+                        "stage": "extraction",
+                    }
+                ],
+            },
+        }
+    )
+
+    assert event.data is not None
+    assert event.data.warnings is not None
+    assert event.data.warnings[0].code == "model_output_truncated"
 
 
 def test_run_failed_rejects_completed_status_but_keeps_specific_failure_stage() -> None:

@@ -5,13 +5,21 @@ from typing import cast
 from uuid import UUID
 
 import pytest
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import (
+    ContentFilterError,
+    IncompleteToolCall,
+    ModelAPIError,
+    ModelHTTPError,
+    UnexpectedModelBehavior,
+)
+from pydantic_ai.messages import FinishReason
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
     FetchRunRequest,
     IntentResult,
     RouteDecision,
+    parse_intent_output,
 )
 from app.agents.fetch.runner import FetchAgentRunner, FetchRunProgress
 from app.core.errors import AppError
@@ -38,9 +46,16 @@ class _Thinking:
 class _FakeRuntime:
     enabled_business_skill_ids = frozenset({"balance-sheet-extraction"})
 
-    def __init__(self, *, document_type: str = "Balance_Sheet", duplicate: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        document_type: str = "Balance_Sheet",
+        duplicate: bool = False,
+        extraction_finish_reason: str | None = None,
+    ) -> None:
         self.document_type = document_type
         self.duplicate = duplicate
+        self.extraction_finish_reason = extraction_finish_reason
 
     async def run_intent(
         self,
@@ -124,6 +139,7 @@ class _FakeRuntime:
             usage_delta=UsageSnapshot(requests=2, tool_calls=1),
             loaded_capabilities=loaded,
             model_request_count=2,
+            finish_reason=cast(FinishReason | None, self.extraction_finish_reason),
         )
 
 
@@ -154,6 +170,57 @@ class _HttpFailingRuntime(_FakeRuntime):
         if self.failing_stage == "extraction":
             raise self._error()
         return await super().run_extraction(**kwargs)  # pyright: ignore[reportArgumentType]
+
+
+class _IntentOutputFailingRuntime(_FakeRuntime):
+    def __init__(self, raw_output: str) -> None:
+        super().__init__()
+        self.raw_output = raw_output
+
+    async def run_intent(self, **kwargs: object) -> RuntimeRunResult[RouteDecision]:
+        usage = cast(RunUsage, kwargs["usage"])
+        usage.incr(RunUsage(requests=1))
+        output = parse_intent_output(self.raw_output)
+        return RuntimeRunResult(
+            output=output,
+            usage_delta=UsageSnapshot(requests=1),
+            loaded_capabilities=set(),
+            model_request_count=1,
+            raw_output=self.raw_output,
+        )
+
+
+class _ModelFailingRuntime(_FakeRuntime):
+    def __init__(self, *, failing_stage: str, error: Exception) -> None:
+        super().__init__()
+        self.failing_stage = failing_stage
+        self.error = error
+
+    async def run_intent(self, **kwargs: object) -> RuntimeRunResult[RouteDecision]:
+        if self.failing_stage == "intent":
+            raise self.error
+        return await super().run_intent(**kwargs)  # pyright: ignore[reportArgumentType]
+
+    async def run_extraction(self, **kwargs: object) -> RuntimeRunResult[str]:
+        if self.failing_stage == "extraction":
+            raise self.error
+        return await super().run_extraction(**kwargs)  # pyright: ignore[reportArgumentType]
+
+
+def _content_filter_error(secret: str) -> Exception:
+    return ContentFilterError("filtered", body=secret)
+
+
+def _incomplete_tool_call_error(secret: str) -> Exception:
+    return IncompleteToolCall("incomplete", body=secret)
+
+
+def _unexpected_model_behavior(secret: str) -> Exception:
+    return UnexpectedModelBehavior("invalid", body=secret)
+
+
+def _model_api_error(secret: str) -> Exception:
+    return ModelAPIError("safe-test-model", secret)
 
 
 def _runner(runtime: _FakeRuntime, backend_root: Path) -> FetchAgentRunner:
@@ -211,6 +278,66 @@ async def test_route_runs_generic_run2_and_returns_raw_string(backend_root: Path
     assert decision.data is not None
     assert decision.data.decision is not None
     assert "selected_skill_id" not in decision.data.decision.model_dump()
+
+
+@pytest.mark.parametrize(
+    ("raw_output", "expected_code"),
+    [
+        ("", "intent_output_empty"),
+        ("not json", "intent_output_invalid_json"),
+        (
+            '```json\n{"document_type":"other","tag":""}\n```',
+            "intent_output_invalid_json",
+        ),
+        ('{"document_type":"other"}', "intent_output_contract_mismatch"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_run1_output_failures_use_stable_public_codes(
+    backend_root: Path,
+    raw_output: str,
+    expected_code: str,
+) -> None:
+    events: list[RunEvent] = []
+
+    with pytest.raises(AppError) as caught:
+        await _runner(_IntentOutputFailingRuntime(raw_output), backend_root).run(
+            FetchRunRequest(message="待分类材料"),
+            emit=events.append,
+        )
+
+    assert caught.value.code == expected_code
+    assert caught.value.stage == "intent"
+    assert events[-1].event_type == "run.failed"
+    assert events[-1].error is not None
+    assert events[-1].error.code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_run2_length_finish_reason_returns_success_with_warning(
+    backend_root: Path,
+) -> None:
+    events: list[RunEvent] = []
+
+    result = await _runner(
+        _FakeRuntime(extraction_finish_reason="length"),
+        backend_root,
+    ).run(
+        FetchRunRequest(message="资产负债表OCR"),
+        emit=events.append,
+    )
+
+    assert result == '{"company":"示例企业"}'
+    completed = events[-1]
+    assert completed.event_type == "run.completed"
+    assert completed.data is not None
+    assert [warning.model_dump() for warning in completed.data.warnings or []] == [
+        {
+            "code": "model_output_truncated",
+            "message": "模型输出达到长度上限，结果可能不完整",
+            "stage": "extraction",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -289,3 +416,60 @@ async def test_model_http_errors_are_classified_and_logged_safely(
     assert body_secret not in caplog.text
     assert document_secret not in caplog.text
     assert "AUTH-HEADER-SECRET" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_code"),
+    [
+        (
+            _content_filter_error,
+            "model_content_filtered",
+        ),
+        (
+            _incomplete_tool_call_error,
+            "model_tool_call_incomplete",
+        ),
+        (
+            _unexpected_model_behavior,
+            "model_response_invalid",
+        ),
+        (
+            _model_api_error,
+            "model_request_failed",
+        ),
+    ],
+)
+@pytest.mark.parametrize("failing_stage", ["intent", "extraction"])
+@pytest.mark.asyncio
+async def test_non_http_model_errors_are_classified_and_logged_safely(
+    backend_root: Path,
+    caplog: pytest.LogCaptureFixture,
+    error_factory: Callable[[str], Exception],
+    expected_code: str,
+    failing_stage: str,
+) -> None:
+    response_secret = "PRIVATE-MODEL-RESPONSE"
+    document_secret = "PRIVATE-DOCUMENT"
+    events: list[RunEvent] = []
+    runtime = _ModelFailingRuntime(
+        failing_stage=failing_stage,
+        error=error_factory(response_secret),
+    )
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.agents.fetch.runner"),
+        pytest.raises(AppError) as caught,
+    ):
+        await _runner(runtime, backend_root).run(
+            FetchRunRequest(message=document_secret),
+            emit=events.append,
+        )
+
+    assert caught.value.code == expected_code
+    assert caught.value.stage == failing_stage
+    assert events[-1].error is not None
+    assert events[-1].error.code == expected_code
+    assert f"stage={failing_stage}" in caplog.text
+    assert f"error_category={expected_code}" in caplog.text
+    assert response_secret not in caplog.text
+    assert document_secret not in caplog.text

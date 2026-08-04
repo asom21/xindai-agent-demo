@@ -18,6 +18,7 @@ import {
 import type {
   FetchResult,
   PublicError,
+  PublicWarning,
   ResultFormat,
   RunEvent,
   StreamingHealthStatus,
@@ -32,6 +33,7 @@ export interface FetchChatMessage {
   role: "user" | "assistant";
   content: string;
   format?: ResultFormat;
+  warnings?: PublicWarning[];
 }
 
 interface UseFetchRunState extends Omit<FetchRunState, "status"> {
@@ -287,6 +289,7 @@ export const useFetchRun = (streaming?: StreamingHealthStatus) => {
             role: "assistant",
             content: resultMessageContent(completedResult),
             format: reduced.resultFormat,
+            warnings: reduced.warnings,
           }
         : undefined;
       const visibleRunState = completedResult

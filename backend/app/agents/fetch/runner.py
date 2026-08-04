@@ -10,13 +10,20 @@ from typing import Literal, Protocol
 from uuid import uuid4
 
 from pydantic import HttpUrl
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import (
+    ContentFilterError,
+    IncompleteToolCall,
+    ModelAPIError,
+    ModelHTTPError,
+    UnexpectedModelBehavior,
+)
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
     FetchDecision,
     FetchResult,
     FetchRunRequest,
+    IntentOutputValidationError,
     ResultFormat,
     ThinkingLevel,
 )
@@ -24,14 +31,18 @@ from app.core.errors import (
     AppError,
     ClientDisconnectedError,
     ExtractionRunFailedError,
+    IntentOutputError,
     IntentRunFailedError,
     InternalError,
+    ModelFailureCode,
+    ModelFailureError,
     ModelServiceRequestError,
     SkillSelectionFailedError,
 )
 from app.observability.tracing import TraceManager
 from app.runtime.events import (
     PublicEventData,
+    PublicWarning,
     RunEvent,
     RunRecord,
     RunStageName,
@@ -201,6 +212,7 @@ class FetchAgentRunner:
                     result: FetchResult,
                     *,
                     result_format: ResultFormat,
+                    warnings: list[PublicWarning] | None = None,
                 ) -> FetchResult:
                     nonlocal completion_persisted, current_stage
                     record.status = "completed"
@@ -225,6 +237,7 @@ class FetchAgentRunner:
                             duration_ms=record.duration_ms,
                             result_format=result_format,
                             result=result,
+                            warnings=warnings,
                         ),
                     )
                     try:
@@ -317,9 +330,27 @@ class FetchAgentRunner:
                 if stage_usage_total != total_usage:
                     raise RuntimeError("fetch stage usage does not equal total usage")
 
+                result_warnings: list[PublicWarning] | None = None
+                if extraction_run.finish_reason == "length":
+                    result_warnings = [
+                        PublicWarning(
+                            code="model_output_truncated",
+                            message="模型输出达到长度上限，结果可能不完整",
+                            stage="extraction",
+                        )
+                    ]
+                    self._log_model_failure(
+                        stage="extraction",
+                        model_name=self._model_name,
+                        error_category="model_output_truncated",
+                        finish_reason="length",
+                        warning=True,
+                    )
+
                 return await complete(
                     extraction_run.output,
                     result_format="text",
+                    warnings=result_warnings,
                 )
         except asyncio.CancelledError as cancellation:
             if record is not None and not completion_persisted:
@@ -435,11 +466,39 @@ class FetchAgentRunner:
                 duration_ms=_duration_ms(stage_started_at),
                 usage=progress.usage_snapshot().delta_from(usage_before),
             )
-            self._log_model_http_error("intent", error)
-            raise ModelServiceRequestError(
+            public_error = ModelServiceRequestError(
                 status_code=error.status_code,
                 stage="intent",
-            ) from error
+            )
+            self._log_model_http_error("intent", error, public_error.code)
+            raise public_error from error
+        except IntentOutputValidationError as error:
+            record.intent_stage = StageSnapshot(
+                name="intent",
+                status="failed",
+                duration_ms=_duration_ms(stage_started_at),
+                usage=progress.usage_snapshot().delta_from(usage_before),
+            )
+            self._log_model_failure(
+                stage="intent",
+                model_name=self._model_name,
+                error_category=error.code,
+                finish_reason="length" if error.code == "intent_output_truncated" else None,
+            )
+            raise IntentOutputError(error.code) from error
+        except (
+            ContentFilterError,
+            IncompleteToolCall,
+            UnexpectedModelBehavior,
+            ModelAPIError,
+        ) as error:
+            record.intent_stage = StageSnapshot(
+                name="intent",
+                status="failed",
+                duration_ms=_duration_ms(stage_started_at),
+                usage=progress.usage_snapshot().delta_from(usage_before),
+            )
+            raise self._model_failure("intent", error) from error
         except Exception as error:
             record.intent_stage = StageSnapshot(
                 name="intent",
@@ -549,11 +608,25 @@ class FetchAgentRunner:
                 duration_ms=_duration_ms(stage_started_at),
                 usage=progress.usage_snapshot().delta_from(usage_before),
             )
-            self._log_model_http_error("extraction", error)
-            raise ModelServiceRequestError(
+            public_error = ModelServiceRequestError(
                 status_code=error.status_code,
                 stage="extraction",
-            ) from error
+            )
+            self._log_model_http_error("extraction", error, public_error.code)
+            raise public_error from error
+        except (
+            ContentFilterError,
+            IncompleteToolCall,
+            UnexpectedModelBehavior,
+            ModelAPIError,
+        ) as error:
+            record.extraction_stage = StageSnapshot(
+                name="extraction",
+                status="failed",
+                duration_ms=_duration_ms(stage_started_at),
+                usage=progress.usage_snapshot().delta_from(usage_before),
+            )
+            raise self._model_failure("extraction", error) from error
         except Exception as error:
             record.extraction_stage = StageSnapshot(
                 name="extraction",
@@ -861,12 +934,57 @@ class FetchAgentRunner:
     def _log_error_type(stage: str, error: BaseException) -> None:
         _LOGGER.error("Fetch Agent %s failed (%s)", stage, type(error).__name__)
 
+    def _model_failure(
+        self,
+        stage: RunStageName,
+        error: ContentFilterError | IncompleteToolCall | UnexpectedModelBehavior | ModelAPIError,
+    ) -> ModelFailureError:
+        if isinstance(error, ContentFilterError):
+            code: ModelFailureCode = "model_content_filtered"
+        elif isinstance(error, IncompleteToolCall):
+            code = "model_tool_call_incomplete"
+        elif isinstance(error, UnexpectedModelBehavior):
+            code = "model_response_invalid"
+        else:
+            code = "model_request_failed"
+        model_name = error.model_name if isinstance(error, ModelAPIError) else self._model_name
+        self._log_model_failure(
+            stage=stage,
+            model_name=model_name,
+            error_category=code,
+        )
+        return ModelFailureError(code=code, stage=stage)
+
     @staticmethod
-    def _log_model_http_error(stage: RunStageName, error: ModelHTTPError) -> None:
+    def _log_model_http_error(
+        stage: RunStageName,
+        error: ModelHTTPError,
+        error_category: str,
+    ) -> None:
         _LOGGER.error(
-            "Fetch Agent model request failed stage=%s model=%s status_code=%s retry_after=%s",
+            "Fetch Agent model request failed stage=%s model=%s error_category=%s "
+            "status_code=%s retry_after=%s",
             stage,
             error.model_name,
+            error_category,
             error.status_code,
             error.retry_after,
+        )
+
+    @staticmethod
+    def _log_model_failure(
+        *,
+        stage: RunStageName,
+        model_name: str,
+        error_category: str,
+        finish_reason: str | None = None,
+        warning: bool = False,
+    ) -> None:
+        log = _LOGGER.warning if warning else _LOGGER.error
+        log(
+            "Fetch Agent model result stage=%s model=%s error_category=%s finish_reason=%s",
+            stage,
+            model_name,
+            error_category,
+            finish_reason,
         )

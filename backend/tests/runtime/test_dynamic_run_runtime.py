@@ -1,7 +1,11 @@
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Literal
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
 from pydantic_ai.messages import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -10,6 +14,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import RouteDecision, ThinkingLevel
@@ -21,6 +27,62 @@ from app.runtime.skills import SkillRegistry
 
 async def _ignore_event(event: RunEvent) -> None:
     del event
+
+
+def _chat_completion_stream(
+    content: str,
+    *,
+    finish_reason: Literal["stop", "length"] = "stop",
+) -> httpx.Response:
+    chunks: tuple[dict[str, object], ...] = (
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "deepseek-chat",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": content},
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "deepseek-chat",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason,
+                }
+            ],
+        },
+    )
+    body = "".join(
+        f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n" for chunk in chunks
+    )
+    body += "data: [DONE]\n\n"
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=body.encode(),
+    )
+
+
+def _openai_compatible_model(
+    handler: httpx.AsyncBaseTransport,
+) -> tuple[OpenAIChatModel, AsyncOpenAI]:
+    client = AsyncOpenAI(
+        api_key="test-api-key",
+        base_url="https://api.deepseek.test",
+        http_client=httpx.AsyncClient(transport=handler),
+    )
+    provider = DeepSeekProvider(openai_client=client)
+    return OpenAIChatModel("deepseek-chat", provider=provider), client
 
 
 def _write_skill(root: Path, skill_id: str, description: str, role: str) -> None:
@@ -37,6 +99,93 @@ def _write_skill(root: Path, skill_id: str, description: str, role: str) -> None
         f"{skill_id} full instructions",
         encoding="utf-8",
     )
+
+
+@pytest.mark.asyncio
+async def test_run1_enables_json_object_output_but_run2_does_not(
+    tmp_path: Path,
+) -> None:
+    _write_skill(tmp_path, "document-type-routing", "分类材料类型", "intent")
+    _write_skill(
+        tmp_path,
+        "business-license-extraction",
+        "处理Business_License营业执照",
+        "business",
+    )
+    request_payloads: list[dict[str, object]] = []
+    responses = iter(
+        (
+            '{"document_type":"Business_License","tag":""}',
+            "已识别为营业执照，但当前暂未配置对应业务 Skill。",
+        )
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        request_payloads.append(json.loads(request.content))
+        return _chat_completion_stream(next(responses))
+
+    model, client = _openai_compatible_model(httpx.MockTransport(handler))
+    registry = SkillRegistry(tmp_path)
+    runtime = PydanticFetchRuntime(
+        model=model,
+        skill_registry=registry,
+        runtime_registry=SkillRuntimeRegistry(tmp_path, registry),
+        tool_retries=0,
+    )
+    usage = RunUsage()
+    try:
+        intent = await runtime.run_intent(
+            prompt="营业执照OCR",
+            thinking_level=ThinkingLevel.LOW,
+            usage=usage,
+            emit=_ignore_event,
+        )
+        assert intent.raw_output is not None
+        await runtime.run_extraction(
+            routing_result=intent.raw_output,
+            document="营业执照OCR",
+            thinking_level=ThinkingLevel.LOW,
+            usage=usage,
+            emit=_ignore_event,
+        )
+    finally:
+        await client.close()
+
+    assert request_payloads[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in request_payloads[1]
+
+
+@pytest.mark.asyncio
+async def test_run2_preserves_model_finish_reason(tmp_path: Path) -> None:
+    _write_skill(tmp_path, "document-type-routing", "分类材料类型", "intent")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return _chat_completion_stream(
+            "未完整的业务结果",
+            finish_reason="length",
+        )
+
+    model, client = _openai_compatible_model(httpx.MockTransport(handler))
+    registry = SkillRegistry(tmp_path)
+    runtime = PydanticFetchRuntime(
+        model=model,
+        skill_registry=registry,
+        runtime_registry=SkillRuntimeRegistry(tmp_path, registry),
+        tool_retries=0,
+    )
+    try:
+        result = await runtime.run_extraction(
+            routing_result='{"document_type":"other","tag":""}',
+            document="你好",
+            thinking_level=ThinkingLevel.LOW,
+            usage=RunUsage(),
+            emit=_ignore_event,
+        )
+    finally:
+        await client.close()
+
+    assert getattr(result, "finish_reason", None) == "length"
 
 
 def _loaded_capabilities(messages: list[ModelMessage]) -> set[str]:
