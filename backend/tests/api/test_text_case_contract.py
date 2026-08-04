@@ -20,7 +20,25 @@ def test_test_case_catalog_and_text_content_are_separate(client: TestClient) -> 
                 "name": "资产负债表",
                 "description": "结构化资产负债表测试材料",
                 "char_count": 14_541,
-            }
+            },
+            {
+                "id": "id-card",
+                "name": "身份证",
+                "description": "居民身份证OCR测试材料",
+                "char_count": 10_670,
+            },
+            {
+                "id": "business-license",
+                "name": "营业执照",
+                "description": "营业执照OCR测试材料",
+                "char_count": 18_133,
+            },
+            {
+                "id": "common-invoice",
+                "name": "电子发票（普通发票）",
+                "description": "电子发票（普通发票）OCR测试材料",
+                "char_count": 7_498,
+            },
         ]
     }
     assert "合并资产负债表" not in catalog.text

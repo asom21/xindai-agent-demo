@@ -24,6 +24,34 @@ EXPECTED_SKILLS = {
     "account-statement-extraction",
     "id-card-extraction",
     "other-material-handling",
+    "train-ticket-extraction",
+    "taxi-invoice-extraction",
+    "quota-invoice-extraction",
+    "common-invoice-extraction",
+    "value-added-invoice-extraction",
+}
+
+IMPORTED_INVOICE_SKILLS = {
+    "train-ticket-extraction": (
+        "处理Train_ticket火车票，提取始发站、终点站、车次、出发时间、票价和乘车人信息。",
+        "9a41a0f3e2e7ff9d69b525f937744ada0ceac018a11dc10aabeca8bc76a4f6a6",
+    ),
+    "taxi-invoice-extraction": (
+        "处理Taxi_invoice出租车发票，提取发票代码、号码、运营单位、车牌、日期、时间和金额。",
+        "7058cd03e300d006b8e7833419f6a370ff39af089774cb964bb23cb444087760",
+    ),
+    "quota-invoice-extraction": (
+        "处理Quota_invoice定额发票，提取发票代码、号码、票面金额并执行票面校验。",
+        "b51930fa3f9c24246610d2afdfb0110f1f06327437862fa12c4f5c85cc2a52ef",
+    ),
+    "common-invoice-extraction": (
+        "处理Common_invoice增值税普通发票，提取购销方、发票号码、商品明细、金额和税额。",
+        "1c5b19b729346be2ba630100eddb18be7026ddaaed895a58f7418036bc9bf9e5",
+    ),
+    "value-added-invoice-extraction": (
+        "处理Valueadded_invoice增值税发票，提取购销方、发票代码、号码、开票日期、金额和税额。",
+        "10cc1fc0d53cbdf8396bceb71fc8c786bba7cfd76caa1d0817702bb5b5d954f5",
+    ),
 }
 
 ORIGINAL_BUSINESS_SKILL_BODY_HASHES = {
@@ -344,10 +372,32 @@ def _skill_body(content: str) -> str:
     return content.split("---", maxsplit=2)[2].strip()
 
 
+def _raw_skill_body(content: str) -> str:
+    assert content.startswith("---\n")
+    raw_body = content.split("---", maxsplit=2)[2]
+    assert raw_body.startswith("\n\n")
+    return raw_body.removeprefix("\n\n")
+
+
 def test_business_skill_bodies_match_the_approved_originals(skill_root: Path) -> None:
     for skill_id, expected_hash in ORIGINAL_BUSINESS_SKILL_BODY_HASHES.items():
         body = _skill_body(_read_skill(skill_root, skill_id))
         assert sha256(body.encode("utf-8")).hexdigest() == expected_hash
+
+
+def test_imported_invoice_skills_preserve_source_bodies_and_runtime_metadata(
+    skill_root: Path,
+) -> None:
+    for skill_id, (description, expected_hash) in IMPORTED_INVOICE_SKILLS.items():
+        content = _read_skill(skill_root, skill_id)
+        metadata = _frontmatter(content)
+
+        assert metadata == {
+            "name": skill_id,
+            "description": description,
+            "metadata": {"role": "business", "enabled": True},
+        }
+        assert sha256(_raw_skill_body(content).encode("utf-8")).hexdigest() == expected_hash
 
 
 def _financial_rows(content: str) -> tuple[tuple[str, str, str, str], ...]:
@@ -488,7 +538,7 @@ def test_unknown_skill_is_rejected(skill_root: Path) -> None:
         registry.for_run("missing-skill")
 
 
-def test_skill_library_has_only_seven_standard_immediate_children(skill_root: Path) -> None:
+def test_skill_library_has_only_thirteen_standard_immediate_children(skill_root: Path) -> None:
     child_directories = {path.name for path in skill_root.iterdir() if path.is_dir()}
 
     assert child_directories == EXPECTED_SKILLS

@@ -5,6 +5,29 @@ from typing import cast
 
 import pytest
 
+from app.runtime.test_cases import TestCaseRegistry
+
+IMPORTED_TEST_CASES = {
+    "id-card": (
+        "id-card.txt",
+        10_670,
+        "d5bcf899fd9faf3a308ab9db469d86f8fc9e72c1cce11466622de452170925bf",
+        "身份证",
+    ),
+    "business-license": (
+        "business-license.txt",
+        18_133,
+        "a5cad7fdd1e6468c5c72e1fe9cda5ffecc52c142003f32667296940dd00c5864",
+        "营业执照",
+    ),
+    "common-invoice": (
+        "common-invoice.txt",
+        7_498,
+        "28d2a2bdac5864a7eff705edda96f4b68174551526acf12da618f230b8ae3a67",
+        "智能票据",
+    ),
+}
+
 
 @pytest.fixture
 def project_root() -> Path:
@@ -19,6 +42,55 @@ def _contains_key(value: object, target: str) -> bool:
         sequence = cast(list[object], value)
         return any(_contains_key(item, target) for item in sequence)
     return False
+
+
+@pytest.mark.parametrize(
+    ("case_id", "file_name", "char_count", "expected_hash", "removed_label"),
+    [
+        (case_id, file_name, char_count, expected_hash, removed_label)
+        for case_id, (file_name, char_count, expected_hash, removed_label) in (
+            IMPORTED_TEST_CASES.items()
+        )
+    ],
+)
+def test_imported_test_cases_are_bare_byte_stable_json(
+    project_root: Path,
+    case_id: str,
+    file_name: str,
+    char_count: int,
+    expected_hash: str,
+    removed_label: str,
+) -> None:
+    path = project_root / "examples/fetch-agent/test-cases/texts" / file_name
+    raw = path.read_text(encoding="utf-8")
+    payload: object = json.loads(raw)
+
+    assert case_id
+    assert isinstance(payload, dict)
+    assert raw.startswith("{")
+    assert raw.endswith("}\n")
+    assert not raw.startswith(removed_label)
+    assert len(raw) == char_count
+    assert hashlib.sha256(raw.encode("utf-8")).hexdigest() == expected_hash
+
+
+def test_test_case_catalog_lists_four_cases_in_configured_order(project_root: Path) -> None:
+    registry = TestCaseRegistry(project_root / "examples/fetch-agent/test-cases")
+
+    assert [item.id for item in registry.list_metadata()] == [
+        "balance-sheet",
+        "id-card",
+        "business-license",
+        "common-invoice",
+    ]
+    assert [item.char_count for item in registry.list_metadata()] == [
+        14_541,
+        10_670,
+        18_133,
+        7_498,
+    ]
+    for case_id in IMPORTED_TEST_CASES:
+        assert registry.get(case_id).content
 
 
 def test_balance_sheet_text_case_preserves_json_style_source(project_root: Path) -> None:

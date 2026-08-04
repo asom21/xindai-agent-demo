@@ -42,6 +42,10 @@ Python 不维护材料类型到业务 Skill 的映射，也没有全局业务输
 Harness `Skills` 和 Agent；已经开始的请求继续使用原快照。在线新增一个业务类型的标准路径是：修改意图
 Skill 的类型目录，再新增一个启用的业务 `SKILL.md`，不需要修改 Python 或路由配置。
 
+每次构造快照前，Workspace 会把活动目录缺失的内置 Skill 增量补齐。已有同 ID 内容、在线新增 Skill 和
+停用状态始终以活动目录为准，不会被内置版本覆盖；所有缺失项先在候选目录中合并并整体验证，再原子替换。
+内置 Skill 如需退出选择范围应设为停用，自定义 Skill 才允许删除。
+
 两层目录分别由 `FETCH_BUILTIN_SKILLS_DIR` 和 `FETCH_ACTIVE_SKILLS_DIR` 配置。相对路径以 `backend`
 目录为基准，绝对路径直接使用。启动时要求内置目录存在，活动目录可以自动初始化；两者不能相同，也不能
 互相嵌套。Skill 角色只认 frontmatter 的 `metadata.role/enabled`，不会再根据 Skill ID 推断。
@@ -76,7 +80,7 @@ backend/
 ├── app/agents/fetch/       # FetchDecision 与两 Run 编排
 ├── app/runtime/            # 模型、Skill 快照、事件翻译
 ├── app/api/                # 公开接口与在线 Skill 管理接口
-├── skills/fetch/           # 八个内置 Skill 基线
+├── skills/fetch/           # 十三个内置 Skill 基线
 └── tests/
 frontend/
 ├── src/features/fetch-agent/
@@ -87,6 +91,7 @@ docs/
 ├── api.md
 ├── skills.md
 └── model-adapter.md
+examples/fetch-agent/test-cases/  # 四个页面测试案例
 ```
 
 ## 页面与接口
@@ -98,6 +103,9 @@ docs/
 - `/api/health`：模型配置、Skill 数和流式健康参数。
 - `/api/agents/fetch/runs`：取数 SSE 入口。
 - `/api/runs/{run_id}`：断线后的终态查询。
+
+取数页从 `examples/fetch-agent/test-cases/catalog.toml` 动态读取案例目录，当前提供资产负债表、身份证、
+营业执照和电子发票（普通发票）四项。案例正文按选择加载并填入可编辑输入框，后端不会把它们隐式拼接到请求。
 
 ## 本地运行
 

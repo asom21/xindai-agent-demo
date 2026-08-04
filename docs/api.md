@@ -14,7 +14,7 @@
 
 ## GET /api/health
 
-返回模型是否配置、当前模型、Skill 数和 SSE 健康参数。
+返回模型是否配置、当前模型、Skill 数和 SSE 健康参数。当前内置目录完整加载时 `skill_count=13`。
 
 ## GET /api/agents
 
@@ -57,6 +57,13 @@
       "role": "business"
     },
     {
+      "id": "common-invoice-extraction",
+      "description": "处理Common_invoice增值税普通发票，提取购销方、发票号码、商品明细、金额和税额。",
+      "enabled": true,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "role": "business"
+    },
+    {
       "id": "document-type-routing",
       "description": "识别提交材料的主形态和主要用途，输出document_type与other类信息维度tag。",
       "enabled": true,
@@ -83,6 +90,34 @@
       "enabled": true,
       "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "role": "business"
+    },
+    {
+      "id": "quota-invoice-extraction",
+      "description": "处理Quota_invoice定额发票，提取发票代码、号码、票面金额并执行票面校验。",
+      "enabled": true,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "role": "business"
+    },
+    {
+      "id": "taxi-invoice-extraction",
+      "description": "处理Taxi_invoice出租车发票，提取发票代码、号码、运营单位、车牌、日期、时间和金额。",
+      "enabled": true,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "role": "business"
+    },
+    {
+      "id": "train-ticket-extraction",
+      "description": "处理Train_ticket火车票，提取始发站、终点站、车次、出发时间、票价和乘车人信息。",
+      "enabled": true,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "role": "business"
+    },
+    {
+      "id": "value-added-invoice-extraction",
+      "description": "处理Valueadded_invoice增值税发票，提取购销方、发票代码、号码、开票日期、金额和税额。",
+      "enabled": true,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "role": "business"
     }
   ]
 }
@@ -90,7 +125,18 @@
 
 ## GET /api/agents/fetch/test-cases
 
-返回只读测试案例元数据。
+返回只读测试案例元数据。当前目录按 `order` 返回四项：
+
+```json
+{
+  "items": [
+    {"id":"balance-sheet","name":"资产负债表","description":"结构化资产负债表测试材料","char_count":14541},
+    {"id":"id-card","name":"身份证","description":"居民身份证OCR测试材料","char_count":10670},
+    {"id":"business-license","name":"营业执照","description":"营业执照OCR测试材料","char_count":18133},
+    {"id":"common-invoice","name":"电子发票（普通发票）","description":"电子发票（普通发票）OCR测试材料","char_count":7498}
+  ]
+}
+```
 
 ## GET /api/agents/fetch/test-cases/{case_id}
 
@@ -99,7 +145,8 @@
 ## Skill 管理 API
 
 管理接口第一版不鉴权，只允许本机或受控内网使用。它操作 `FETCH_ACTIVE_SKILLS_DIR` 指向的活动目录，
-默认是 Git 忽略的 `backend/agent-skills/fetch`。每个 Skill 只包含一个 `SKILL.md`。
+默认是 Git 忽略的 `backend/agent-skills/fetch`。每个 Skill 只包含一个 `SKILL.md`。构造快照时只增量补齐
+活动目录缺失的内置 ID，不覆盖已有内容或停用状态；候选目录整体验证成功后才原子替换。
 
 ### GET /api/ops/fetch-skills
 
@@ -137,7 +184,8 @@
 
 ### POST /api/ops/fetch-skills/{skill_id}/delete
 
-请求体只包含 `expected_hash`。意图 Skill 禁止删除。
+请求体只包含 `expected_hash`。意图 Skill 和内置业务 Skill 禁止删除；内置业务 Skill 应改为停用。自定义
+业务 Skill 可以删除。
 
 ### POST /api/ops/fetch-skills/{skill_id}/restore-builtin
 

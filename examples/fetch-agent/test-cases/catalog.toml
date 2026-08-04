@@ -4,3 +4,24 @@ name = "资产负债表"
 description = "结构化资产负债表测试材料"
 order = 10
 file = "texts/balance-sheet.txt"
+
+[[cases]]
+id = "id-card"
+name = "身份证"
+description = "居民身份证OCR测试材料"
+order = 20
+file = "texts/id-card.txt"
+
+[[cases]]
+id = "business-license"
+name = "营业执照"
+description = "营业执照OCR测试材料"
+order = 30
+file = "texts/business-license.txt"
+
+[[cases]]
+id = "common-invoice"
+name = "电子发票（普通发票）"
+description = "电子发票（普通发票）OCR测试材料"
+order = 40
+file = "texts/common-invoice.txt"

@@ -189,6 +189,10 @@ class SkillWorkspace:
                 self._require_expected_hash(current.content_hash, expected_hash)
             if current.id == snapshot.runtime_registry.intent_skill_id:
                 raise SkillWorkspaceOperationError("intent Skill cannot be deleted")
+            if current.builtin:
+                raise SkillWorkspaceOperationError(
+                    "builtin Skill cannot be deleted; disable it instead"
+                )
 
             def change(candidate_root: Path) -> None:
                 shutil.rmtree(self._skill_directory(candidate_root, current.id))
@@ -270,6 +274,7 @@ class SkillWorkspace:
     def _get_snapshot_locked(self) -> SkillWorkspaceSnapshot:
         self._initialize_if_empty()
         self._migrate_runtime_sidecars_if_needed()
+        self._synchronize_missing_builtin_skills()
         fingerprint = self._fingerprint()
         if self._snapshot is not None and self._snapshot.fingerprint == fingerprint:
             return self._snapshot
@@ -353,6 +358,38 @@ class SkillWorkspace:
         except (OSError, RuntimeError, UnicodeError, ValueError) as exc:
             raise SkillWorkspaceInvalidError(
                 "unable to migrate Skill runtime sidecars"
+            ) from exc
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
+
+    def _synchronize_missing_builtin_skills(self) -> None:
+        missing: list[Path] = []
+        for builtin in sorted(self._builtin_skill_root.iterdir(), key=lambda path: path.name):
+            if not self._is_skill_directory(builtin):
+                continue
+            active = self._skill_directory(self._active_root, builtin.name)
+            if active.exists():
+                if not self._is_skill_directory(active):
+                    raise SkillWorkspaceInvalidError(
+                        f"active path {builtin.name!r} conflicts with builtin Skill"
+                    )
+                continue
+            missing.append(builtin)
+        if not missing:
+            return
+
+        parent = self._active_root.parent
+        staging = Path(tempfile.mkdtemp(prefix=".fetch-skills-sync-", dir=parent))
+        try:
+            shutil.copytree(self._active_root, staging, dirs_exist_ok=True)
+            for builtin in missing:
+                shutil.copytree(builtin, staging / builtin.name)
+            self._build_snapshot_for_root(staging)
+            self._replace_workspace_directory(staging)
+        except (OSError, RuntimeError, UnicodeError, ValueError) as exc:
+            raise SkillWorkspaceInvalidError(
+                "unable to synchronize builtin Skills"
             ) from exc
         finally:
             if staging.exists():

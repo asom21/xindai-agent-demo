@@ -613,6 +613,11 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         "id-card-extraction",
         "other-material-handling",
         "business-license",
+        "train-ticket-extraction",
+        "taxi-invoice-extraction",
+        "quota-invoice-extraction",
+        "common-invoice-extraction",
+        "value-added-invoice-extraction",
     }
     for skill_id in skill_ids:
         assert skill_id in content
@@ -648,6 +653,8 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         '"tag"',
         "裸 JSON",
         "不重试",
+        "缺失的内置 ID",
+        "common-invoice",
     ):
         assert token in content
 
@@ -668,6 +675,12 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         "Alipay_Statement",
         "WeChatPay_Statement",
         "ID_Card",
+        "Business_License",
+        "Valueadded_invoice",
+        "Common_invoice",
+        "Quota_invoice",
+        "Taxi_invoice",
+        "Train_ticket",
         "other",
     ):
         assert material_type in content

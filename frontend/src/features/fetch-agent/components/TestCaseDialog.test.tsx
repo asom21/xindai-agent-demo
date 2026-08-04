@@ -48,6 +48,46 @@ afterEach(() => {
 });
 
 describe("TestCaseDialog", () => {
+  it("finds and fills an imported invoice case from a dynamic four-case catalog", async () => {
+    const user = userEvent.setup();
+    const importedItems: FetchTestCaseMetadata[] = [
+      items[0]!,
+      { id: "id-card", name: "身份证", description: "居民身份证OCR测试材料", char_count: 10670 },
+      { id: "business-license", name: "营业执照", description: "营业执照OCR测试材料", char_count: 18133 },
+      { id: "common-invoice", name: "电子发票（普通发票）", description: "电子发票OCR测试材料", char_count: 7498 },
+    ];
+    loadCase.mockResolvedValue({
+      id: "common-invoice",
+      name: "电子发票（普通发票）",
+      content: '{"pdf_info":[]}',
+    });
+    const onUse = vi.fn();
+    render(
+      <TestCaseDialog
+        open
+        items={importedItems}
+        current={current}
+        onCancel={vi.fn()}
+        onUse={onUse}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "选择测试案例" });
+    expect(within(dialog).getAllByRole("button", { name: /字符/ })).toHaveLength(4);
+    await user.type(within(dialog).getByRole("searchbox", { name: "搜索测试案例" }), "普通发票");
+    await user.click(within(dialog).getByRole("button", { name: /电子发票（普通发票）/ }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "案例正文" })).toHaveValue('{"pdf_info":[]}'));
+    await user.click(screen.getByRole("button", { name: "使用此输入" }));
+
+    expect(loadCase).toHaveBeenCalledWith("common-invoice", expect.any(AbortSignal));
+    expect(onUse).toHaveBeenCalledWith({
+      caseId: "common-invoice",
+      name: "电子发票（普通发票）",
+      text: '{"pdf_info":[]}',
+      originalText: '{"pdf_info":[]}',
+    });
+  });
+
   it("searches metadata case-insensitively without loading bodies", async () => {
     const user = userEvent.setup();
     render(

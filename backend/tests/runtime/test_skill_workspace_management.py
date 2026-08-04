@@ -6,6 +6,7 @@ from app.runtime.skill_workspace import (
     SkillWorkspace,
     SkillWorkspaceConflictError,
     SkillWorkspaceInvalidError,
+    SkillWorkspaceOperationError,
 )
 
 
@@ -87,3 +88,20 @@ async def test_intent_skill_cannot_be_disabled(tmp_path: Path, backend_root: Pat
             enabled=False,
             expected_hash=current.content_hash,
         )
+
+
+@pytest.mark.asyncio
+async def test_builtin_business_skill_must_be_disabled_instead_of_deleted(
+    tmp_path: Path,
+    backend_root: Path,
+) -> None:
+    workspace = SkillWorkspace(
+        builtin_skill_root=backend_root / "skills" / "fetch",
+        active_root=tmp_path / "agent-skills" / "fetch",
+    )
+    current = await workspace.get_skill("train-ticket-extraction")
+
+    with pytest.raises(SkillWorkspaceOperationError, match="disable it instead"):
+        await workspace.delete_skill(current.id, expected_hash=current.content_hash)
+
+    assert (workspace.active_root / current.id / "SKILL.md").is_file()

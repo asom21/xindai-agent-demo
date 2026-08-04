@@ -9,8 +9,10 @@ backend/agent-skills/fetch/           # Git 忽略的在线运行目录
 └── {skill_id}/SKILL.md
 ```
 
-在线目录是当前运行的 source of truth。首次初始化时，`SkillWorkspace` 从内置基线复制；后续启动不会
-覆盖在线修改。内置版本仍用于 `restore-builtin`，自定义 Skill 没有可恢复的内置版本。
+在线目录是当前运行的 source of truth。首次初始化时，`SkillWorkspace` 从内置基线复制；后续每次构造
+快照前只补充活动目录中缺失的内置 ID，不覆盖已有正文、description 或停用状态。缺失项会先与活动目录
+合并到候选目录，整体验证通过后再原子替换；同名非法目录或候选校验失败时启动失败，原活动目录不变。
+内置版本仍用于 `restore-builtin`，自定义 Skill 没有可恢复的内置版本。
 
 目录通过环境变量配置：
 
@@ -22,7 +24,7 @@ FETCH_ACTIVE_SKILLS_DIR=agent-skills/fetch
 相对路径以 `backend` 为基准，绝对路径直接使用。内置目录必须存在，活动目录允许首次启动时自动创建。
 两个目录不能相同，也不能互相嵌套，避免初始化、恢复或原子替换时覆盖基线。
 
-当前八个稳定 ID：
+当前十三个稳定 ID：
 
 | ID | 角色 | 来源 |
 | --- | --- | --- |
@@ -34,8 +36,19 @@ FETCH_ACTIVE_SKILLS_DIR=agent-skills/fetch
 | `account-statement-extraction` | business | 原三类流水 Skill |
 | `other-material-handling` | business | `skill-06-other.md` |
 | `id-card-extraction` | business | 身份证 OCR 合同 |
+| `train-ticket-extraction` | business | `1 - 副本 (5).md` 火车票规范 |
+| `taxi-invoice-extraction` | business | `1 - 副本 (6).md` 出租车发票规范 |
+| `quota-invoice-extraction` | business | `1 - 副本 (7).md` 定额发票规范 |
+| `common-invoice-extraction` | business | `1 - 副本 (8).md` 增值税普通发票规范 |
+| `value-added-invoice-extraction` | business | `1 - 副本 (9).md` 增值税发票规范 |
 
 原 `skill-01-input.md` 已迁移为只读测试案例，不参与 Runtime instructions。
+
+## 页面测试案例
+
+页面案例目录位于 `examples/fetch-agent/test-cases/catalog.toml`，正文放在同目录的 `texts/*.txt`。当前按
+目录顺序提供 `balance-sheet`、`id-card`、`business-license` 和 `common-invoice` 四项。接口只先返回
+名称、说明和字符数，用户选择后再读取正文；新增案例由目录驱动，不需要修改前端组件。
 
 ## SKILL.md 合同
 
@@ -128,18 +141,19 @@ Run2 结果始终按原始字符串接收。平台不为每个 Skill 建 Pydanti
 `Alipay_Statement`、`WeChatPay_Statement`、`ID_Card`、`Business_License`、
 `Valueadded_invoice`、`Common_invoice`、`Quota_invoice`、`Taxi_invoice`、`Train_ticket` 和 `other`。
 
-当前启用业务 Skill 覆盖三类财务报表、三类流水、身份证、营业执照和 `other`。发票、出租车票、火车票
-等已识别但没有对应业务 Skill 的类型由 Run2 返回暂不支持。第一版规模较小，直接暴露全部启用业务 Skill
-摘要，不做向量检索；这里也没有独立 `ambiguous` 路由状态。
+当前启用业务 Skill 覆盖三类财务报表、三类流水、身份证、营业执照、五类票据和 `other`。第一版规模
+较小，直接暴露全部启用业务 Skill 摘要，不做向量检索；未匹配业务 Skill 的新类型仍返回暂不支持，
+这里也没有独立 `ambiguous` 路由状态。
 
 ## 请求级热更新
 
 `SkillWorkspace` 和 `FetchRuntimeProvider` 按全部 `SKILL.md` 内容计算请求级指纹：
 
-1. 指纹未变化时复用不可变的 `SkillRegistry`、Harness `Skills` 和 Agent 快照。
-2. 指纹变化时在锁内重新扫描并构造新快照，下一次请求立即使用。
-3. 扫描期间文件再次变化或配置非法时，新请求返回 `skill_config_invalid`，不使用半更新状态。
-4. 已开始的 Run 固定使用已取得的快照，中途不会切换 Skill。
+1. 先补充活动目录中缺失的内置 ID；已有同 ID Skill 和自定义 Skill 不变。
+2. 指纹未变化时复用不可变的 `SkillRegistry`、Harness `Skills` 和 Agent 快照。
+3. 指纹变化时在锁内重新扫描并构造新快照，下一次请求立即使用。
+4. 扫描期间文件再次变化或配置非法时，新请求返回 `skill_config_invalid`，不使用半更新状态。
+5. 已开始的 Run 固定使用已取得的快照，中途不会切换 Skill。
 
 保存操作先在候选目录完成校验，再通过临时目录和 `os.replace` 原子替换目标目录。`content_hash` 是当前
 `SKILL.md` 的 SHA-256；提交的 `expected_hash` 过期时返回 HTTP 409，防止覆盖其他编辑者或磁盘修改。
@@ -147,8 +161,8 @@ Run2 结果始终按原始字符串接收。平台不为每个 Skill 建 Pydanti
 ## 在线管理
 
 浏览器入口 `/ops/skills` 只编辑稳定 ID、description、启用状态和 Markdown 正文，并支持未保存草稿的
-在线调试。意图 Skill 的稳定 ID、role、启用状态不可修改；业务 Skill 可以新增、启停、删除或恢复内置
-版本。
+在线调试。意图 Skill 的稳定 ID、role、启用状态不可修改；业务 Skill 可以新增、启停或恢复内置版本。
+自定义业务 Skill 可以删除；内置业务 Skill 应通过停用退出选择范围，不能删除后制造下一次补齐的歧义。
 
 公开 `/api/agents/fetch/skills` 只返回 `id`、`description`、`enabled`、`content_hash` 和 `role`；管理
 API 才返回正文。管理接口第一版没有鉴权，只允许本机或受控内网使用。
