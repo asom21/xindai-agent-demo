@@ -8,7 +8,7 @@ from time import perf_counter
 from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from app.agents.contracts import (
@@ -22,18 +22,42 @@ from app.agents.contracts import (
     SkillRole,
     StreamingHealthStatus,
 )
-from app.agents.fetch.models import FetchRunRequest, MaterialType
-from app.agents.fetch.router import UnsupportedMaterialTypeError as RouteUnsupportedError
+from app.agents.fetch.models import FetchRunRequest
 from app.agents.fetch.runner import FetchAgentRunner, FetchRunProgress
+from app.api.skill_ops_models import (
+    OpsDebugRunRequest,
+    OpsExpectedHashRequest,
+    OpsSkillCatalog,
+    OpsSkillCreateRequest,
+    OpsSkillDetail,
+    OpsSkillItem,
+    OpsSkillSaveRequest,
+)
 from app.core.errors import (
     AppError,
     InternalError,
     ModelNotConfiguredError,
     RunNotFoundError,
+    SkillConfigurationInvalidError,
+    SkillEditConflictError,
+    SkillNotFoundError,
+    SkillOperationNotAllowedError,
     TestCaseNotFoundError,
 )
 from app.core.services import AppServices
 from app.runtime.events import PublicEventData, RunEvent, encode_sse
+from app.runtime.pydantic_runtime import PydanticFetchRuntime
+from app.runtime.skill_runtime import SkillRuntimeRegistry
+from app.runtime.skill_workspace import (
+    EditableSkill,
+    SkillWorkspace,
+    SkillWorkspaceConflictError,
+    SkillWorkspaceInvalidError,
+    SkillWorkspaceNotFoundError,
+    SkillWorkspaceOperationError,
+)
+from app.runtime.skills import SkillRegistry
+from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
 
 _LOGGER = logging.getLogger(__name__)
 _TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed"})
@@ -62,10 +86,11 @@ def create_api_router() -> APIRouter:
     async def health(  # pyright: ignore[reportUnusedFunction]
         services: ServicesDependency,
     ) -> HealthStatus:
+        skill_registry, _ = await _current_skill_snapshot(services)
         return HealthStatus(
             model_configured=services.model_runtime is not None,
             model=services.registry.startup_model,
-            skill_count=len(services.skill_registry.list_metadata()),
+            skill_count=len(skill_registry.list_metadata()),
             streaming=StreamingHealthStatus(
                 heartbeat_interval_ms=services.settings.sse_heartbeat_interval_ms,
                 stale_after_ms=services.settings.sse_stale_after_ms,
@@ -85,39 +110,19 @@ def create_api_router() -> APIRouter:
     async def fetch_skills(  # pyright: ignore[reportUnusedFunction]
         services: ServicesDependency,
     ) -> SkillCatalog:
-        material_types_by_skill: dict[str, list[MaterialType]] = {}
-        for material_type in sorted(
-            services.route_table.covered_types,
-            key=lambda item: item.value,
-        ):
-            try:
-                route = services.route_table.select(material_type)
-            except RouteUnsupportedError:
-                continue
-            material_types_by_skill.setdefault(route.skill_id, []).append(material_type)
-
-        items: list[SkillCatalogItem] = []
-        for metadata in services.skill_registry.list_metadata():
-            if metadata.id == services.route_table.intent_skill:
-                role = SkillRole.INTENT
-                material_types = sorted(
-                    services.route_table.covered_types,
-                    key=lambda item: item.value,
-                )
-            else:
-                role = SkillRole.BUSINESS
-                material_types = material_types_by_skill.get(metadata.id, [])
-            items.append(
+        skill_registry, _ = await _current_skill_snapshot(services)
+        return SkillCatalog(
+            items=[
                 SkillCatalogItem(
                     id=metadata.id,
                     description=metadata.description,
                     enabled=metadata.enabled,
                     content_hash=metadata.content_hash,
-                    role=role,
-                    material_types=list(material_types),
+                    role=SkillRole(metadata.role),
                 )
-            )
-        return SkillCatalog(items=items)
+                for metadata in skill_registry.list_metadata()
+            ]
+        )
 
     @router.get("/agents/fetch/test-cases", response_model=FetchTestCaseCatalog)
     async def fetch_test_cases(  # pyright: ignore[reportUnusedFunction]
@@ -143,6 +148,192 @@ def create_api_router() -> APIRouter:
         except KeyError:
             raise TestCaseNotFoundError() from None
 
+    @router.get("/ops/fetch-skills", response_model=OpsSkillCatalog)
+    async def ops_fetch_skills(  # pyright: ignore[reportUnusedFunction]
+        services: ServicesDependency,
+    ) -> OpsSkillCatalog:
+        workspace = _skill_workspace(services)
+        try:
+            snapshot = await workspace.get_snapshot()
+            skills = await workspace.list_skills()
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+        return OpsSkillCatalog(
+            intent_skill_id=snapshot.runtime_registry.intent_skill_id,
+            items=[_ops_skill_item(skill) for skill in skills],
+        )
+
+    @router.get("/ops/fetch-skills/{skill_id}", response_model=OpsSkillDetail)
+    async def ops_fetch_skill(  # pyright: ignore[reportUnusedFunction]
+        skill_id: str,
+        services: ServicesDependency,
+    ) -> OpsSkillDetail:
+        workspace = _skill_workspace(services)
+        try:
+            skill = await workspace.get_skill(skill_id)
+        except SkillWorkspaceNotFoundError:
+            raise SkillNotFoundError() from None
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+        return _ops_skill_detail(skill)
+
+    @router.post(
+        "/ops/fetch-skills",
+        response_model=OpsSkillDetail,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def ops_create_fetch_skill(  # pyright: ignore[reportUnusedFunction]
+        request: OpsSkillCreateRequest,
+        services: ServicesDependency,
+    ) -> OpsSkillDetail:
+        workspace = _skill_workspace(services)
+        try:
+            skill = await workspace.create_skill(
+                skill_id=request.skill_id,
+                description=request.description,
+                body=request.body,
+                enabled=request.enabled,
+            )
+        except SkillWorkspaceConflictError:
+            raise SkillEditConflictError() from None
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+        return _ops_skill_detail(skill)
+
+    @router.post(
+        "/ops/fetch-skills/{skill_id}/save",
+        response_model=OpsSkillDetail,
+    )
+    async def ops_save_fetch_skill(  # pyright: ignore[reportUnusedFunction]
+        skill_id: str,
+        request: OpsSkillSaveRequest,
+        services: ServicesDependency,
+    ) -> OpsSkillDetail:
+        workspace = _skill_workspace(services)
+        try:
+            skill = await workspace.save_skill(
+                skill_id=skill_id,
+                description=request.description,
+                body=request.body,
+                enabled=request.enabled,
+                expected_hash=request.expected_hash,
+            )
+        except SkillWorkspaceNotFoundError:
+            raise SkillNotFoundError() from None
+        except SkillWorkspaceConflictError:
+            raise SkillEditConflictError() from None
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+        return _ops_skill_detail(skill)
+
+    @router.post(
+        "/ops/fetch-skills/{skill_id}/delete",
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
+    async def ops_delete_fetch_skill(  # pyright: ignore[reportUnusedFunction]
+        skill_id: str,
+        request: OpsExpectedHashRequest,
+        services: ServicesDependency,
+    ) -> Response:
+        workspace = _skill_workspace(services)
+        try:
+            await workspace.delete_skill(skill_id, expected_hash=request.expected_hash)
+        except SkillWorkspaceNotFoundError:
+            raise SkillNotFoundError() from None
+        except SkillWorkspaceConflictError:
+            raise SkillEditConflictError() from None
+        except SkillWorkspaceOperationError:
+            raise SkillOperationNotAllowedError() from None
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.post(
+        "/ops/fetch-skills/{skill_id}/restore-builtin",
+        response_model=OpsSkillDetail,
+    )
+    async def ops_restore_fetch_skill(  # pyright: ignore[reportUnusedFunction]
+        skill_id: str,
+        request: OpsExpectedHashRequest,
+        services: ServicesDependency,
+    ) -> OpsSkillDetail:
+        workspace = _skill_workspace(services)
+        try:
+            skill = await workspace.restore_builtin(
+                skill_id,
+                expected_hash=request.expected_hash,
+            )
+        except SkillWorkspaceNotFoundError:
+            raise SkillNotFoundError() from None
+        except SkillWorkspaceConflictError:
+            raise SkillEditConflictError() from None
+        except SkillWorkspaceOperationError:
+            raise SkillOperationNotAllowedError() from None
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+        return _ops_skill_detail(skill)
+
+    @router.post("/ops/fetch-debug/runs", response_class=StreamingResponse)
+    async def ops_debug_fetch_run(  # pyright: ignore[reportUnusedFunction]
+        request: OpsDebugRunRequest,
+        services: ServicesDependency,
+    ) -> StreamingResponse:
+        if services.model_runtime is None:
+            raise ModelNotConfiguredError()
+        model_runtime = services.model_runtime
+        override = request.skill_override
+        try:
+            draft = await _skill_workspace(services).create_draft_snapshot(
+                skill_id=None if override is None else override.skill_id,
+                description=None if override is None else override.description,
+                body=None if override is None else override.body,
+                enabled=None if override is None else override.enabled,
+            )
+        except SkillWorkspaceInvalidError:
+            raise SkillConfigurationInvalidError() from None
+
+        async def debug_stream() -> AsyncGenerator[str]:
+            try:
+                snapshot = draft.snapshot
+                runtime = PydanticFetchRuntime(
+                    model=model_runtime.model,
+                    skill_registry=snapshot.skill_registry,
+                    runtime_registry=snapshot.runtime_registry,
+                    tool_retries=services.settings.fetch_tool_retries,
+                    snapshot_fingerprint=snapshot.fingerprint,
+                )
+                runner = FetchAgentRunner(
+                    runtime=runtime,
+                    runtime_registry=snapshot.runtime_registry,
+                    conversation_store=InMemoryConversationStore(),
+                    run_store=InMemoryRunStore(),
+                    trace_manager=services.trace_manager,
+                    model_name=services.registry.startup_model,
+                    thinking_resolver=model_runtime,
+                )
+                run_request = FetchRunRequest(
+                    message=request.message,
+                    thinking_level=request.thinking_level,
+                )
+                async for chunk in stream_fetch_run(
+                    runner,
+                    run_request,
+                    heartbeat_interval_ms=services.settings.sse_heartbeat_interval_ms,
+                ):
+                    yield chunk
+            finally:
+                draft.close()
+
+        return StreamingResponse(
+            debug_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+
     @router.get("/runs/{run_id}", response_model=PublicRunRecord)
     async def run_record(  # pyright: ignore[reportUnusedFunction]
         run_id: UUID,
@@ -161,10 +352,14 @@ def create_api_router() -> APIRouter:
     ) -> StreamingResponse:
         if (
             services.model_runtime is None
-            or services.pydantic_runtime is None
             or services.fetch_runner is None
         ):
             raise ModelNotConfiguredError()
+        if services.runtime_provider is not None:
+            try:
+                await services.runtime_provider.get_snapshot()
+            except SkillWorkspaceInvalidError:
+                raise SkillConfigurationInvalidError() from None
         return StreamingResponse(
             stream_fetch_run(
                 services.fetch_runner,
@@ -180,6 +375,45 @@ def create_api_router() -> APIRouter:
         )
 
     return router
+
+
+def _skill_workspace(services: AppServices) -> SkillWorkspace:
+    if services.skill_workspace is None:
+        raise SkillConfigurationInvalidError()
+    return services.skill_workspace
+
+
+async def _current_skill_snapshot(
+    services: AppServices,
+) -> tuple[SkillRegistry, SkillRuntimeRegistry]:
+    if services.skill_workspace is None:
+        return services.skill_registry, services.runtime_registry
+    try:
+        snapshot = await services.skill_workspace.get_snapshot()
+    except SkillWorkspaceInvalidError:
+        raise SkillConfigurationInvalidError() from None
+    return snapshot.skill_registry, snapshot.runtime_registry
+
+
+def _ops_skill_item(skill: EditableSkill) -> OpsSkillItem:
+    return OpsSkillItem(
+        id=skill.id,
+        description=skill.description,
+        content_hash=skill.content_hash,
+        builtin=skill.builtin,
+        role=SkillRole(skill.role),
+        enabled=skill.enabled,
+    )
+
+
+def _ops_skill_detail(
+    skill: EditableSkill,
+) -> OpsSkillDetail:
+    item = _ops_skill_item(skill)
+    return OpsSkillDetail(
+        **item.model_dump(),
+        body=skill.body,
+    )
 
 
 async def stream_fetch_run(

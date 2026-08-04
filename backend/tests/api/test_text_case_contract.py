@@ -55,8 +55,7 @@ def test_text_run_contract_reaches_model_preflight(
     response = client_without_model.post(
         "/api/agents/fetch/runs",
         json={
-            "message": "帮我分析一下",
-            "document_text": '{"type":"text","text":"测试材料"}',
+            "message": '帮我分析一下：{"type":"text","text":"测试材料"}',
             "thinking_level": "low",
         },
     )
@@ -65,20 +64,14 @@ def test_text_run_contract_reaches_model_preflight(
     assert response.json()["error"]["code"] == "model_not_configured"
 
 
-@pytest.mark.parametrize(
-    "document_fields",
-    [{}, {"document_text": None}, {"document_text": ""}, {"document_text": "   "}],
-)
-def test_missing_null_or_blank_document_text_reaches_model_preflight(
+def test_message_only_request_reaches_model_preflight(
     client_without_model: TestClient,
-    document_fields: dict[str, object],
 ) -> None:
     response = client_without_model.post(
         "/api/agents/fetch/runs",
         json={
             "message": "帮我分析一下",
             "thinking_level": "low",
-            **document_fields,
         },
     )
 
@@ -95,7 +88,6 @@ def test_blank_message_returns_generic_safe_422_before_model_preflight(
         "/api/agents/fetch/runs",
         json={
             "message": message,
-            "document_text": "有效材料",
             "thinking_level": "low",
         },
     )
@@ -111,19 +103,10 @@ def test_blank_message_returns_generic_safe_422_before_model_preflight(
     assert {"detail", "input", "body", "cause"}.isdisjoint(response.json())
 
 
-@pytest.mark.parametrize(
-    "document_fields",
-    [
-        {"document_text": 42},
-        {"document_text": True},
-        {"document_text": []},
-        {"document_text": {"secret": "DOCUMENT-TEXT-SECRET"}},
-    ],
-    ids=["number", "boolean", "array", "object"],
-)
-def test_non_string_document_text_uses_generic_safe_422(
+@pytest.mark.parametrize("legacy_value", [None, "", "   ", 42, True, [], {}])
+def test_legacy_document_text_uses_generic_safe_422(
     client_without_model: TestClient,
-    document_fields: dict[str, object],
+    legacy_value: object,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     response = client_without_model.post(
@@ -131,7 +114,7 @@ def test_non_string_document_text_uses_generic_safe_422(
         json={
             "message": "帮我分析一下",
             "thinking_level": "low",
-            **document_fields,
+            "document_text": legacy_value,
         },
     )
 
@@ -143,8 +126,8 @@ def test_non_string_document_text_uses_generic_safe_422(
             "stage": "run",
         }
     }
-    assert "DOCUMENT-TEXT-SECRET" not in response.text
-    assert "DOCUMENT-TEXT-SECRET" not in caplog.text
+    assert "document_text" not in response.text
+    assert "document_text" not in caplog.text
 
 
 def test_message_longer_than_old_limit_reaches_model_preflight(
@@ -154,7 +137,6 @@ def test_message_longer_than_old_limit_reaches_model_preflight(
         "/api/agents/fetch/runs",
         json={
             "message": "字" * 50_001,
-            "document_text": "有效材料",
             "thinking_level": "low",
         },
     )
@@ -172,7 +154,6 @@ def test_other_request_validation_uses_generic_safe_error(
         "/api/agents/fetch/runs",
         json={
             "message": "提取",
-            "document_text": "有效材料",
             "thinking_level": secret,
         },
     )

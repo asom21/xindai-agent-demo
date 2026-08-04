@@ -1,0 +1,504 @@
+.skill-ops-page {
+  min-height: 100vh;
+  padding: 24px;
+}
+
+.skill-ops-header {
+  display: flex;
+  width: min(100%, 1480px);
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  margin: 0 auto 20px;
+}
+
+.skill-ops-header a,
+.skill-ops-header__status,
+.skill-ops-sidebar__heading button,
+.skill-editor__header button,
+.routing-editor header button,
+.debug-workbench__controls button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.skill-ops-header a {
+  color: var(--color-primary);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.skill-ops-header p,
+.routing-editor header p,
+.debug-workbench header p,
+.skill-editor__header p {
+  margin: 16px 0 5px;
+  color: var(--color-primary);
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.skill-ops-header h1,
+.routing-editor h2,
+.debug-workbench h2,
+.skill-editor h2 {
+  margin: 0;
+  letter-spacing: -0.03em;
+}
+
+.skill-ops-header > div > span {
+  display: block;
+  margin-top: 8px;
+  color: var(--color-muted);
+}
+
+.skill-ops-header__status {
+  padding: 10px 13px;
+  border: 1px solid rgb(19 138 91 / 24%);
+  border-radius: 12px;
+  color: var(--color-success);
+  background: rgb(19 138 91 / 8%);
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.skill-ops-shell {
+  display: grid;
+  width: min(100%, 1480px);
+  min-height: calc(100vh - 154px);
+  grid-template-columns: 310px minmax(0, 1fr);
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: 22px;
+  background: rgb(255 255 255 / 94%);
+  box-shadow: var(--shadow-surface);
+}
+
+.skill-ops-sidebar {
+  padding: 18px;
+  border-right: 1px solid var(--color-border);
+  background: linear-gradient(180deg, #f8fbff, #f1f6fb);
+}
+
+.skill-ops-sidebar__heading,
+.skill-editor__header,
+.routing-editor > header,
+.debug-workbench > header,
+.debug-workbench__controls,
+.debug-output > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.skill-ops-sidebar__heading > div {
+  display: grid;
+  gap: 3px;
+}
+
+.skill-ops-sidebar__heading small,
+.skill-ops-sidebar nav button small {
+  color: var(--color-muted);
+}
+
+.skill-ops-sidebar__heading button,
+.skill-editor__header button,
+.routing-editor header button,
+.debug-workbench__controls button,
+.routing-editor__checks button {
+  padding: 8px 11px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  color: var(--color-text);
+  background: white;
+  cursor: pointer;
+}
+
+.skill-ops-sidebar nav {
+  display: grid;
+  gap: 7px;
+  margin-top: 18px;
+}
+
+.skill-ops-sidebar nav > button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.skill-ops-sidebar nav > button:hover,
+.skill-ops-sidebar nav > button.is-active {
+  border-color: rgb(21 94 239 / 18%);
+  background: white;
+  box-shadow: 0 8px 22px rgb(33 63 96 / 7%);
+}
+
+.skill-ops-sidebar nav > button > span:nth-child(2) {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.skill-ops-sidebar nav strong,
+.skill-ops-sidebar nav small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-ops-sidebar nav em {
+  padding: 3px 6px;
+  border-radius: 7px;
+  color: var(--color-primary);
+  background: rgb(21 94 239 / 9%);
+  font-size: 0.7rem;
+  font-style: normal;
+}
+
+.skill-ops-workspace {
+  min-width: 0;
+}
+
+.skill-ops-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 14px 18px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.skill-ops-tabs button {
+  padding: 11px 14px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  color: var(--color-muted);
+  background: transparent;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.skill-ops-tabs button[aria-selected="true"] {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.skill-ops-feedback {
+  margin: 12px 20px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: var(--color-success);
+  background: rgb(19 138 91 / 8%);
+}
+
+.skill-ops-feedback--error {
+  color: var(--color-danger);
+  background: rgb(196 61 75 / 8%);
+}
+
+.skill-editor,
+.routing-editor,
+.debug-workbench {
+  padding: 22px;
+}
+
+.skill-editor__header > div:last-child,
+.routing-editor > header > div:last-child {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.skill-editor__header p {
+  margin-top: 0;
+}
+
+.skill-editor__header span {
+  display: inline-block;
+  margin-top: 7px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  color: var(--color-warning);
+  background: rgb(183 107 0 / 10%);
+  font-size: 0.73rem;
+  font-weight: 700;
+}
+
+.skill-ops-primary {
+  border-color: var(--color-primary) !important;
+  color: white !important;
+  background: var(--color-primary) !important;
+}
+
+.skill-ops-danger {
+  color: var(--color-danger) !important;
+}
+
+.skill-editor button:disabled,
+.routing-editor button:disabled,
+.debug-workbench button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.skill-editor__meta {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.45fr) minmax(260px, 1fr);
+  gap: 14px;
+  margin-top: 20px;
+}
+
+.skill-editor label,
+.routing-editor label,
+.debug-workbench label {
+  display: grid;
+  gap: 7px;
+}
+
+.skill-editor label > span,
+.routing-editor label > span,
+.debug-workbench label > span,
+.skill-editor__preview-label {
+  color: var(--color-muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.skill-editor input,
+.skill-editor textarea,
+.routing-editor input,
+.routing-editor textarea,
+.routing-editor select,
+.debug-workbench textarea {
+  width: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: 11px;
+  color: var(--color-text);
+  background: white;
+}
+
+.skill-editor input,
+.routing-editor input,
+.routing-editor select {
+  min-height: 42px;
+  padding: 9px 11px;
+}
+
+.skill-editor__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.skill-editor__body textarea {
+  min-height: 520px;
+  padding: 14px;
+  resize: vertical;
+  font: 0.83rem/1.65 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.skill-editor__preview {
+  height: 520px;
+  margin-top: 7px;
+  padding: 18px;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: 11px;
+  background: #fbfdff;
+  line-height: 1.7;
+}
+
+.routing-editor__list {
+  display: grid;
+  gap: 14px;
+  margin-top: 20px;
+}
+
+.routing-editor fieldset {
+  padding: 15px;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: #fbfdff;
+}
+
+.routing-editor legend {
+  padding: 0 7px;
+  font-weight: 800;
+}
+
+.routing-editor__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.routing-editor__wide {
+  grid-column: 1 / -1;
+}
+
+.routing-editor textarea {
+  min-height: 74px;
+  padding: 10px;
+  resize: vertical;
+}
+
+.routing-editor__checks {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.routing-editor__checks label {
+  display: inline-flex;
+  grid-auto-flow: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.routing-editor__checks input {
+  width: auto;
+  min-height: 0;
+}
+
+.routing-editor__checks button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.debug-workbench > header p {
+  margin-top: 0;
+}
+
+.debug-workbench > header > span {
+  color: var(--color-muted);
+  font-size: 0.82rem;
+}
+
+.debug-workbench__input {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 15px;
+  background: #fbfdff;
+}
+
+.debug-workbench textarea {
+  min-height: 150px;
+  padding: 12px;
+  resize: vertical;
+}
+
+.debug-workbench__controls {
+  margin-top: 12px;
+}
+
+.debug-workbench__controls > div {
+  display: flex;
+  gap: 5px;
+  padding: 4px;
+  border-radius: 11px;
+  background: #eaf0f7;
+}
+
+.debug-workbench__controls > div button[aria-pressed="true"] {
+  color: var(--color-primary);
+  background: white;
+  box-shadow: 0 3px 10px rgb(33 63 96 / 10%);
+}
+
+.debug-workbench__result {
+  display: grid;
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.debug-workbench__empty {
+  display: grid;
+  min-height: 220px;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  border: 1px dashed var(--color-border);
+  border-radius: 15px;
+  color: var(--color-muted);
+  text-align: center;
+}
+
+.debug-output {
+  padding: 15px;
+  border: 1px solid var(--color-border);
+  border-radius: 15px;
+}
+
+.debug-output > header {
+  margin-bottom: 10px;
+}
+
+.debug-output > header span {
+  color: var(--color-muted);
+  font-size: 0.78rem;
+}
+
+.skill-ops-loading {
+  display: flex;
+  min-height: 320px;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--color-muted);
+}
+
+.skill-ops-spin {
+  animation: skill-ops-spin 0.9s linear infinite;
+}
+
+@keyframes skill-ops-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (max-width: 980px) {
+  .skill-ops-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .skill-ops-sidebar {
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .skill-ops-sidebar nav {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .skill-ops-page { padding: 14px; }
+  .skill-ops-header { align-items: flex-start; flex-direction: column; }
+  .skill-ops-sidebar nav,
+  .skill-editor__meta,
+  .skill-editor__body,
+  .routing-editor__grid { grid-template-columns: 1fr; }
+  .routing-editor__wide { grid-column: auto; }
+  .skill-ops-tabs { overflow-x: auto; }
+  .skill-ops-tabs button { white-space: nowrap; }
+  .skill-editor__header,
+  .routing-editor > header,
+  .debug-workbench > header,
+  .debug-workbench__controls { align-items: flex-start; flex-direction: column; }
+}

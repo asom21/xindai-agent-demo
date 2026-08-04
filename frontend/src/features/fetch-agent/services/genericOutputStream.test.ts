@@ -10,7 +10,7 @@ const outputEvent = (overrides: Partial<RunEvent>): RunEvent => ({
   event_id: crypto.randomUUID(),
   run_id: "00000000-0000-4000-8000-000000000001",
   timestamp: "2026-08-02T12:00:00Z",
-  event_type: "output.snapshot",
+  event_type: "output.delta",
   stage: "extraction",
   status: "running",
   message: "正在生成结果",
@@ -19,14 +19,14 @@ const outputEvent = (overrides: Partial<RunEvent>): RunEvent => ({
 } as RunEvent);
 
 describe("generic output stream", () => {
-  it("replaces the JSON preview with each cumulative snapshot", () => {
+  it("appends a JSON string without parsing partial content", () => {
     const first = consumeRunEvent(
       initialRunState(),
       outputEvent({
         data: {
-          result_format: "json",
+          result_format: "text",
           partial: true,
-          result: { status: "success" },
+          delta: '{"status":',
         },
       }),
     );
@@ -35,15 +35,15 @@ describe("generic output stream", () => {
       outputEvent({
         event_id: crypto.randomUUID(),
         data: {
-          result_format: "json",
+          result_format: "text",
           partial: true,
-          result: { status: "success", data: { value: 1 } },
+          delta: '"success"}',
         },
       }),
     );
 
-    expect(second.resultFormat).toBe("json");
-    expect(second.result).toEqual({ status: "success", data: { value: 1 } });
+    expect(second.resultFormat).toBe("text");
+    expect(second.result).toBe('{"status":"success"}');
     expect(second.resultPartial).toBe(true);
   });
 
@@ -53,7 +53,7 @@ describe("generic output stream", () => {
       outputEvent({
         event_type: "output.delta",
         data: {
-          result_format: "markdown",
+          result_format: "text",
           partial: true,
           delta: "第一段",
         },
@@ -65,7 +65,7 @@ describe("generic output stream", () => {
         event_id: crypto.randomUUID(),
         event_type: "output.delta",
         data: {
-          result_format: "markdown",
+          result_format: "text",
           partial: true,
           delta: "第二段",
         },

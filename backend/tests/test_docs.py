@@ -7,7 +7,6 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app.agents.contracts import SkillCatalog
-from app.agents.fetch.router import FetchRouteTable
 from app.agents.registry import AgentRegistry
 from app.api.routes import create_api_router
 from app.core.config import Settings
@@ -15,6 +14,7 @@ from app.core.services import AppServices
 from app.main import create_app
 from app.observability.tracing import TraceManager
 from app.runtime.events import PUBLIC_EVENT_TYPES
+from app.runtime.skill_runtime import SkillRuntimeRegistry
 from app.runtime.skills import SkillRegistry
 from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
@@ -152,7 +152,10 @@ def _actual_skill_catalog() -> SkillCatalog:
         test_case_registry=TestCaseRegistry(
             PROJECT_ROOT / "examples" / "fetch-agent" / "test-cases"
         ),
-        route_table=FetchRouteTable.load(BACKEND_ROOT / "config" / "fetch-routes.yml"),
+        runtime_registry=SkillRuntimeRegistry(
+            BACKEND_ROOT / "skills" / "fetch",
+            skill_registry,
+        ),
         conversation_store=InMemoryConversationStore(),
         run_store=InMemoryRunStore(),
         trace_manager=TraceManager(None, None, enabled=False),
@@ -368,6 +371,13 @@ def test_api_document_lists_current_routes_and_public_events() -> None:
         ("GET", "/api/agents/fetch/skills"),
         ("GET", "/api/agents/fetch/test-cases"),
         ("GET", "/api/agents/fetch/test-cases/{case_id}"),
+        ("GET", "/api/ops/fetch-skills"),
+        ("GET", "/api/ops/fetch-skills/{skill_id}"),
+        ("POST", "/api/ops/fetch-skills"),
+        ("POST", "/api/ops/fetch-skills/{skill_id}/save"),
+        ("POST", "/api/ops/fetch-skills/{skill_id}/delete"),
+        ("POST", "/api/ops/fetch-skills/{skill_id}/restore-builtin"),
+        ("POST", "/api/ops/fetch-debug/runs"),
         ("POST", "/api/agents/fetch/runs"),
         ("GET", "/api/runs/{run_id}"),
     }
@@ -383,12 +393,14 @@ def test_api_document_lists_current_routes_and_public_events() -> None:
         "data:",
         "thinking_level",
         "conversation_id",
-        "document_text",
+        "decision.completed",
+        "完整 Run1 分类 JSON",
         "model_not_configured",
+        "skill_config_invalid",
         "run_not_found",
         "断线",
         "result_format",
-        "direct_answer",
+        "裸 JSON",
         "Usage",
         "Run",
         "模型请求数",
@@ -409,7 +421,8 @@ def test_api_document_distinguishes_stage_and_whole_run_model_request_counts() -
         "全运行总数",
         "run.completed.data.run_count",
         "实际 Run 数",
-        "1 次或 2 次",
+        "成功请求当前为 2 次",
+        "Run1 失败时可能为 1 次",
         "RunUsage.requests",
     ):
         assert token in event_section
@@ -430,19 +443,28 @@ def test_api_document_distinguishes_stream_identity_from_queryable_trace_identit
         assert token in event_section
 
 
-def test_skill_document_keeps_yaml_as_the_only_business_route_source() -> None:
+def test_skill_document_describes_frontmatter_and_description_as_selection_sources() -> None:
     content = _read_utf8(PROJECT_ROOT / "docs" / "skills.md")
-    route_section = _markdown_section(content, "## 材料类型路由")
+    selection_section = _markdown_section(content, "## Run2 动态选择")
 
     for token in (
-        "source of truth",
-        "不在 Python 中复制",
-        "SkillRegistry",
-        "output_mode",
-        "无模型 Key",
+        "Agent[None, str]",
+        "当前启用的业务 Skill",
+        "ID 和 description",
+        "load_capability",
+        "没有匹配 Skill",
+        "加载多个业务 Skill",
+        "原始字符串",
     ):
-        assert token in route_section
-    assert "validator registry" not in route_section
+        assert token in selection_section
+    for removed_contract in (
+        "selected_skill_id",
+        "output_mode",
+        "output.snapshot",
+    ):
+        assert removed_contract not in content
+    assert "runtime.yml" in content
+    assert "一次性迁移" in content
 
 
 def test_post_sse_example_omits_none_fields_and_explains_trace_nulls() -> None:
@@ -470,7 +492,6 @@ def test_api_skill_catalog_example_matches_the_actual_read_only_endpoint() -> No
         assert documented_item.description == actual_item.description
         assert documented_item.enabled == actual_item.enabled
         assert documented_item.role == actual_item.role
-        assert documented_item.material_types == actual_item.material_types
         assert documented_item.content_hash == "0" * 64
 
 
@@ -492,16 +513,24 @@ def test_readme_contains_runnable_commands_and_public_entry_points() -> None:
         assert command in content
     assert "uv run pyright app" not in content
 
-    for entry_point in ("/", "/agents/fetch", "/runs/:runId", "/api/health"):
+    for entry_point in (
+        "/",
+        "/agents/fetch",
+        "/ops/skills",
+        "/runs/:runId",
+        "/api/health",
+    ):
         assert entry_point in content
 
     for boundary in (
         "三个独立",
         "coming soon",
-        "1 或 2 次 `agent.run()`",
+        "成功请求固定执行 2 次 `agent.run()`",
         "Skill/Tool 解耦",
         "PydanticAI 2.21.0",
         "PydanticAI Harness 0.14.0",
+        "请求级热更新",
+        "Run1 JSON",
         "内存",
         "原始思维链",
     ):
@@ -533,9 +562,20 @@ def test_model_document_matches_runtime_configuration_and_protocol_boundary() ->
         "$env:DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
         "DEEPSEEK_MODEL",
-        "FETCH_AGENT_RETRIES",
+        "FETCH_TOOL_RETRIES",
+        "DEEPSEEK_HTTP_MAX_RETRIES",
+        "Agent[None, str]",
+        "标准 JSON 解析",
+        "Tool Output",
     ):
         assert token in content
+
+    for removed_contract in (
+        "FETCH_INTENT_OUTPUT_RETRIES",
+        "PromptedOutput",
+        'response_format={"type":"json_object"}',
+    ):
+        assert removed_contract not in content
 
     for removed_limit in (
         "RUN_REQUEST_LIMIT",
@@ -565,6 +605,7 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         "cash-flow-statement-extraction",
         "income-statement-extraction",
         "account-statement-extraction",
+        "id-card-extraction",
         "other-material-handling",
     }
     for skill_id in skill_ids:
@@ -581,14 +622,36 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         "immediate-child",
         "include",
         "bundled scripts",
-        "重启",
-        "只读",
+        "backend/agent-skills/fetch",
+        "请求级热更新",
+        "SkillWorkspace",
+        "原子",
+        "HTTP 409",
+        "在线调试",
         "content_hash",
-        "unsupported",
-        "disabled",
+        "暂不支持",
+        "停用",
         "ambiguous",
+        "metadata:",
+        "role: business",
+        "enabled: true",
+        "load_capability",
+        "Agent[None, str]",
+        "output.delta",
+        '"document_type"',
+        '"tag"',
+        "裸 JSON",
+        "不重试",
     ):
         assert token in content
+
+    for removed_contract in (
+        "direct_answer.completed",
+        "RespondDecision",
+        "reason_summary",
+        '"tags"',
+    ):
+        assert removed_contract not in content
 
     assert "静态 Skill→Tool 绑定表" in content
     for material_type in (
@@ -598,6 +661,7 @@ def test_skill_document_tracks_current_catalog_and_loading_rules() -> None:
         "Bank_Statement",
         "Alipay_Statement",
         "WeChatPay_Statement",
+        "ID_Card",
         "other",
     ):
         assert material_type in content

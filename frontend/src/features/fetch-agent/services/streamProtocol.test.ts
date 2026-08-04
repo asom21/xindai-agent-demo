@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import type {
-  DirectAnswerResult,
   FetchResult,
   ResultFormat,
   RunEvent,
@@ -49,14 +48,7 @@ const runEvent = (
   ...overrides,
 });
 
-const directAnswer = (): DirectAnswerResult => ({
-  result_type: "direct_answer",
-  reason: "chat",
-  answer: "你好，我可以识别材料并执行取数。",
-  detected_document_type: null,
-});
-
-const genericJsonResult = (): Record<string, unknown> => ({
+const genericJsonResult = (): string => JSON.stringify({
   status: "success",
   data: {
     arbitrary_field: "future-skill",
@@ -92,6 +84,24 @@ const normalize = (event: RunEvent): RunEvent | null =>
     type: event.event_type,
     data: event,
   });
+
+it("accepts other as a routed completed intent event", () => {
+  const event = runEvent("decision.completed", {
+    stage: "intent",
+    status: "completed",
+    data: {
+      decision: {
+        decision: "route",
+        intent: {
+          document_type: "other",
+          tag: "",
+        },
+      },
+    },
+  });
+
+  expect(normalize(event)).toEqual(event);
+});
 
 describe("parseSseFrames", () => {
   it("parses partial chunks, CRLF, multiline data, and preserves trailing input", () => {
@@ -140,21 +150,18 @@ describe("normalizeRunEventEnvelope", () => {
         },
       }),
       runEvent("stage.started", { stage: "intent" }),
-      runEvent("intent.completed", {
+      runEvent("decision.completed", {
         stage: "intent",
         status: "completed",
         data: {
-          intent: {
-            document_type: "Balance_Sheet",
-            tags: [],
-            confidence: 0.98,
-            reason_summary: "识别为资产负债表",
+          decision: {
+            decision: "route",
+            intent: {
+              document_type: "Balance_Sheet",
+              tag: "",
+            },
           },
         },
-      }),
-      runEvent("direct_answer.completed", {
-        stage: "router",
-        status: "completed",
       }),
       runEvent("skill.selected", {
         stage: "router",
@@ -176,23 +183,15 @@ describe("normalizeRunEventEnvelope", () => {
         stage: "extraction",
         status: "completed",
       }),
-      runEvent("output.snapshot", {
-        stage: "extraction",
-        data: {
-          result_format: "json",
-          partial: true,
-          result: { status: "success" },
-        },
-      }),
       runEvent("output.delta", {
         stage: "extraction",
         data: {
-          result_format: "markdown",
+          result_format: "text",
           partial: true,
           delta: "## 结果",
         },
       }),
-      completedEvent(genericJsonResult(), "json"),
+      completedEvent(genericJsonResult(), "text"),
       runEvent("run.failed", {
         stage: "run",
         status: "failed",
@@ -213,13 +212,26 @@ describe("normalizeRunEventEnvelope", () => {
   });
 
   it.each([
-    ["json", genericJsonResult(), "json"],
-    ["markdown", "## 流水提取结果", "markdown"],
+    ["json string", genericJsonResult(), "text"],
+    ["markdown string", "## 流水提取结果", "text"],
     ["text", "其他材料处理结果", "text"],
-    ["direct answer", directAnswer(), "text"],
   ] as const)("accepts a completed %s result", (_name, result, format) => {
     const event = completedEvent(result, format);
     expect(normalize(event)).toEqual(event);
+  });
+
+  it("rejects a legacy direct-answer object as the terminal result", () => {
+    const event = completedEvent({
+      result_type: "direct_answer",
+      reason: "chat",
+      answer: "旧合同结果",
+    } as unknown as FetchResult, "text");
+
+    expect(() => normalize(event)).toThrowError(
+      expect.objectContaining<Partial<StreamProtocolError>>({
+        code: "invalid_run_event",
+      }),
+    );
   });
 
   it("accepts arbitrary JSON fields without financial business validation", () => {
@@ -229,30 +241,27 @@ describe("normalizeRunEventEnvelope", () => {
       confidence: "not-a-number",
       payload: [{ unknown: { deeply: "nested" } }],
     };
-    const event = completedEvent(result, "json");
+    const event = completedEvent(JSON.stringify(result), "text");
     expect(normalize(event)).toEqual(event);
   });
 
   it.each([
     [
-      "snapshot with text format",
-      runEvent("output.snapshot", {
+      "removed snapshot event",
+      runEvent("output.snapshot" as RunEvent["event_type"], {
         stage: "extraction",
-        data: { result_format: "text", partial: true, result: {} },
-      }),
-    ],
-    [
-      "snapshot with string result",
-      runEvent("output.snapshot", {
-        stage: "extraction",
-        data: { result_format: "json", partial: true, result: "{}" },
+        data: { result_format: "text", partial: true, result: "{}" },
       }),
     ],
     [
       "delta with json format",
       runEvent("output.delta", {
         stage: "extraction",
-        data: { result_format: "json", partial: true, delta: "{}" },
+        data: {
+          result_format: "json" as unknown as ResultFormat,
+          partial: true,
+          delta: "{}",
+        },
       }),
     ],
     [
@@ -262,8 +271,14 @@ describe("normalizeRunEventEnvelope", () => {
         data: { result_format: "text", partial: true, delta: "" },
       }),
     ],
-    ["completed text declared as json", completedEvent("plain text", "json")],
-    ["completed json declared as text", completedEvent({ ok: true }, "text")],
+    [
+      "completed text declared as json",
+      completedEvent("plain text", "json" as unknown as ResultFormat),
+    ],
+    [
+      "completed object declared as text",
+      completedEvent({ ok: true } as unknown as FetchResult, "text"),
+    ],
   ])("rejects an invalid generic output contract: %s", (_name, event) => {
     expect(() => normalize(event as RunEvent)).toThrowError(
       expect.objectContaining<Partial<StreamProtocolError>>({
@@ -324,55 +339,76 @@ describe("normalizeRunEventEnvelope", () => {
 });
 
 describe("consumeRunEvent", () => {
-  it("replaces cumulative JSON snapshots and excludes them from the process timeline", () => {
-    const first = runEvent("output.snapshot", {
+  it("stores the complete Run1 decision and derives the route intent", () => {
+    const decision = {
+      decision: "route" as const,
+      intent: {
+        document_type: "Custom_Document",
+        tag: "在线新增标签",
+      },
+    };
+    const state = consumeRunEvent(
+      initialRunState(),
+      runEvent("decision.completed", {
+        stage: "intent",
+        status: "completed",
+        data: { decision },
+      }),
+    );
+
+    expect(state.decision).toEqual(decision);
+    expect(state.intent).toEqual(decision.intent);
+  });
+
+  it("appends JSON string deltas and excludes them from the process timeline", () => {
+    const first = runEvent("output.delta", {
       stage: "extraction",
-      data: { result_format: "json", partial: true, result: { status: "running" } },
+      data: { result_format: "text", partial: true, delta: '{"status":' },
     });
-    const second = runEvent("output.snapshot", {
+    const second = runEvent("output.delta", {
       stage: "extraction",
       data: {
-        result_format: "json",
+        result_format: "text",
         partial: true,
-        result: { status: "success", data: { value: 1 } },
+        delta: '"success"}',
       },
     });
 
     const state = [first, second].reduce(consumeRunEvent, initialRunState());
-    expect(state.result).toEqual(second.data?.result);
-    expect(state.resultFormat).toBe("json");
+    expect(state.result).toBe('{"status":"success"}');
+    expect(state.resultFormat).toBe("text");
     expect(state.resultPartial).toBe(true);
     expect(state.process).toEqual([]);
   });
 
-  it("appends text and markdown deltas in order", () => {
+  it("appends text deltas in order", () => {
     const events = [
       runEvent("output.delta", {
         stage: "extraction",
-        data: { result_format: "markdown", partial: true, delta: "## 结果\n" },
+        data: { result_format: "text", partial: true, delta: "## 结果\n" },
       }),
       runEvent("output.delta", {
         stage: "extraction",
-        data: { result_format: "markdown", partial: true, delta: "中文内容" },
+        data: { result_format: "text", partial: true, delta: "中文内容" },
       }),
     ];
     const state = events.reduce(consumeRunEvent, initialRunState());
     expect(state.result).toBe("## 结果\n中文内容");
-    expect(state.resultFormat).toBe("markdown");
+    expect(state.resultFormat).toBe("text");
     expect(state.resultPartial).toBe(true);
   });
 
   it("uses run.completed as the authoritative result and metric snapshot", () => {
     const progressed = consumeRunEvent(
       initialRunState(),
-      runEvent("output.snapshot", {
+      runEvent("output.delta", {
         stage: "extraction",
-        data: { result_format: "json", partial: true, result: { incomplete: true } },
+        data: { result_format: "text", partial: true, delta: '{"incomplete":true' },
       }),
     );
     progressed.metrics.usage = { ...emptyUsage(), requests: 9, total_tokens: 999 };
 
-    const terminal = completedEvent(genericJsonResult(), "json");
+    const terminal = completedEvent(genericJsonResult(), "text");
     const state = consumeRunEvent(progressed, terminal);
 
     expect(state.status).toBe("success");

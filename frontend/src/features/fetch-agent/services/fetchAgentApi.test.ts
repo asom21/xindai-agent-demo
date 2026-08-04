@@ -10,6 +10,7 @@ import {
 } from "./fetchAgentApi";
 import type {
   PublicEventData,
+  ResultFormat,
   RunEvent,
   RunRecordResponse,
   UsageSnapshot,
@@ -35,7 +36,6 @@ const skillCatalog = {
     enabled: true,
     content_hash: `${index + 1}`.repeat(64),
     role: index === 0 ? "intent" : "business",
-    material_types: index === 0 ? ["Balance_Sheet", "other"] : [],
   })),
 };
 
@@ -45,7 +45,6 @@ const futureSkill = {
   enabled: true,
   content_hash: "7".repeat(64),
   role: "business",
-  material_types: ["other"],
 };
 
 const runUsage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
@@ -74,9 +73,14 @@ const runTrace = (): RunRecordResponse => ({
   model_name: "deepseek-v4-flash",
   intent: {
     document_type: "Balance_Sheet",
-    tags: [],
-    confidence: 0.98,
-    reason_summary: "识别为资产负债表",
+    tag: "",
+  },
+  decision: {
+    decision: "route",
+    intent: {
+      document_type: "Balance_Sheet",
+      tag: "",
+    },
   },
   selected_skill_id: "balance-sheet-extraction",
   intent_stage: {
@@ -109,18 +113,6 @@ const runTrace = (): RunRecordResponse => ({
         requested_thinking: "low",
         effective_thinking: "provider_default",
       },
-    },
-    {
-      event_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-      run_id: RUN_ID,
-      timestamp: "2026-08-01T08:00:01Z",
-      event_type: "capability.loaded",
-      stage: "intent",
-      status: "completed",
-      message: "已加载意图能力",
-      usage_delta: null,
-      error: null,
-      data: { capability_id: "document-type-routing" },
     },
     {
       event_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
@@ -236,6 +228,7 @@ const serializedEventData = (
   requested_thinking: null,
   effective_thinking: null,
   intent: null,
+  decision: null,
   skill_id: null,
   capability_id: null,
   model_request_count: null,
@@ -342,6 +335,7 @@ describe("fetch Agent read-only API helpers", () => {
     ["five items", skillCatalog.items.slice(0, 5)],
     ["six items", skillCatalog.items],
     ["seven items", [...skillCatalog.items, futureSkill]],
+    ["disabled item", skillCatalog.items.map((item, index) => index === 1 ? { ...item, enabled: false } : item)],
   ])("accepts a valid dynamic Skill catalog with %s", async (_name, items) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({ items })));
 
@@ -352,10 +346,15 @@ describe("fetch Agent read-only API helpers", () => {
     ["extra catalog field", { ...skillCatalog, content: "secret" }],
     ["duplicate id", { items: skillCatalog.items.map((item, index) => index === 5 ? { ...item, id: skillCatalog.items[0].id } : item) }],
     ["unsafe id", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, id: "../secret" } : item) }],
-    ["disabled", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, enabled: false } : item) }],
+    ["missing enabled", { items: skillCatalog.items.map((item, index) => {
+      if (index !== 1) return item;
+      const { enabled: _enabled, ...withoutEnabled } = item;
+      void _enabled;
+      return withoutEnabled;
+    }) }],
     ["bad hash", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, content_hash: "secret-hash" } : item) }],
     ["unknown role", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, role: "admin" } : item) }],
-    ["duplicate material", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, material_types: ["Balance_Sheet", "Balance_Sheet"] } : item) }],
+    ["legacy material types", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, material_types: ["Balance_Sheet"] } : item) }],
     ["unknown item field", { items: skillCatalog.items.map((item, index) => index === 1 ? { ...item, content: "secret-skill-body" } : item) }],
   ])("rejects invalid Skill catalog: %s", async (_name, payload) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(payload)));
@@ -575,7 +574,10 @@ describe("fetch Agent read-only API helpers", () => {
     }],
     ["run.completed result format mismatch", () => ({
       ...completedRecordEvent(),
-      data: { ...completedRecordEvent().data, result_format: "json" },
+      data: {
+        ...completedRecordEvent().data,
+        result_format: "json" as unknown as ResultFormat,
+      },
     })],
     ["run.completed wrong stage", () => ({ ...completedRecordEvent(), stage: "extraction" as const })],
     ["run.completed wrong status", () => ({ ...completedRecordEvent(), status: "failed" as const })],

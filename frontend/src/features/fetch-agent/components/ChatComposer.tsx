@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { Send, Square } from "lucide-react";
+import { BrainCircuit, Send, Square } from "lucide-react";
 
 import { countCodePoints } from "../utils/text";
 
@@ -10,6 +10,8 @@ interface ChatComposerProps {
   onCancel: () => void;
   canSend: boolean;
   running: boolean;
+  thinkingLevel: "low" | "high";
+  onThinkingChange: (level: "low" | "high") => void;
 }
 
 export const ChatComposer = ({
@@ -19,6 +21,8 @@ export const ChatComposer = ({
   onCancel,
   canSend,
   running,
+  thinkingLevel,
+  onThinkingChange,
 }: ChatComposerProps) => {
   const charCount = countCodePoints(value);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -37,32 +41,52 @@ export const ChatComposer = ({
 
   return (
     <div className="fetch-agent-composer" aria-label="消息输入容器">
-      <div className="fetch-agent-composer__input">
-        <textarea
-          aria-label="消息输入"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder="描述需要从当前材料中提取的信息"
+      <textarea
+        aria-label="消息输入"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={onKeyDown}
+        placeholder="提交材料或描述需要提取的信息"
+        disabled={running}
+        rows={3}
+      />
+      <div className="fetch-agent-composer__footer">
+        <button
+          type="button"
+          className="fetch-agent-composer__thinking"
+          aria-pressed={thinkingLevel === "high"}
           disabled={running}
-          rows={3}
-        />
-        <div className="fetch-agent-composer__count">
-          <span />
+          onClick={() => onThinkingChange(thinkingLevel === "high" ? "low" : "high")}
+        >
+          <BrainCircuit size={16} aria-hidden="true" />
+          深度思考
+        </button>
+        <div className="fetch-agent-composer__actions">
           <small>{charCount} 个字符</small>
+          {running ? (
+            <button
+              type="button"
+              className="fetch-agent-composer__command fetch-agent-composer__stop"
+              aria-label="停止"
+              title="停止"
+              onClick={onCancel}
+            >
+              <Square size={15} fill="currentColor" aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="fetch-agent-composer__command"
+              aria-label="发送"
+              title="发送"
+              onClick={onSend}
+              disabled={!canSend}
+            >
+              <Send size={17} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
-      {running ? (
-        <button type="button" className="fetch-agent-composer__stop" onClick={onCancel}>
-          <Square size={16} fill="currentColor" aria-hidden="true" />
-          停止
-        </button>
-      ) : (
-        <button type="button" onClick={onSend} disabled={!canSend}>
-          <Send size={18} aria-hidden="true" />
-          发送
-        </button>
-      )}
     </div>
   );
 };

@@ -1,0 +1,119 @@
+intent_skill_id: document-type-routing
+material_types:
+  - type_id: Valueadded_invoice
+    display_name: 增值税发票
+    description: 标题为增值税专用发票或增值税普通发票，并包含购买方、销售方、金额、税额和价税合计等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: null
+    output_mode: null
+  - type_id: Common_invoice
+    display_name: 普通发票
+    description: 通用机打发票或行业发票，包含付款方、收款方、项目名称和金额等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: null
+    output_mode: null
+  - type_id: Quota_invoice
+    display_name: 定额发票
+    description: 固定面额的小型票据，包含壹圆、伍圆或拾圆等固定金额标识
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: null
+    output_mode: null
+  - type_id: Taxi_invoice
+    display_name: 出租车发票
+    description: 包含出租汽车专用发票、车号、日期、时间、里程和金额等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: null
+    output_mode: null
+  - type_id: Train_ticket
+    display_name: 火车票
+    description: 包含中国铁路、出发站、到达站、车次、座位号和票价等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: null
+    output_mode: null
+  - type_id: ID_Card
+    display_name: 居民身份证
+    description: 主体包含姓名、性别、民族、出生、住址、公民身份号码、签发机关和有效期等证件要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: id-card-extraction
+    output_mode: json
+  - type_id: Business_License
+    display_name: 营业执照
+    description: 主体包含统一社会信用代码、名称、类型、住所、法定代表人、注册资本、成立日期和经营范围等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: null
+    output_mode: null
+  - type_id: Balance_Sheet
+    display_name: 资产负债表
+    description: 主体以资产、负债和所有者权益科目为核心
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: balance-sheet-extraction
+    output_mode: json
+  - type_id: Cash_Flow_Statement
+    display_name: 现金流量表
+    description: 主体以经营、投资和筹资活动现金流为核心
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: cash-flow-statement-extraction
+    output_mode: json
+  - type_id: Income_Statement
+    display_name: 利润表
+    description: 主体以营业收入、营业成本、利润总额和净利润等科目为核心
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: income-statement-extraction
+    output_mode: json
+  - type_id: Bank_Statement
+    display_name: 银行流水
+    description: 主体包含账户、开户行、交易日期、金额、收支、余额和交易对手等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: account-statement-extraction
+    output_mode: markdown
+  - type_id: Alipay_Statement
+    display_name: 支付宝流水
+    description: 主体包含支付宝账号、账单周期、交易时间、交易名称、金额、订单号和支付方式等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: account-statement-extraction
+    output_mode: markdown
+  - type_id: WeChatPay_Statement
+    display_name: 微信流水
+    description: 主体包含微信账号、账单周期、交易时间、交易商品、金额、交易单号和支付方式等要素
+    enabled: true
+    fallback: false
+    allowed_tags: []
+    skill_id: account-statement-extraction
+    output_mode: markdown
+  - type_id: other
+    display_name: 其他或综合材料
+    description: 无法归入单一标准票据、证照、财务报表或流水的综合材料
+    enabled: true
+    fallback: true
+    allowed_tags:
+      - 主体与股权信息
+      - 治理与人员信息
+      - 经营与产品信息
+      - 合作与资信信息
+      - 财务信息
+    skill_id: other-material-handling
+    output_mode: text

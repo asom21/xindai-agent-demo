@@ -1,5 +1,6 @@
 import type {
   EffectiveThinking,
+  FetchDecision,
   FetchResult,
   IntentResult,
   PublicError,
@@ -34,8 +35,7 @@ export class StreamProtocolError extends Error {
 
 const PROCESS_EVENT_TYPES = new Set<RunEventType>([
   "stage.started",
-  "intent.completed",
-  "direct_answer.completed",
+  "decision.completed",
   "skill.selected",
   "capability.loaded",
   "model.request.completed",
@@ -45,13 +45,11 @@ const PROCESS_EVENT_TYPES = new Set<RunEventType>([
 const PUBLIC_EVENT_TYPES = new Set<RunEventType>([
   "run.started",
   "stage.started",
-  "intent.completed",
-  "direct_answer.completed",
+  "decision.completed",
   "skill.selected",
   "capability.loaded",
   "model.request.completed",
   "stage.completed",
-  "output.snapshot",
   "output.delta",
   "run.completed",
   "run.failed",
@@ -171,6 +169,7 @@ export interface FetchRunState {
   requestedThinking?: ThinkingLevel;
   effectiveThinking?: EffectiveThinking;
   intent?: IntentResult;
+  decision?: FetchDecision;
   selectedSkillId?: string;
   capabilities: string[];
   resultFormat?: ResultFormat;
@@ -308,6 +307,10 @@ export const consumeRunEvent = (
   if (event.data?.intent) {
     next.intent = event.data.intent;
   }
+  if (event.data?.decision) {
+    next.decision = event.data.decision;
+    next.intent = event.data.decision.intent;
+  }
   if (event.data?.skill_id) {
     next.selectedSkillId = event.data.skill_id;
   }
@@ -329,19 +332,8 @@ export const consumeRunEvent = (
     next.resultFormat = undefined;
     next.resultPartial = false;
     next.previewIncomplete = false;
-  } else if (event.event_type === "output.snapshot") {
-    if (event.data?.result_format === "json" && event.data.result != null) {
-      next.resultFormat = "json";
-      next.result = event.data.result;
-      next.resultPartial = true;
-      next.previewIncomplete = false;
-    }
   } else if (event.event_type === "output.delta") {
-    if (
-      (event.data?.result_format === "markdown" ||
-        event.data?.result_format === "text") &&
-      event.data.delta
-    ) {
+    if (event.data?.result_format === "text" && event.data.delta) {
       const previousText =
         state.resultFormat === event.data.result_format &&
         typeof state.result === "string"

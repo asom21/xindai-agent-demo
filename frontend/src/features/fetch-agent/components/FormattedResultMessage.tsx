@@ -12,25 +12,26 @@ interface FormattedResultMessageProps {
   incomplete?: boolean;
 }
 
-const formatJson = (content: string): string => {
+const parseJson = (content: string): unknown | undefined => {
   try {
-    return JSON.stringify(JSON.parse(content), null, 2);
+    return JSON.parse(content);
   } catch {
-    return content;
+    return undefined;
   }
 };
 
 export const FormattedResultMessage = ({
   content,
-  format,
   partial = false,
   incomplete = false,
 }: FormattedResultMessageProps) => {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const parsedJson = useMemo(() => parseJson(content), [content]);
+  const isJson = parsedJson !== undefined;
   const displayContent = useMemo(
-    () => (format === "json" ? formatJson(content) : content),
-    [content, format],
+    () => isJson ? JSON.stringify(parsedJson, null, 2) : content,
+    [content, isJson, parsedJson],
   );
   const collapsible =
     displayContent.length > 800 || displayContent.split(/\r?\n/u).length > 5;
@@ -55,7 +56,7 @@ export const FormattedResultMessage = ({
           {incomplete ? "未完成预览" : "生成中"}
         </p>
       )}
-      {format === "json" && (
+      {isJson && (
         <div className="formatted-result-message__toolbar">
           <span>JSON 结果</span>
           <button type="button" onClick={() => void copyJson()}>
@@ -72,16 +73,13 @@ export const FormattedResultMessage = ({
         }`}
         data-testid="formatted-result-content"
       >
-        {format === "json" && (
+        {isJson && (
           <pre><code>{displayContent}</code></pre>
         )}
-        {format === "markdown" && (
+        {!isJson && (
           <div className="formatted-result-message__markdown">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayContent}</ReactMarkdown>
           </div>
-        )}
-        {format === "text" && (
-          <p className="formatted-result-message__text">{displayContent}</p>
         )}
       </div>
       {collapsible && (

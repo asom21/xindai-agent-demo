@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -13,7 +14,7 @@ import { ExecutionTimeline } from "./ExecutionTimeline";
 const process: RunProcessItem[] = [
   {
     eventId: "event-intent",
-    type: "intent.completed",
+    type: "decision.completed",
     stage: "intent",
     status: "completed",
     message: "provider raw reasoning must not appear",
@@ -29,7 +30,7 @@ const process: RunProcessItem[] = [
   },
 ];
 
-const directAnswerEvent = (
+const runEvent = (
   eventId: string,
   eventType: RunEvent["event_type"],
   overrides: Partial<RunEvent>,
@@ -44,6 +45,44 @@ const directAnswerEvent = (
   ...overrides,
 });
 describe("ExecutionTimeline", () => {
+  it("shows intent immediately and describes an unfinished model request without a zero count", () => {
+    render(
+      <ExecutionTimeline
+        process={[]}
+        status="running"
+        metrics={{}}
+      />,
+    );
+
+    expect(screen.getByRole("button", {
+      name: /当前阶段：意图识别/,
+    })).toBeInTheDocument();
+    expect(screen.getByText("模型请求进行中")).toBeInTheDocument();
+    expect(screen.queryByText("0 次模型请求")).not.toBeInTheDocument();
+  });
+
+  it("shows partial request progress and keeps the trace entry in the process header", () => {
+    render(
+      <MemoryRouter>
+        <ExecutionTimeline
+          process={process}
+          status="running"
+          metrics={{ modelRequestCount: 1 }}
+          traceRunId="11111111-1111-4111-8111-111111111111"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("已完成 1 次 · 请求进行中")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看链路" })).toHaveAttribute(
+      "href",
+      "/runs/11111111-1111-4111-8111-111111111111",
+    );
+    expect(screen.getByRole("region", { name: "执行过程" })).toContainElement(
+      screen.getByRole("link", { name: "查看链路" }),
+    );
+  });
+
   it("opens while running, deduplicates event ids, and shows stable phases instead of raw reasoning", () => {
     render(
       <ExecutionTimeline
@@ -58,7 +97,7 @@ describe("ExecutionTimeline", () => {
     expect(screen.getAllByTestId("execution-event")).toHaveLength(2);
     expect(screen.getByText("意图识别")).toBeInTheDocument();
     expect(screen.getByText("Skill 加载")).toBeInTheDocument();
-    expect(screen.getByText("2 次模型请求")).toBeInTheDocument();
+    expect(screen.getByText("已完成 2 次 · 请求进行中")).toBeInTheDocument();
     expect(screen.getByRole("button", {
       name: "当前阶段：Skill 加载 · 已运行 3.20 秒 · 连接正常",
     })).toBeInTheDocument();
@@ -111,11 +150,11 @@ describe("ExecutionTimeline", () => {
     );
     expect(summary).toHaveAttribute("aria-expanded", "true");
     expect(screen.getAllByTestId("execution-event")).toHaveLength(2);
-    expect(screen.getByText("结构化结果已生成")).toBeInTheDocument();
+    expect(screen.getByText("业务结果已生成")).toBeInTheDocument();
   });
 
-  it("shows direct-answer progress and a generic terminal message for a direct answer run", () => {
-    const started = directAnswerEvent(
+  it("shows other classification continuing through Run2", () => {
+    const started = runEvent(
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       "run.started",
       {
@@ -125,17 +164,32 @@ describe("ExecutionTimeline", () => {
         },
       },
     );
-    const directAnswerCompleted = directAnswerEvent(
+    const decisionCompleted = runEvent(
       "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-      "direct_answer.completed",
+      "decision.completed",
       {
-        stage: "router",
+        stage: "intent",
         status: "completed",
-        message: "已生成直接回复",
+        message: "意图识别完成",
+        data: {
+          decision: {
+            decision: "route",
+            intent: { document_type: "other", tag: "" },
+          },
+        },
       },
     );
-    const runCompleted = directAnswerEvent(
+    const extractionStarted = runEvent(
       "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "stage.started",
+      {
+        stage: "extraction",
+        status: "running",
+        message: "开始匹配业务 Skill",
+      },
+    );
+    const runCompleted = runEvent(
+      "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
       "run.completed",
       {
         status: "completed",
@@ -143,18 +197,15 @@ describe("ExecutionTimeline", () => {
           conversation_id: "22222222-2222-4222-8222-222222222222",
           model: "deepseek-v4-flash",
           requested_thinking: "low",
-          model_request_count: 1,
-          run_count: 1,
+          model_request_count: 2,
+          run_count: 2,
           duration_ms: 800,
-          result: {
-            result_type: "direct_answer",
-            reason: "chat",
-            answer: "你好，我可以直接回答这个问题。",
-          },
+          result_format: "text",
+          result: "已识别但暂不支持 other。",
         },
       },
     );
-    const state = [started, directAnswerCompleted, runCompleted].reduce(
+    const state = [started, decisionCompleted, extractionStarted, runCompleted].reduce(
       consumeRunEvent,
       initialRunState(),
     );
@@ -167,11 +218,11 @@ describe("ExecutionTimeline", () => {
       />,
     );
 
-    expect(screen.getByText("直接回答")).toBeInTheDocument();
-    expect(screen.getByText("已生成自然语言回复")).toBeInTheDocument();
-    expect(screen.getByText("处理完成")).toBeInTheDocument();
+    expect(screen.getByText("意图识别完成")).toBeInTheDocument();
+    expect(screen.getByText("结构化提取进行中")).toBeInTheDocument();
+    expect(screen.getByText("业务结果已生成")).toBeInTheDocument();
     expect(screen.queryByText("Skill 加载")).not.toBeInTheDocument();
-    expect(screen.queryByText("结构化结果已生成")).not.toBeInTheDocument();
+    expect(screen.queryByText("直接回答")).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveAttribute("aria-live", "polite");
   });
 
@@ -187,6 +238,8 @@ describe("ExecutionTimeline", () => {
 
     expect(screen.getByRole("button", { name: /处理失败/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByLabelText("失败阶段：结构化提取")).toHaveClass("execution-timeline__item--failed");
+    expect(screen.getByLabelText("失败阶段：结构化提取")).toHaveTextContent("输出生成失败");
+    expect(screen.getByText("2 次模型请求")).toBeInTheDocument();
   });
 
   it("scrolls the appended failure item into view after a manually collapsed run fails", async () => {

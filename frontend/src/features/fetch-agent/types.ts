@@ -16,38 +16,16 @@ export interface AgentCatalogResponse {
   items: AgentDescriptor[];
 }
 
-export type MaterialType =
-  | "Valueadded_invoice"
-  | "Common_invoice"
-  | "Quota_invoice"
-  | "Taxi_invoice"
-  | "Train_ticket"
-  | "ID_Card"
-  | "Business_License"
-  | "Balance_Sheet"
-  | "Cash_Flow_Statement"
-  | "Income_Statement"
-  | "Bank_Statement"
-  | "Alipay_Statement"
-  | "WeChatPay_Statement"
-  | "other";
-
-export type OtherTag =
-  | "主体与股权信息"
-  | "治理与人员信息"
-  | "经营与产品信息"
-  | "合作与资信信息"
-  | "财务信息";
+export type MaterialType = string;
 
 export type SkillRole = "intent" | "business";
 
 export interface SkillMetadata {
   id: string;
   description: string;
-  enabled: true;
+  enabled: boolean;
   content_hash: string;
   role: SkillRole;
-  material_types: MaterialType[];
 }
 
 export interface SkillCatalogResponse {
@@ -88,34 +66,24 @@ export interface FetchTestCaseContent {
 export interface FetchRunRequest {
   conversation_id?: string | null;
   message: string;
-  document_text?: string | null;
   thinking_level: ThinkingLevel;
 }
 
-export type ResultFormat = "json" | "markdown" | "text";
-export type FetchBusinessResult = Record<string, unknown> | string;
-
-export type DirectAnswerReason =
-  | "chat"
-  | "missing_document"
-  | "out_of_scope"
-  | "unsupported_material";
-
-export interface DirectAnswerResult {
-  result_type: "direct_answer";
-  reason: DirectAnswerReason;
-  answer: string;
-  detected_document_type?: MaterialType | null;
-}
-
-export type FetchResult = FetchBusinessResult | DirectAnswerResult;
+export type ResultFormat = "text";
+export type FetchBusinessResult = string;
+export type FetchResult = FetchBusinessResult;
 
 export interface IntentResult {
   document_type: MaterialType;
-  tags: OtherTag[];
-  confidence: number;
-  reason_summary: string;
+  tag: string;
 }
+
+export interface RouteDecision {
+  decision: "route";
+  intent: IntentResult;
+}
+
+export type FetchDecision = RouteDecision;
 
 export interface UsageSnapshot {
   requests: number;
@@ -130,13 +98,11 @@ export interface UsageSnapshot {
 export type RunEventType =
   | "run.started"
   | "stage.started"
-  | "intent.completed"
-  | "direct_answer.completed"
+  | "decision.completed"
   | "skill.selected"
   | "capability.loaded"
   | "model.request.completed"
   | "stage.completed"
-  | "output.snapshot"
   | "output.delta"
   | "run.completed"
   | "run.failed";
@@ -166,6 +132,7 @@ export interface PublicEventData {
   requested_thinking?: ThinkingLevel | null;
   effective_thinking?: EffectiveThinking | null;
   intent?: IntentResult | null;
+  decision?: FetchDecision | null;
   skill_id?: string | null;
   capability_id?: string | null;
   model_request_count?: number | null;
@@ -207,6 +174,7 @@ export interface RunRecordResponse {
   effective_thinking: EffectiveThinking | null;
   model_name: string;
   intent: IntentResult | null;
+  decision: FetchDecision | null;
   selected_skill_id: string | null;
   intent_stage: StageSnapshot | null;
   extraction_stage: StageSnapshot | null;

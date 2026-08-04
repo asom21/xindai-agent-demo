@@ -13,6 +13,7 @@ backend/htmlcov/
 backend/**/__pycache__/
 backend/**/*.py[cod]
 backend/.logfire/
+backend/agent-skills/
 
 frontend/.env
 frontend/node_modules/

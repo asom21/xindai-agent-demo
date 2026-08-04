@@ -180,10 +180,6 @@ export const SkillDrawer = ({ open, onClose }: SkillDrawerProps) => {
                   <dd>{ROLE_LABELS[item.role]} · {item.role}</dd>
                 </div>
                 <div>
-                  <dt>材料类型</dt>
-                  <dd>{item.material_types.length > 0 ? item.material_types.join("、") : "未声明"}</dd>
-                </div>
-                <div>
                   <dt>版本指纹</dt>
                   <dd><code>{item.content_hash.slice(0, 12)}</code></dd>
                 </div>

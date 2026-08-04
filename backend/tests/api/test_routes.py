@@ -3,6 +3,8 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from shutil import copytree
+from types import SimpleNamespace
 from typing import Never, Protocol, cast
 from uuid import uuid4
 
@@ -12,19 +14,15 @@ from pydantic import SecretStr
 from pytest import MonkeyPatch
 
 from app import main
-from app.agents.fetch.models import (
-    DirectAnswerReason,
-    DirectAnswerResult,
-    MaterialType,
-    ThinkingLevel,
-)
+from app.agents.fetch.models import ThinkingLevel
 from app.agents.fetch.runner import FetchAgentRunner
 from app.core.config import Settings
 from app.core.services import AppServices
 from app.main import create_app
 from app.runtime.events import PublicEventData, RunEvent, RunRecord, UsageSnapshot
 from app.runtime.model import ModelRuntime
-from app.runtime.pydantic_runtime import PydanticFetchRuntime
+from app.runtime.pydantic_runtime import FetchRuntimeProvider, PydanticFetchRuntime
+from app.runtime.skill_workspace import SkillWorkspaceInvalidError
 from app.stores.memory import InMemoryRunStore
 
 
@@ -49,33 +47,20 @@ def test_skill_catalog_is_read_only(client: TestClient) -> None:
     response = client.get("/api/agents/fetch/skills")
 
     assert response.status_code == 200
-    assert len(response.json()["items"]) == 6
+    assert len(response.json()["items"]) == 7
     assert client.post("/api/agents/fetch/skills", json={}).status_code == 405
 
 
-def test_skill_catalog_derives_roles_and_materials_without_internal_content(
+def test_skill_catalog_exposes_frontmatter_summary_without_internal_content(
     client: TestClient,
 ) -> None:
     items = {item["id"]: item for item in client.get("/api/agents/fetch/skills").json()["items"]}
 
     assert items["document-type-routing"]["role"] == "intent"
-    assert set(items["document-type-routing"]["material_types"]) == {
-        material_type.value for material_type in MaterialType
-    }
+    assert items["document-type-routing"]["enabled"] is True
     assert items["account-statement-extraction"]["role"] == "business"
-    assert items["account-statement-extraction"]["material_types"] == [
-        "Alipay_Statement",
-        "Bank_Statement",
-        "WeChatPay_Statement",
-    ]
-    business_materials = {
-        material_type
-        for item in items.values()
-        if item["role"] == "business"
-        for material_type in item["material_types"]
-    }
-    assert "Valueadded_invoice" not in business_materials
-    forbidden = {"content", "path", "skill_path", "tool_schema", "tools"}
+    assert "Bank_Statement" in items["account-statement-extraction"]["description"]
+    forbidden = {"content", "path", "skill_path", "tool_schema", "tools", "material_types"}
     assert all(forbidden.isdisjoint(item) for item in items.values())
     assert all(len(item["content_hash"]) == 64 for item in items.values())
 
@@ -83,37 +68,54 @@ def test_skill_catalog_derives_roles_and_materials_without_internal_content(
 def test_run_endpoint_requires_configured_model(client_without_model: TestClient) -> None:
     response = client_without_model.post(
         "/api/agents/fetch/runs",
-        json={"message": "提取", "document_text": "有效材料", "thinking_level": "low"},
+        json={"message": "提取有效材料", "thinking_level": "low"},
     )
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "model_not_configured"
 
 
+def test_run_endpoint_rejects_invalid_hot_reloaded_skill_configuration(
+    services_factory: Callable[..., AppServices],
+) -> None:
+    class InvalidProvider:
+        async def get_snapshot(self) -> Never:
+            raise SkillWorkspaceInvalidError("invalid active routes")
+
+    services = services_factory()
+    services.runtime_provider = cast(FetchRuntimeProvider, InvalidProvider())
+    client = TestClient(create_app(services=services))
+
+    response = client.post(
+        "/api/agents/fetch/runs",
+        json={"message": "提取有效材料", "thinking_level": "low"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "skill_config_invalid"
+
+
 @pytest.mark.parametrize(
-    ("model_configured", "pydantic_configured", "runner_configured"),
+    ("model_configured", "runner_configured"),
     [
-        (False, True, True),
-        (True, False, True),
-        (True, True, False),
+        (False, True),
+        (True, False),
     ],
 )
-def test_run_endpoint_requires_all_runtime_services(
+def test_run_endpoint_requires_model_and_runner(
     services_factory: Callable[..., AppServices],
     model_configured: bool,
-    pydantic_configured: bool,
     runner_configured: bool,
 ) -> None:
     services = services_factory(
         model_configured=model_configured,
-        pydantic_configured=pydantic_configured,
         fetch_runner=(cast(FetchAgentRunner, object()) if runner_configured else None),
     )
     client = TestClient(create_app(services=services))
 
     response = client.post(
         "/api/agents/fetch/runs",
-        json={"message": "提取", "document_text": "有效材料", "thinking_level": "low"},
+        json={"message": "提取有效材料", "thinking_level": "low"},
     )
 
     assert response.status_code == 503
@@ -125,7 +127,7 @@ def test_request_validation_happens_before_model_preflight(
 ) -> None:
     response = client_without_model.post(
         "/api/agents/fetch/runs",
-        json={"message": "", "document_text": "有效材料"},
+        json={"message": ""},
     )
 
     assert response.status_code == 422
@@ -166,7 +168,7 @@ def test_request_validation_error_never_echoes_body_inputs(
     client_without_model: TestClient,
 ) -> None:
     message_secret = "MESSAGE-API-KEY-SECRET-" * 220
-    document_secret = "DOCUMENT-PAYLOAD-SECRET"
+    legacy_document_secret = "DOCUMENT-PAYLOAD-SECRET"
     thinking_secret = "THINKING-SECRET"
     key_secret = "KEY-FIELD-SECRET"
 
@@ -174,7 +176,7 @@ def test_request_validation_error_never_echoes_body_inputs(
         "/api/agents/fetch/runs",
         json={
             "message": message_secret,
-            "document_text": document_secret,
+            "document_text": legacy_document_secret,
             "thinking_level": thinking_secret,
             "api_key": key_secret,
         },
@@ -183,13 +185,13 @@ def test_request_validation_error_never_echoes_body_inputs(
     _assert_safe_validation_error(
         response,
         message_secret,
-        document_secret,
+        legacy_document_secret,
         thinking_secret,
         key_secret,
     )
 
 
-def test_non_string_non_finite_document_validation_is_safe(
+def test_non_finite_legacy_document_field_validation_is_safe(
     client_without_model: TestClient,
 ) -> None:
     response = client_without_model.post(
@@ -250,15 +252,12 @@ async def test_run_trace_returns_a_public_deep_copy(
                 status="completed",
                 message="处理完成",
                 usage_delta=UsageSnapshot(),
-                    data=PublicEventData(
-                        model_request_count=0,
-                        run_count=0,
-                        duration_ms=0,
-                        result_format="text",
-                        result=DirectAnswerResult(
-                        reason=DirectAnswerReason.CHAT,
-                        answer="测试回复",
-                    ),
+                data=PublicEventData(
+                    model_request_count=0,
+                    run_count=0,
+                    duration_ms=0,
+                    result_format="text",
+                    result="测试回复",
                 ),
             )
         ],
@@ -277,7 +276,6 @@ async def test_run_trace_returns_a_public_deep_copy(
     assert len(stored.events) == 1
     forbidden = {
         "prompt",
-        "document_text",
         "api_key",
         "deepseek_api_key",
         "thinking_content",
@@ -297,7 +295,7 @@ def test_health_reports_fixed_startup_state(client_without_model: TestClient) ->
         "status": "ok",
         "model_configured": False,
         "model": "deepseek-v4-flash",
-        "skill_count": 6,
+        "skill_count": 7,
         "storage": "memory",
         "streaming": {
             "heartbeat_interval_ms": 5_000,
@@ -382,30 +380,23 @@ def test_default_builder_uses_required_order_once(
     settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
 
     class FakeSkills:
-        def __init__(self, path: Path) -> None:
-            assert path.is_absolute()
-            calls.append("skills")
-
         def list_metadata(self) -> tuple[object, ...]:
             class Metadata:
                 id = "registered-skill"
 
             return (Metadata(),)
 
-    class FakeRoutes:
-        @classmethod
-        def load(cls, path: Path) -> object:
-            assert path.is_absolute()
-            calls.append("routes")
-            return cls()
+    class FakeWorkspace:
+        def __init__(self, **paths: Path) -> None:
+            assert all(path.is_absolute() for path in paths.values())
+            calls.append("workspace")
 
-        def validate_references(
-            self,
-            *,
-            skill_ids: set[str],
-        ) -> None:
-            assert skill_ids == {"registered-skill"}
-            calls.append("references")
+        async def get_snapshot(self) -> object:
+            calls.append("snapshot")
+            return SimpleNamespace(
+                skill_registry=FakeSkills(),
+                runtime_registry=object(),
+            )
 
     class FakeConversations:
         def __init__(self) -> None:
@@ -432,8 +423,7 @@ def test_default_builder_uses_required_order_once(
         return None
 
     monkeypatch.setattr(main, "Settings", settings_factory)
-    monkeypatch.setattr(main, "SkillRegistry", FakeSkills)
-    monkeypatch.setattr(main, "FetchRouteTable", FakeRoutes)
+    monkeypatch.setattr(main, "SkillWorkspace", FakeWorkspace)
     monkeypatch.setattr(main, "InMemoryConversationStore", FakeConversations)
     monkeypatch.setattr(main, "InMemoryRunStore", FakeRuns)
     monkeypatch.setattr(main, "configure_observability", configure)
@@ -447,9 +437,8 @@ def test_default_builder_uses_required_order_once(
 
     assert calls == [
         "settings",
-        "skills",
-        "routes",
-        "references",
+        "workspace",
+        "snapshot",
         "conversations",
         "runs",
         "observability",
@@ -591,15 +580,22 @@ async def test_shutdown_without_token_never_calls_logfire(
     assert calls == []
 
 
-async def test_default_builder_wires_runtime_metadata_and_retry_config(
+async def test_default_builder_wires_runtime_metadata_and_tool_retry_config(
     monkeypatch: MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    builtin_root = copytree(
+        Path(__file__).resolve().parents[2] / "skills" / "fetch",
+        tmp_path / "builtin-skills",
+    )
+    active_root = tmp_path / "active-skills"
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         deepseek_api_key=SecretStr("builder-test-key"),
         deepseek_model="deepseek-builder-test",
-        fetch_agent_retries=4,
+        fetch_tool_retries=1,
+        fetch_builtin_skills_dir=builtin_root,
+        fetch_active_skills_dir=active_root,
     )
 
     class FakeModelRuntime:
@@ -618,17 +614,12 @@ async def test_default_builder_wires_runtime_metadata_and_retry_config(
     def create_runtime(_: Settings) -> ModelRuntime:
         return cast(ModelRuntime, fake_model_runtime)
 
-    def create_pydantic_runtime(
-        model: object,
-        skill_registry: object,
-        route_table: object,
-        retries: int,
-    ) -> PydanticFetchRuntime:
-        captured["pydantic_model"] = model
-        captured["skill_registry"] = skill_registry
-        captured["route_table"] = route_table
-        captured["retries"] = retries
-        return fake_pydantic_runtime
+    class FakeProvider:
+        def __init__(self, **kwargs: object) -> None:
+            captured["provider_kwargs"] = kwargs
+
+        async def get_snapshot(self) -> object:
+            return SimpleNamespace(runtime=fake_pydantic_runtime)
 
     def create_runner(**kwargs: object) -> FetchAgentRunner:
         captured.update(kwargs)
@@ -640,7 +631,7 @@ async def test_default_builder_wires_runtime_metadata_and_retry_config(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "configure_observability", configure)
     monkeypatch.setattr(main, "create_model_runtime", create_runtime)
-    monkeypatch.setattr(main, "PydanticFetchRuntime", create_pydantic_runtime)
+    monkeypatch.setattr(main, "FetchRuntimeProvider", FakeProvider)
     monkeypatch.setattr(main, "FetchAgentRunner", create_runner)
 
     services = await main._build_default_services(  # pyright: ignore[reportPrivateUsage]
@@ -650,14 +641,18 @@ async def test_default_builder_wires_runtime_metadata_and_retry_config(
     assert services.model_runtime is fake_model_runtime
     assert services.pydantic_runtime is fake_pydantic_runtime
     assert services.fetch_runner is fake_runner
-    assert captured["pydantic_model"] is fake_model_runtime.model
-    assert captured["runtime"] is fake_pydantic_runtime
+    provider_kwargs = cast(dict[str, object], captured["provider_kwargs"])
+    assert provider_kwargs["model"] is fake_model_runtime.model
+    assert captured["runtime_provider"] is services.runtime_provider
     assert "validators" not in captured
     assert captured["thinking_resolver"] is fake_model_runtime
     assert captured["model_name"] == "deepseek-builder-test"
-    assert captured["retries"] == 4
+    assert provider_kwargs["tool_retries"] == 1
+    assert "intent_output_retries" not in provider_kwargs
     assert "usage_limits" not in captured
-    assert len(services.skill_registry.list_metadata()) == 6
+    assert len(services.skill_registry.list_metadata()) == 7
+    assert services.skill_workspace is not None
+    assert services.skill_workspace.active_root == active_root.resolve()
 
 
 class BuildFailure(RuntimeError):
@@ -680,7 +675,7 @@ class RollbackRuntime:
             raise self.close_error
 
 
-@pytest.mark.parametrize("failing_stage", ["pydantic", "runner", "services"])
+@pytest.mark.parametrize("failing_stage", ["provider", "runner", "services"])
 def test_default_builder_rolls_back_model_after_later_stage_failure(
     monkeypatch: MonkeyPatch,
     failing_stage: str,
@@ -700,10 +695,19 @@ def test_default_builder_rolls_back_model_after_later_stage_failure(
     def create_runtime(_: Settings) -> ModelRuntime:
         return cast(ModelRuntime, runtime)
 
-    def create_pydantic(*args: object, **kwargs: object) -> PydanticFetchRuntime:
-        if failing_stage == "pydantic":
+    class FakeProvider:
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+            if failing_stage == "provider":
+                raise original
+
+        async def get_snapshot(self) -> object:
+            return SimpleNamespace(runtime=fake_pydantic)
+
+    def create_provider(**kwargs: object) -> FakeProvider:
+        if failing_stage == "provider":
             raise original
-        return fake_pydantic
+        return FakeProvider(**kwargs)
 
     def create_runner(**kwargs: object) -> FetchAgentRunner:
         if failing_stage == "runner":
@@ -719,7 +723,7 @@ def test_default_builder_rolls_back_model_after_later_stage_failure(
     monkeypatch.setattr(main, "Settings", settings_factory)
     monkeypatch.setattr(main, "configure_observability", configure)
     monkeypatch.setattr(main, "create_model_runtime", create_runtime)
-    monkeypatch.setattr(main, "PydanticFetchRuntime", create_pydantic)
+    monkeypatch.setattr(main, "FetchRuntimeProvider", create_provider)
     monkeypatch.setattr(main, "FetchAgentRunner", create_runner)
     monkeypatch.setattr(main, "AppServices", create_services)
 
@@ -750,7 +754,7 @@ def test_default_builder_cleanup_failures_do_not_replace_build_error(
     def create_runtime(_: Settings) -> ModelRuntime:
         return cast(ModelRuntime, runtime)
 
-    def fail_pydantic(*args: object, **kwargs: object) -> Never:
+    def fail_provider(*args: object, **kwargs: object) -> Never:
         raise original
 
     def configure(_: Settings) -> bool:
@@ -764,7 +768,7 @@ def test_default_builder_cleanup_failures_do_not_replace_build_error(
     monkeypatch.setattr(main, "Settings", settings_factory)
     monkeypatch.setattr(main, "configure_observability", configure)
     monkeypatch.setattr(main, "create_model_runtime", create_runtime)
-    monkeypatch.setattr(main, "PydanticFetchRuntime", fail_pydantic)
+    monkeypatch.setattr(main, "FetchRuntimeProvider", fail_provider)
     monkeypatch.setattr(main.logfire, "force_flush", fail_flush)
 
     with (

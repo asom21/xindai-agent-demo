@@ -7,7 +7,6 @@ from typing import cast
 import pytest
 from fastapi.testclient import TestClient
 
-from app.agents.fetch.router import FetchRouteTable
 from app.agents.fetch.runner import FetchAgentRunner
 from app.agents.registry import AgentRegistry
 from app.core.config import Settings
@@ -16,6 +15,7 @@ from app.main import create_app
 from app.observability.tracing import TraceManager
 from app.runtime.model import ModelRuntime
 from app.runtime.pydantic_runtime import PydanticFetchRuntime
+from app.runtime.skill_runtime import SkillRuntimeRegistry
 from app.runtime.skills import SkillRegistry
 from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
@@ -44,14 +44,18 @@ def services_factory(
         pydantic_configured: bool = True,
     ) -> AppServices:
         settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+        skill_registry = SkillRegistry(backend_root / "skills" / "fetch")
         return AppServices(
             settings=settings,
             registry=AgentRegistry(startup_model=settings.deepseek_model),
-            skill_registry=SkillRegistry(backend_root / "skills" / "fetch"),
+            skill_registry=skill_registry,
             test_case_registry=TestCaseRegistry(
                 backend_root.parent / "examples" / "fetch-agent" / "test-cases"
             ),
-            route_table=FetchRouteTable.load(backend_root / "config" / "fetch-routes.yml"),
+            runtime_registry=SkillRuntimeRegistry(
+                backend_root / "skills" / "fetch",
+                skill_registry,
+            ),
             conversation_store=InMemoryConversationStore(),
             run_store=InMemoryRunStore(),
             trace_manager=TraceManager(None, None, enabled=False),

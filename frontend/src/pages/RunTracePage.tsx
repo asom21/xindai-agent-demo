@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 
 import { ApiError } from "../api/http";
+import { DecisionCard } from "../features/fetch-agent/components/DecisionCard";
 import { fetchRunTrace } from "../features/fetch-agent/services/fetchAgentApi";
 import {
   orderedUniqueEvents,
@@ -44,7 +45,7 @@ type RouterState =
   | "pending"
   | "running"
   | "completed"
-  | "responded"
+  | "unsupported"
   | "failed"
   | "cancelled";
 
@@ -52,7 +53,7 @@ const ROUTER_STATE_LABELS: Record<RouterState, string> = {
   pending: "未执行",
   running: "执行中",
   completed: "已执行",
-  responded: "直接回复",
+  unsupported: "未匹配 Skill",
   failed: "失败",
   cancelled: "已取消",
 };
@@ -110,21 +111,11 @@ const terminalRunCount = (terminal: RunEvent | undefined): number | undefined =>
     : undefined;
 };
 
-const isDirectAnswerTerminal = (terminal: RunEvent | undefined): boolean => {
-  const result = terminal?.data?.result;
-  return (
-    typeof result === "object" &&
-    result !== null &&
-    "result_type" in result &&
-    result.result_type === "direct_answer"
-  );
-};
-
 const runTimelineHeading = (runCount: number | undefined): string => {
   if (runCount != null) {
-    return `${runCount} 次 Run 与 Python 阶段`;
+    return `${runCount} 次 Run 与 Skill 选择`;
   }
-  return "Run 与 Python 阶段";
+  return "Run 与 Skill 选择";
 };
 
 const stageEvents = (events: RunEvent[], stage: "intent" | "extraction") => ({
@@ -167,13 +158,9 @@ const usageMismatches = (
 
 const deriveRouterState = (
   record: RunRecordResponse,
-  isDirectAnswer: boolean,
 ): RouterState => {
   if (record.error?.stage === "router") {
     return record.status === "cancelled" ? "cancelled" : "failed";
-  }
-  if (isDirectAnswer) {
-    return "responded";
   }
   if (record.selected_skill_id) {
     return "completed";
@@ -186,6 +173,9 @@ const deriveRouterState = (
   }
   if (record.status === "running") {
     return "running";
+  }
+  if (record.status === "completed" && record.extraction_stage?.status === "completed") {
+    return "unsupported";
   }
   return "pending";
 };
@@ -345,7 +335,6 @@ export const RunTracePage = () => {
   const events = orderedUniqueEvents(record.events);
   const terminal = selectAuthoritativeTerminal(events, record.status);
   const runCount = terminalRunCount(terminal);
-  const isDirectAnswer = isDirectAnswerTerminal(terminal);
   const includeExtraction =
     runCount != null ? runCount >= 2 : record.extraction_stage !== null;
   const view = {
@@ -353,7 +342,7 @@ export const RunTracePage = () => {
     extraction: stageEvents(events, "extraction"),
     mismatches: usageMismatches(record, includeExtraction),
   };
-  const routerState = deriveRouterState(record, isDirectAnswer);
+  const routerState = deriveRouterState(record);
   const usageRows: Array<{ label: string; usage: UsageSnapshot | null }> = [
     { label: "Run 1 · 意图识别", usage: record.intent_stage?.usage ?? null },
     ...(includeExtraction
@@ -429,6 +418,14 @@ export const RunTracePage = () => {
         </dl>
       </section>
 
+      {record.decision && (
+        <DecisionCard
+          className="run-trace-decision"
+          decision={record.decision}
+          defaultOpen
+        />
+      )}
+
       <section className="run-trace-timeline" aria-labelledby="timeline-heading">
         <div className="run-trace-section-heading">
           <GitBranch size={20} aria-hidden="true" />
@@ -448,8 +445,8 @@ export const RunTracePage = () => {
           <article className="run-trace-step run-trace-step--python">
             <header>
               <div>
-                <p>确定性业务逻辑</p>
-                <h2>Python Router</h2>
+                <p>确定性配置校验</p>
+                <h2>Skill 选择校验</h2>
               </div>
               <span className={`run-trace-badge run-trace-badge--${routerState}`}>
                 {ROUTER_STATE_LABELS[routerState]}
@@ -459,17 +456,13 @@ export const RunTracePage = () => {
               <div>
                 <dt>Intent</dt>
                 <dd>
-                  {isDirectAnswer
-                    ? "无需材料识别"
-                    : record.intent?.document_type ?? "未识别"}
+                  {record.intent?.document_type ?? "未识别"}
                 </dd>
               </div>
               <div>
                 <dt>Selected Skill</dt>
                 <dd>
-                  {isDirectAnswer
-                    ? "未进入提取"
-                    : record.selected_skill_id ?? "未选择"}
+                  {record.selected_skill_id ?? "未选择"}
                 </dd>
               </div>
             </dl>

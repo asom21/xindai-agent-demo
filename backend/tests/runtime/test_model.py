@@ -55,6 +55,7 @@ def test_model_runtime_uses_one_configured_deepseek_model() -> None:
     assert runtime.model.model_name == "deepseek-v4-flash"
     assert runtime.model_name == "deepseek-v4-flash"
     assert str(runtime.client.base_url).rstrip("/") == "https://example.invalid"
+    assert runtime.client.max_retries == 1
     assert runtime.supports_thinking is True
     assert runtime.thinking_always_enabled is False
 

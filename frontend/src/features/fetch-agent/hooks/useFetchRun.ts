@@ -16,7 +16,6 @@ import {
   type FetchRunUiStatus,
 } from "../services/streamProtocol";
 import type {
-  DirectAnswerResult,
   FetchResult,
   PublicError,
   ResultFormat,
@@ -44,7 +43,6 @@ interface UseFetchRunState extends Omit<FetchRunState, "status"> {
 
 export interface StartFetchRunInput {
   message: string;
-  documentText?: string | null;
   thinkingLevel: ThinkingLevel;
 }
 
@@ -67,19 +65,7 @@ const STREAM_INTERRUPTED_ERROR: PublicError = {
   stage: "run",
 };
 
-const isDirectAnswerResult = (
-  result: FetchResult,
-): result is DirectAnswerResult =>
-  typeof result === "object" &&
-  result !== null &&
-  "result_type" in result;
-
-const resultMessageContent = (result: FetchResult): string => {
-  if (isDirectAnswerResult(result)) {
-    return result.answer;
-  }
-  return typeof result === "string" ? result : JSON.stringify(result, null, 2);
-};
+const resultMessageContent = (result: FetchResult): string => result;
 
 const initialState = (): UseFetchRunState => ({
   ...initialRunState(),
@@ -153,7 +139,6 @@ export const useFetchRun = (streaming?: StreamingHealthStatus) => {
 
   const start = useCallback(async ({
     message,
-    documentText,
     thinkingLevel,
   }: StartFetchRunInput): Promise<boolean> => {
     if (activeRequest.current || message.trim().length === 0) {
@@ -400,10 +385,6 @@ export const useFetchRun = (streaming?: StreamingHealthStatus) => {
             ? { conversation_id: conversationId.current }
             : {}),
           message,
-          document_text:
-            typeof documentText === "string" && documentText.trim().length > 0
-              ? documentText
-              : null,
           thinking_level: thinkingLevel,
         },
         onEvent,

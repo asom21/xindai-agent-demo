@@ -1,6 +1,9 @@
 ---
 name: account-statement-extraction
-description: 按原始流水 Skill 合同提取基础信息和完整交易明细 Markdown。
+description: 处理Bank_Statement银行流水、Alipay_Statement支付宝流水和WeChatPay_Statement微信流水，提取基础信息与完整交易明细。
+metadata:
+  role: business
+  enabled: true
 ---
 
 

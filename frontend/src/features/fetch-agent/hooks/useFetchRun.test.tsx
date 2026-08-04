@@ -8,7 +8,6 @@ import {
   openFetchRun,
 } from "../services/fetchAgentApi";
 import type {
-  DirectAnswerResult,
   FetchBusinessResult,
   FetchResult,
   ResultFormat,
@@ -43,20 +42,12 @@ const usage = (overrides: Partial<UsageSnapshot> = {}): UsageSnapshot => ({
 });
 const otherResult = (summary = "本轮业务结果"): FetchBusinessResult => summary;
 
-const financialResult = (): Record<string, unknown> => ({
+const financialResult = (): string => JSON.stringify({
   status: "success",
   data: {
     arbitrary_field: "future-skill",
     nested: [{ value: 100 }],
   },
-});
-
-const directAnswer = (answer = "你好，我可以直接回答这个问题。"):
-  DirectAnswerResult => ({
-  result_type: "direct_answer",
-  reason: "chat",
-  answer,
-  detected_document_type: null,
 });
 
 const event = (
@@ -124,6 +115,7 @@ const runRecord = (
   effective_thinking: "high",
   model_name: "deepseek-v4-flash",
   intent: null,
+  decision: null,
   selected_skill_id: null,
   intent_stage: null,
   extraction_stage: null,
@@ -159,7 +151,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       accepted = await result.current.start({
         message: "StrictMode 运行",
-        documentText: "[]",
         thinkingLevel: "high",
       });
     });
@@ -176,7 +167,7 @@ describe("useFetchRun", () => {
     ["plain text", "资产总额为 100 万元"],
     ["Markdown", "# 财务材料\n\n- 资产：100"],
     ["JSON-looking text", '{"company":"星河科技"}'],
-  ])("submits %s as the original document string", async (_name, documentText) => {
+  ])("submits %s as the only visible message", async (_name, message) => {
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
       onEvent(completed());
@@ -185,22 +176,20 @@ describe("useFetchRun", () => {
 
     await act(async () => {
       await result.current.start({
-        message: "提取这份材料",
-        documentText,
+        message,
         thinkingLevel: "high",
       });
     });
 
     expect(run).toHaveBeenCalledTimes(1);
     expect(run.mock.calls[0]?.[0]).toEqual({
-      message: "提取这份材料",
-      document_text: documentText,
+      message,
       thinking_level: "high",
     });
     expect(run.mock.calls[0]?.[1]).toEqual(expect.any(Function));
     expect(run.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal);
     expect(result.current.messages).toEqual([
-      expect.objectContaining({ role: "user", content: "提取这份材料" }),
+      expect.objectContaining({ role: "user", content: message }),
       expect.objectContaining({ role: "assistant", content: otherResult(), format: "text" }),
     ]);
   });
@@ -233,7 +222,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       await result.current.start({
         message: "第一轮",
-        documentText: "[]",
         thinkingLevel: "low",
       });
     });
@@ -242,7 +230,6 @@ describe("useFetchRun", () => {
     act(() => {
       void result.current.start({
         message: "第二轮",
-        documentText: '[{"page":2}]',
         thinkingLevel: "low",
       });
     });
@@ -251,7 +238,6 @@ describe("useFetchRun", () => {
     expect(run.mock.calls[1]?.[0]).toEqual({
       conversation_id: CONVERSATION_ID,
       message: "第二轮",
-      document_text: '[{"page":2}]',
       thinking_level: "low",
     });
     expect(result.current.messages.map((message) => message.content)).toEqual([
@@ -308,7 +294,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       await result.current.start({
         message: "第一轮",
-        documentText: "[]",
         thinkingLevel: "high",
       });
     });
@@ -317,7 +302,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       await result.current.start({
         message: "第二轮",
-        documentText: "[]",
         thinkingLevel: "low",
       });
     });
@@ -325,15 +309,24 @@ describe("useFetchRun", () => {
     expect(run.mock.calls[1]?.[0]).toEqual({
       conversation_id: CONVERSATION_ID,
       message: "第二轮",
-      document_text: "[]",
       thinking_level: "low",
     });
   });
 
-  it("allows a pure conversation run with null material", async () => {
+  it("routes ordinary conversation through other and returns the Run2 text", async () => {
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
-      onEvent(completed(directAnswer("直接回复正文")));
+      onEvent(event("99999999-9999-4999-8999-999999999998", "decision.completed", {
+        stage: "intent",
+        status: "completed",
+        data: {
+          decision: {
+            decision: "route",
+            intent: { document_type: "other", tag: "" },
+          },
+        },
+      }));
+      onEvent(completed("已识别但暂不支持 other。"));
     });
     const { result } = renderHook(() => useFetchRun());
 
@@ -341,7 +334,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       accepted = await result.current.start({
         message: "你好",
-        documentText: null,
         thinkingLevel: "low",
       });
     });
@@ -349,24 +341,29 @@ describe("useFetchRun", () => {
     expect(accepted).toBe(true);
     expect(run.mock.calls[0]?.[0]).toMatchObject({
       message: "你好",
-      document_text: null,
       thinking_level: "low",
     });
     expect(result.current.messages).toEqual([
       expect.objectContaining({ role: "user", content: "你好" }),
-      expect.objectContaining({ role: "assistant", content: "直接回复正文", format: "text" }),
+      expect.objectContaining({ role: "assistant", content: "已识别但暂不支持 other。", format: "text" }),
     ]);
     expect(result.current.result).toBeUndefined();
   });
 
-  it("uses only the terminal direct answer and appends it once", async () => {
-    const terminal = completed(directAnswer("可信终态回答"));
+  it("uses only the terminal Run2 text and appends it once", async () => {
+    const terminal = completed("可信终态结果");
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
-      onEvent(event("99999999-9999-4999-8999-999999999999", "direct_answer.completed", {
-        stage: "router",
+      onEvent(event("99999999-9999-4999-8999-999999999999", "decision.completed", {
+        stage: "intent",
         status: "completed",
-        message: "不可作为对话正文的过程消息",
+        message: "不可作为结果正文的过程消息",
+        data: {
+          decision: {
+            decision: "route",
+            intent: { document_type: "other", tag: "" },
+          },
+        },
       }));
       onEvent(terminal);
       onEvent(terminal);
@@ -382,11 +379,11 @@ describe("useFetchRun", () => {
 
     expect(result.current.messages.map((message) => message.content)).toEqual([
       "闲聊",
-      "可信终态回答",
+      "可信终态结果",
     ]);
     expect(result.current.messages).not.toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ content: "不可作为对话正文的过程消息" }),
+        expect.objectContaining({ content: "不可作为结果正文的过程消息" }),
       ]),
     );
     expect(result.current.result).toBeUndefined();
@@ -396,7 +393,7 @@ describe("useFetchRun", () => {
     const payload = financialResult();
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
-      onEvent(completed(payload, RUN_ID, "json"));
+      onEvent(completed(payload, RUN_ID, "text"));
     });
     const { result } = renderHook(() => useFetchRun());
 
@@ -407,20 +404,16 @@ describe("useFetchRun", () => {
     expect(result.current.messages.at(-1)).toEqual(
       expect.objectContaining({
         role: "assistant",
-        format: "json",
-        content: JSON.stringify(payload, null, 2),
+        format: "text",
+        content: payload,
       }),
     );
     expect(result.current.result).toBeUndefined();
     expect(result.current.resultFormat).toBeUndefined();
   });
 
-  it("shows an Agent answer when the normalized terminal omits detected_document_type", async () => {
-    const terminal = completed({
-      result_type: "direct_answer",
-      reason: "chat",
-      answer: "后端省略可选字段后的回答",
-    } as DirectAnswerResult);
+  it("shows a normalized plain text terminal result", async () => {
+    const terminal = completed("后端普通文本结果");
     run.mockImplementation(async (_request, onEvent) => {
       onEvent(started());
       const normalized = normalizeRunEventEnvelope({
@@ -440,7 +433,7 @@ describe("useFetchRun", () => {
 
     expect(result.current.messages.map((message) => message.content)).toEqual([
       "打招呼",
-      "后端省略可选字段后的回答",
+      "后端普通文本结果",
     ]);
     expect(result.current.result).toBeUndefined();
   });
@@ -454,7 +447,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       await result.current.start({
         message: "过长消息",
-        documentText: "有效材料",
         thinkingLevel: "low",
       });
     });
@@ -484,7 +476,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       await result.current.start({
         message: "提取",
-        documentText: "有效材料",
         thinkingLevel: "high",
       });
     });
@@ -519,7 +510,6 @@ describe("useFetchRun", () => {
     act(() => {
       activeRun = result.current.start({
         message: "长运行",
-        documentText: "有效材料",
         thinkingLevel: "low",
       });
     });
@@ -554,7 +544,6 @@ describe("useFetchRun", () => {
     act(() => {
       activeRun = result.current.start({
         message: "等待终态",
-        documentText: "有效材料",
         thinkingLevel: "high",
       });
     });
@@ -592,7 +581,6 @@ describe("useFetchRun", () => {
     act(() => {
       activeRun = result.current.start({
         message: "轮询终态",
-        documentText: "有效材料",
         thinkingLevel: "low",
       });
     });
@@ -630,7 +618,6 @@ describe("useFetchRun", () => {
     act(() => {
       activeRun = result.current.start({
         message: "断流",
-        documentText: "有效材料",
         thinkingLevel: "low",
       });
     });
@@ -667,7 +654,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       accepted = await result.current.start({
         message: "EOF 恢复",
-        documentText: "有效材料",
         thinkingLevel: "low",
       });
     });
@@ -692,7 +678,6 @@ describe("useFetchRun", () => {
     act(() => {
       firstRun = result.current.start({
         message: "第一轮",
-        documentText: "[]",
         thinkingLevel: "off",
       });
     });
@@ -700,7 +685,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       secondAccepted = await result.current.start({
         message: "并发第二轮",
-        documentText: "[]",
         thinkingLevel: "off",
       });
     });
@@ -734,7 +718,6 @@ describe("useFetchRun", () => {
     act(() => {
       firstRun = result.current.start({
         message: "第一轮",
-        documentText: "[]",
         thinkingLevel: "low",
       });
     });
@@ -744,7 +727,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       secondAccepted = await result.current.start({
         message: "清理期间不应接受",
-        documentText: "[]",
         thinkingLevel: "low",
       });
     });
@@ -760,7 +742,6 @@ describe("useFetchRun", () => {
     await act(async () => {
       thirdAccepted = await result.current.start({
         message: "清理结束后允许",
-        documentText: "[]",
         thinkingLevel: "low",
       });
     });
@@ -785,7 +766,6 @@ describe("useFetchRun", () => {
     act(() => {
       activeRun = result.current.start({
         message: "需要取消",
-        documentText: "[]",
         thinkingLevel: "low",
       });
     });
@@ -820,7 +800,7 @@ describe("useFetchRun", () => {
     const { result, unmount } = renderHook(() => useFetchRun());
 
     act(() => {
-      void result.current.start({ message: "卸载测试", documentText: "[]", thinkingLevel: "low" });
+      void result.current.start({ message: "卸载测试", thinkingLevel: "low" });
     });
     await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     unmount();

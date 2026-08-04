@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, TypeVar, cast
+from typing import Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
-from pydantic import TypeAdapter, ValidationError
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
@@ -13,50 +13,39 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
-    PartEndEvent,
     PartStartEvent,
     RunContext,
-    ThinkingPart,
-    ThinkingPartDelta,
 )
 from pydantic_ai.messages import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     TextPart,
     TextPartDelta,
-    ToolCallPart,
-    ToolCallPartDelta,
 )
 from pydantic_ai.models import Model
-from pydantic_ai.output import OutputSpec
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
     FetchDecision,
-    RespondDecision,
     ResultFormat,
-    RouteDecision,
     ThinkingLevel,
-)
-from app.agents.fetch.router import (
-    FetchRoute,
-    FetchRouteTable,
-    OutputMode,
-    UnsupportedMaterialTypeError,
+    parse_intent_output,
 )
 from app.runtime.events import PublicEventData, RunEvent, StageName, UsageSnapshot
 from app.runtime.model import model_settings_for_thinking
+from app.runtime.skill_runtime import SkillRuntimeRegistry
+from app.runtime.skill_workspace import SkillWorkspace
 from app.runtime.skills import SkillRegistry
 
 OutputT = TypeVar("OutputT")
 EventEmitter = Callable[[RunEvent], Awaitable[None]]
-RouteKey = tuple[str, OutputMode]
-_JSON_OBJECT_ADAPTER = TypeAdapter(dict[str, Any])
 
-_AGENT_INSTRUCTIONS = (
-    "先调用 load_capability 加载当前唯一可用的 Capability。"
-    "加载成功后，仅依据已加载 Skill instructions 与当前输出 schema 生成最终结果。"
-    "不要输出分析过程、Capability 内容或与结果无关的额外文本。"
+_RUN2_INSTRUCTIONS = (
+    "根据 routing_result 中的材料类型，结合当前可用 Capability 的 ID 和 description "
+    "选择最匹配的一个业务 Skill。匹配时必须调用一次 load_capability 加载该 Skill，"
+    "并严格依据加载后的完整 instructions 处理 document。不得加载多个 Capability。"
+    "没有匹配业务 Skill 时，不调用 load_capability，直接返回已识别但暂不支持的自然语言结果。"
+    "最终输出始终是原始字符串，不要添加平台级包装。"
 )
 
 
@@ -66,16 +55,19 @@ class RuntimeRunResult[OutputT]:
     usage_delta: UsageSnapshot
     loaded_capabilities: set[str]
     model_request_count: int
+    raw_output: str | None = None
 
 
-type BusinessRuntimeRunResult = (
-    RuntimeRunResult[dict[str, Any]] | RuntimeRunResult[str]
-)
+type BusinessRuntimeRunResult = RuntimeRunResult[str]
 
 
 class CapabilityLoadError(RuntimeError):
     def __init__(self, expected_capability_id: str) -> None:
         super().__init__(f"required capability was not loaded: {expected_capability_id}")
+
+
+class SkillSelectionError(RuntimeError):
+    """Raised when Run2 loads more than one business Skill."""
 
 
 class _RunEventTranslator:
@@ -98,8 +90,6 @@ class _RunEventTranslator:
         self._settled_usage = usage_before
         self._capability_id_by_tool_call_id: dict[str, str] = {}
         self._pending_model_request = False
-        self._thinking_emitted = False
-        self._last_json_snapshot: dict[str, Any] | None = None
 
     async def __call__(
         self,
@@ -107,11 +97,10 @@ class _RunEventTranslator:
         events: AsyncIterable[AgentStreamEvent],
     ) -> None:
         saw_model_stream_event = False
-        streamed_tool_parts: dict[int, ToolCallPart | ToolCallPartDelta] = {}
         async for event in events:
             if isinstance(
                 event,
-                PartStartEvent | PartDeltaEvent | PartEndEvent | FinalResultEvent,
+                PartStartEvent | PartDeltaEvent | FinalResultEvent,
             ):
                 saw_model_stream_event = True
             if isinstance(event, FunctionToolCallEvent) and isinstance(
@@ -126,21 +115,7 @@ class _RunEventTranslator:
                 LoadCapabilityReturnPart,
             ):
                 await self._handle_capability_loaded(ctx, event)
-            elif not self._thinking_emitted and self._is_thinking_event(event):
-                self._thinking_emitted = True
-                await self.emit(
-                    RunEvent(
-                        run_id=self.run_id,
-                        event_type="stage.started",
-                        stage=self.stage,
-                        status="running",
-                        message="模型正在推理",
-                    )
-                )
-
-            if self.result_format == "json":
-                await self._handle_json_output_event(event, streamed_tool_parts)
-            elif self.result_format in {"markdown", "text"}:
+            if self.result_format == "text":
                 await self._handle_text_output_event(event)
 
         if saw_model_stream_event:
@@ -168,77 +143,6 @@ class _RunEventTranslator:
                 data=PublicEventData(capability_id=capability_id),
             )
         )
-
-    @staticmethod
-    def _is_thinking_event(event: AgentStreamEvent) -> bool:
-        return (
-            isinstance(event, PartStartEvent) and isinstance(event.part, ThinkingPart)
-        ) or (
-            isinstance(event, PartDeltaEvent)
-            and isinstance(event.delta, ThinkingPartDelta)
-        )
-
-    async def _handle_json_output_event(
-        self,
-        event: AgentStreamEvent,
-        streamed_tool_parts: dict[int, ToolCallPart | ToolCallPartDelta],
-    ) -> None:
-        part: ToolCallPart | None = None
-        if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):
-            streamed_tool_parts[event.index] = event.part
-            part = event.part
-        elif isinstance(event, PartDeltaEvent) and isinstance(
-            event.delta,
-            ToolCallPartDelta,
-        ):
-            current = streamed_tool_parts.get(event.index)
-            if current is not None:
-                updated = event.delta.apply(current)
-                if isinstance(updated, ToolCallPart | ToolCallPartDelta):
-                    streamed_tool_parts[event.index] = updated
-                    if isinstance(updated, ToolCallPart):
-                        part = updated
-        elif isinstance(event, PartEndEvent) and isinstance(event.part, ToolCallPart):
-            streamed_tool_parts[event.index] = event.part
-            part = event.part
-
-        if part is None or isinstance(part, LoadCapabilityCallPart):
-            return
-        snapshot = self._validate_partial_json_object(part)
-        if snapshot is None or snapshot == self._last_json_snapshot:
-            return
-        self._last_json_snapshot = snapshot
-        await self.emit(
-            RunEvent(
-                run_id=self.run_id,
-                event_type="output.snapshot",
-                stage="extraction",
-                status="running",
-                message="正在生成 JSON",
-                data=PublicEventData(
-                    result_format="json",
-                    partial=True,
-                    result=snapshot,
-                ),
-            )
-        )
-
-    @staticmethod
-    def _validate_partial_json_object(part: ToolCallPart) -> dict[str, Any] | None:
-        try:
-            if isinstance(part.args, dict):
-                envelope = _JSON_OBJECT_ADAPTER.validate_python(part.args)
-            else:
-                envelope = _JSON_OBJECT_ADAPTER.validate_json(
-                    part.args_as_json_str(),
-                    experimental_allow_partial="trailing-strings",
-                )
-        except ValidationError:
-            return None
-        response = envelope.get("response")
-        if not isinstance(response, dict):
-            return None
-        return _JSON_OBJECT_ADAPTER.validate_python(response)
 
     async def _handle_text_output_event(self, event: AgentStreamEvent) -> None:
         delta: str | None = None
@@ -297,73 +201,34 @@ class PydanticFetchRuntime:
         self,
         model: Model,
         skill_registry: SkillRegistry,
-        route_table: FetchRouteTable,
-        retries: int,
+        runtime_registry: SkillRuntimeRegistry,
+        tool_retries: int,
+        snapshot_fingerprint: str | None = None,
     ) -> None:
-        self._intent_skill_id = route_table.intent_skill
-        self._intent_agent: Agent[None, FetchDecision] = self._create_agent(
-            model=model,
-            skill_registry=skill_registry,
-            skill_id=route_table.intent_skill,
-            output_type=cast(OutputSpec[FetchDecision], [RouteDecision, RespondDecision]),
-            name="fetch_intent_agent",
-            retries=retries,
-        )
-        self._json_agents: dict[str, Agent[None, dict[str, Any]]] = {}
-        self._text_agents: dict[str, Agent[None, str]] = {}
-        self._registered_routes: set[RouteKey] = set()
-
-        unique_routes: dict[str, FetchRoute] = {}
-        for material_type in sorted(route_table.covered_types, key=lambda item: item.value):
-            try:
-                route = route_table.select(material_type)
-            except UnsupportedMaterialTypeError:
-                continue
-            self._registered_routes.add(self._route_key(route))
-            existing = unique_routes.get(route.skill_id)
-            if existing is not None and existing.output_mode != route.output_mode:
-                raise ValueError("business Skill is mapped to multiple output modes")
-            unique_routes[route.skill_id] = route
-
-        for skill_id, route in sorted(unique_routes.items()):
-            name = f"fetch_{skill_id.replace('-', '_')}_agent"
-            if route.output_mode == "json":
-                self._json_agents[skill_id] = self._create_agent(
-                    model=model,
-                    skill_registry=skill_registry,
-                    skill_id=skill_id,
-                    output_type=dict[str, Any],
-                    name=name,
-                    retries=retries,
-                )
-            else:
-                self._text_agents[skill_id] = self._create_agent(
-                    model=model,
-                    skill_registry=skill_registry,
-                    skill_id=skill_id,
-                    output_type=str,
-                    name=name,
-                    retries=retries,
-                )
-
-    @staticmethod
-    def _create_agent[AgentOutputT](
-        *,
-        model: Model,
-        skill_registry: SkillRegistry,
-        skill_id: str,
-        output_type: OutputSpec[AgentOutputT],
-        name: str,
-        retries: int,
-    ) -> Agent[None, AgentOutputT]:
-        return Agent(
+        self.snapshot_fingerprint = snapshot_fingerprint
+        self._intent_skill_id = skill_registry.intent_skill_id
+        if runtime_registry.intent_skill_id != self._intent_skill_id:
+            raise ValueError("intent Skill snapshot is inconsistent")
+        self._business_skill_ids = frozenset(skill_registry.enabled_business_skill_ids)
+        self._intent_agent: Agent[None, str] = Agent(
             model,
-            output_type=output_type,
-            instructions=_AGENT_INSTRUCTIONS,
-            name=name,
-            retries=retries,
-            capabilities=[skill_registry.for_run(skill_id)],
+            output_type=str,
+            instructions=skill_registry.instructions(self._intent_skill_id),
+            name="fetch_intent_agent",
+            retries={"tools": tool_retries, "output": 0},
         )
+        self._extraction_agent: Agent[None, str] = Agent(
+            model,
+            output_type=str,
+            instructions=_RUN2_INSTRUCTIONS,
+            name="fetch_business_agent",
+            retries={"tools": tool_retries, "output": 0},
+            capabilities=[skill_registry.enabled_business_capabilities()],
+        )
+
+    @property
+    def enabled_business_skill_ids(self) -> frozenset[str]:
+        return self._business_skill_ids
 
     async def run_intent(
         self,
@@ -374,7 +239,7 @@ class PydanticFetchRuntime:
         emit: EventEmitter,
         run_id: UUID | None = None,
     ) -> RuntimeRunResult[FetchDecision]:
-        return await self._run_agent(
+        raw_result = await self._run_agent(
             agent=self._intent_agent,
             prompt=prompt,
             thinking_level=thinking_level,
@@ -382,49 +247,44 @@ class PydanticFetchRuntime:
             emit=emit,
             stage="intent",
             run_id=run_id,
-            expected_capability_id=self._intent_skill_id,
+            capability_policy="none",
+        )
+        return RuntimeRunResult(
+            output=parse_intent_output(raw_result.output),
+            usage_delta=raw_result.usage_delta,
+            loaded_capabilities=raw_result.loaded_capabilities,
+            model_request_count=raw_result.model_request_count,
+            raw_output=raw_result.output,
         )
 
     async def run_extraction(
         self,
         *,
-        route: FetchRoute,
-        prompt: str,
+        routing_result: str,
+        document: str,
         thinking_level: ThinkingLevel,
         usage: RunUsage,
         emit: EventEmitter,
         run_id: UUID | None = None,
-    ) -> BusinessRuntimeRunResult:
-        if self._route_key(route) not in self._registered_routes:
-            raise ValueError("route is not a registered route for this runtime")
-        if route.output_mode == "json":
-            agent = self._json_agents.get(route.skill_id)
-            if agent is None:
-                raise ValueError("route is not a registered route for this runtime")
-            return await self._run_agent(
-                agent=agent,
-                prompt=prompt,
-                thinking_level=thinking_level,
-                usage=usage,
-                emit=emit,
-                stage="extraction",
-                run_id=run_id,
-                expected_capability_id=route.skill_id,
-                result_format=route.output_mode,
-            )
-        agent = self._text_agents.get(route.skill_id)
-        if agent is None:
-            raise ValueError("route is not a registered route for this runtime")
+    ) -> RuntimeRunResult[str]:
+        prompt = (
+            "<routing_result>\n"
+            f"{routing_result}\n"
+            "</routing_result>\n\n"
+            "<document>\n"
+            f"{document}\n"
+            "</document>"
+        )
         return await self._run_agent(
-            agent=agent,
+            agent=self._extraction_agent,
             prompt=prompt,
             thinking_level=thinking_level,
             usage=usage,
             emit=emit,
             stage="extraction",
             run_id=run_id,
-            expected_capability_id=route.skill_id,
-            result_format=route.output_mode,
+            capability_policy="zero_or_one",
+            result_format="text",
         )
 
     @staticmethod
@@ -437,7 +297,7 @@ class PydanticFetchRuntime:
         emit: EventEmitter,
         stage: StageName,
         run_id: UUID | None,
-        expected_capability_id: str,
+        capability_policy: Literal["none", "zero_or_one"],
         result_format: ResultFormat | None = None,
     ) -> RuntimeRunResult[AgentOutputT]:
         resolved_run_id = run_id or uuid4()
@@ -448,6 +308,15 @@ class PydanticFetchRuntime:
             emit=emit,
             usage_before=usage_before,
             result_format=result_format,
+        )
+        await emit(
+            RunEvent(
+                run_id=resolved_run_id,
+                event_type="stage.started",
+                stage=stage,
+                status="running",
+                message="意图识别中" if stage == "intent" else "结构化提取中",
+            )
         )
         try:
             result = await agent.run(
@@ -462,12 +331,10 @@ class PydanticFetchRuntime:
             raise
         await translator.finalize(UsageSnapshot.from_usage(usage))
         usage_delta = UsageSnapshot.from_usage(usage).delta_from(usage_before)
-        if (
-            translator.loaded_capabilities != {expected_capability_id}
-            or translator.capability_loaded_request_count is None
-            or usage.requests <= translator.capability_loaded_request_count
-        ):
-            raise CapabilityLoadError(expected_capability_id)
+        if capability_policy == "none" and translator.loaded_capabilities:
+            raise SkillSelectionError("Run1 must not load a Capability")
+        if capability_policy == "zero_or_one" and len(translator.loaded_capabilities) > 1:
+            raise SkillSelectionError("Run2 must not load multiple business Skills")
         return RuntimeRunResult(
             output=result.output,
             usage_delta=usage_delta,
@@ -475,6 +342,57 @@ class PydanticFetchRuntime:
             model_request_count=usage_delta.requests,
         )
 
-    @staticmethod
-    def _route_key(route: FetchRoute) -> RouteKey:
-        return route.skill_id, route.output_mode
+
+
+@dataclass(frozen=True, slots=True)
+class FetchRuntimeSnapshot:
+    fingerprint: str
+    runtime: PydanticFetchRuntime
+    runtime_registry: SkillRuntimeRegistry
+    skill_registry: SkillRegistry
+
+
+class FetchRuntimeProvider:
+    """Builds one immutable Pydantic runtime per active Skill fingerprint."""
+
+    def __init__(
+        self,
+        *,
+        model: Model,
+        workspace: SkillWorkspace,
+        tool_retries: int,
+    ) -> None:
+        self._model = model
+        self._workspace = workspace
+        self._tool_retries = tool_retries
+        self._lock = asyncio.Lock()
+        self._snapshot: FetchRuntimeSnapshot | None = None
+
+    async def get_snapshot(self) -> FetchRuntimeSnapshot:
+        workspace_snapshot = await self._workspace.get_snapshot()
+        if (
+            self._snapshot is not None
+            and self._snapshot.fingerprint == workspace_snapshot.fingerprint
+        ):
+            return self._snapshot
+        async with self._lock:
+            workspace_snapshot = await self._workspace.get_snapshot()
+            if (
+                self._snapshot is not None
+                and self._snapshot.fingerprint == workspace_snapshot.fingerprint
+            ):
+                return self._snapshot
+            runtime = PydanticFetchRuntime(
+                model=self._model,
+                skill_registry=workspace_snapshot.skill_registry,
+                runtime_registry=workspace_snapshot.runtime_registry,
+                tool_retries=self._tool_retries,
+                snapshot_fingerprint=workspace_snapshot.fingerprint,
+            )
+            self._snapshot = FetchRuntimeSnapshot(
+                fingerprint=workspace_snapshot.fingerprint,
+                runtime=runtime,
+                runtime_registry=workspace_snapshot.runtime_registry,
+                skill_registry=workspace_snapshot.skill_registry,
+            )
+            return self._snapshot

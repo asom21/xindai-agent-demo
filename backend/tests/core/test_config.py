@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import SecretStr
 from pytest import MonkeyPatch, mark
 
@@ -18,17 +20,25 @@ def test_settings_start_without_model_key(monkeypatch: MonkeyPatch) -> None:
     assert str(settings.deepseek_base_url).rstrip("/") == "https://api.deepseek.com"
     assert settings.sse_heartbeat_interval_ms == 5_000
     assert settings.sse_stale_after_ms == 20_000
+    backend_root = Path(__file__).resolve().parents[2]
+    assert settings.fetch_builtin_skills_path == backend_root / "skills" / "fetch"
+    assert settings.fetch_active_skills_path == backend_root / "agent-skills" / "fetch"
 
 
-def test_settings_parse_cors_and_fetch_agent_retries(monkeypatch: MonkeyPatch) -> None:
+def test_settings_parse_cors_and_phase_retry_settings(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("CORS_ORIGINS", '["http://localhost:5173"]')
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
-        fetch_agent_retries=4,
+        fetch_tool_retries=2,
+        deepseek_http_max_retries=5,
     )
 
     assert settings.cors_origins == ["http://localhost:5173"]
-    assert settings.fetch_agent_retries == 4
+    assert settings.fetch_tool_retries == 2
+    assert settings.deepseek_http_max_retries == 5
+    assert "fetch_intent_output_retries" not in Settings.model_fields
+    assert "fetch_agent_retries" not in Settings.model_fields
+    assert "fetch_extraction_output_retries" not in Settings.model_fields
     assert {
         "run_request_limit",
         "run_total_token_limit",
@@ -41,15 +51,31 @@ def test_settings_accept_validation_aliases_in_direct_construction() -> None:
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         CORS_ORIGINS='["http://localhost:5173"]',  # pyright: ignore[reportCallIssue]
-        FETCH_AGENT_RETRIES=5,  # pyright: ignore[reportCallIssue]
+        FETCH_TOOL_RETRIES=0,  # pyright: ignore[reportCallIssue]
+        DEEPSEEK_HTTP_MAX_RETRIES=1,  # pyright: ignore[reportCallIssue]
         SSE_HEARTBEAT_INTERVAL_MS=1_500,  # pyright: ignore[reportCallIssue]
         SSE_STALE_AFTER_MS=9_000,  # pyright: ignore[reportCallIssue]
     )
 
     assert settings.cors_origins == ["http://localhost:5173"]
-    assert settings.fetch_agent_retries == 5
+    assert settings.fetch_tool_retries == 0
+    assert settings.deepseek_http_max_retries == 1
     assert settings.sse_heartbeat_interval_ms == 1_500
     assert settings.sse_stale_after_ms == 9_000
+
+
+def test_settings_resolve_relative_and_absolute_skill_directories(tmp_path: Path) -> None:
+    absolute_active = tmp_path / "active-skills"
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        fetch_builtin_skills_dir="custom/builtin",
+        fetch_active_skills_dir=absolute_active,
+    )
+
+    assert settings.fetch_builtin_skills_path == (
+        Path(__file__).resolve().parents[2] / "custom" / "builtin"
+    )
+    assert settings.fetch_active_skills_path == absolute_active.resolve()
 
 
 def test_settings_hide_model_key_from_repr() -> None:

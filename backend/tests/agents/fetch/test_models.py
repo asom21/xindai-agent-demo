@@ -1,96 +1,51 @@
-from collections import UserDict
-
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from app.agents.fetch import models as fetch_models
 from app.agents.fetch.models import (
-    DirectAnswerReason,
     FetchBusinessResult,
     FetchDecision,
     FetchRunRequest,
     IntentResult,
-    MaterialType,
-    ModelDirectAnswerResult,
-    OtherTag,
-    RespondDecision,
     RouteDecision,
     ThinkingLevel,
 )
 
 
-def test_intent_tags_are_only_allowed_for_other() -> None:
-    with pytest.raises(ValidationError, match="tags"):
-        IntentResult.model_validate(
-            {
-                "document_type": MaterialType.BALANCE_SHEET,
-                "tags": ["财务信息"],
-                "confidence": 0.9,
-                "reason_summary": "材料属于资产负债表",
-            }
-        )
-
-
-def test_intent_tags_cannot_bypass_validation_with_mapping_input() -> None:
-    with pytest.raises(ValidationError, match="tags"):
-        IntentResult.model_validate(
-            UserDict(
-                {
-                    "document_type": MaterialType.BALANCE_SHEET,
-                    "tags": [OtherTag.FINANCIAL_INFORMATION],
-                    "confidence": 0.9,
-                    "reason_summary": "材料属于资产负债表",
-                }
-            )
-        )
-
-
-@pytest.mark.parametrize("tag", [OtherTag.FINANCIAL_INFORMATION, "财务信息"])
-def test_other_intent_accepts_typed_or_string_tag(tag: OtherTag | str) -> None:
-    result = IntentResult.model_validate(
-        {
-            "document_type": "other",
-            "tags": [tag],
-            "confidence": 0.9,
-            "reason_summary": "其他材料",
-        }
+def test_intent_model_accepts_config_driven_type_and_tag_without_business_enum() -> None:
+    result = IntentResult(
+        document_type="Future_Document",
+        tag="未来标签",
     )
 
-    assert result.tags == [OtherTag.FINANCIAL_INFORMATION]
+    assert result.document_type == "Future_Document"
+    assert result.tag == "未来标签"
+
+
+@pytest.mark.parametrize("document_type", ["", "other type", "1Document", "材料"])
+def test_intent_model_rejects_invalid_stable_type_id(document_type: str) -> None:
+    with pytest.raises(ValidationError, match="document_type"):
+        IntentResult(
+            document_type=document_type,
+            tag="",
+        )
 
 
 @pytest.mark.parametrize(
-    "document_text",
+    "message",
     ["普通材料文本", "# Markdown 标题\n\n材料正文", '{"rows":[1,2,3]}'],
 )
-def test_fetch_request_accepts_any_document_text(document_text: str) -> None:
-    request = FetchRunRequest(message="提取", document_text=document_text)
+def test_fetch_request_accepts_any_non_blank_message(message: str) -> None:
+    request = FetchRunRequest(message=message)
 
-    assert request.document_text == document_text
+    assert request.message == message
     assert request.thinking_level is ThinkingLevel.LOW
 
 
 @pytest.mark.parametrize("message", ["", "   ", "\u2003\t\r\n"])
 def test_fetch_request_rejects_blank_message(message: str) -> None:
     with pytest.raises(ValidationError, match="message"):
-        FetchRunRequest(message=message, document_text="有效材料")
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
-        ({}, None),
-        ({"document_text": None}, None),
-        ({"document_text": ""}, ""),
-        ({"document_text": "   "}, "   "),
-    ],
-)
-def test_fetch_request_allows_missing_null_or_blank_document_text(
-    payload: dict[str, object],
-    expected: str | None,
-) -> None:
-    request = FetchRunRequest.model_validate({"message": "你好", **payload})
-
-    assert request.document_text == expected
+        FetchRunRequest(message=message)
 
 
 def test_fetch_request_has_no_application_message_length_limit() -> None:
@@ -99,81 +54,94 @@ def test_fetch_request_has_no_application_message_length_limit() -> None:
     assert FetchRunRequest(message=message).message == message
 
 
-def test_fetch_decision_is_a_discriminated_union() -> None:
+def test_fetch_decision_is_route_only() -> None:
     schema = TypeAdapter[FetchDecision](FetchDecision).json_schema()
 
-    assert schema["discriminator"]["propertyName"] == "decision"
-    assert len(schema["oneOf"]) == 2
+    assert schema["properties"]["decision"]["const"] == "route"
+    assert "oneOf" not in schema
 
 
-def test_fetch_decision_respond_reason_excludes_router_only_reason() -> None:
-    schema = TypeAdapter[FetchDecision](FetchDecision).json_schema()
-    response_ref = schema["$defs"]["RespondDecision"]["properties"]["response"]["$ref"]
-    response_name = response_ref.rsplit("/", maxsplit=1)[-1]
-    reason_schema = schema["$defs"][response_name]["properties"]["reason"]
-    if reason_ref := reason_schema.get("$ref"):
-        reason_name = reason_ref.rsplit("/", maxsplit=1)[-1]
-        reason_schema = schema["$defs"][reason_name]
-
-    assert set(reason_schema["enum"]) == {"chat", "missing_document", "out_of_scope"}
-
-
-def test_fetch_decision_parses_route_and_direct_answer() -> None:
+def test_fetch_decision_parses_route() -> None:
     adapter = TypeAdapter[FetchDecision](FetchDecision)
     route = adapter.validate_python(
         {
             "decision": "route",
             "intent": {
                 "document_type": "Balance_Sheet",
-                "confidence": 0.99,
-                "reason_summary": "资产负债表",
-            },
-        }
-    )
-    respond = adapter.validate_python(
-        {
-            "decision": "respond",
-            "response": {
-                "reason": "chat",
-                "answer": "我可以帮助识别并提取材料。",
+                "tag": "",
             },
         }
     )
 
     assert isinstance(route, RouteDecision)
-    assert route.intent.document_type is MaterialType.BALANCE_SHEET
-    assert isinstance(respond, RespondDecision)
-    assert isinstance(respond.response, ModelDirectAnswerResult)
+    assert route.intent.document_type == "Balance_Sheet"
+    assert route.intent.tag == ""
 
 
-def test_model_respond_decision_rejects_router_only_unsupported_reason() -> None:
-    with pytest.raises(ValidationError, match="unsupported_material"):
-        RespondDecision.model_validate(
+@pytest.mark.parametrize(
+    "raw_output",
+    [
+        "not json",
+        '```json\n{"document_type":"other","tag":""}\n```',
+        '{"document_type":"other"}',
+        '{"document_type":"other","tag":"","extra":true}',
+        '{"document_type":1,"tag":""}',
+        '[{"document_type":"other","tag":""}]',
+    ],
+)
+def test_parse_intent_output_rejects_non_contract_text(raw_output: str) -> None:
+    with pytest.raises(ValueError, match="intent output"):
+        fetch_models.parse_intent_output(raw_output)
+
+
+def test_parse_intent_output_wraps_original_classification_as_route() -> None:
+    raw_output = '{"document_type":"Future_Document","tag":"未来标签"}'
+
+    decision = fetch_models.parse_intent_output(raw_output)
+
+    assert decision.model_dump() == {
+        "decision": "route",
+        "intent": {
+            "document_type": "Future_Document",
+            "tag": "未来标签",
+        },
+    }
+
+
+def test_route_decision_rejects_legacy_selected_skill_id() -> None:
+    with pytest.raises(ValidationError, match="selected_skill_id"):
+        RouteDecision.model_validate(
             {
-                "response": {
-                    "reason": DirectAnswerReason.UNSUPPORTED_MATERIAL,
-                    "answer": "当前未配置该材料类型",
-                }
+                "decision": "route",
+                "selected_skill_id": "balance-sheet-extraction",
+                "intent": {
+                    "document_type": "Balance_Sheet",
+                    "tag": "",
+                },
             }
         )
 
 
-def test_fetch_request_no_longer_accepts_document_payload() -> None:
-    with pytest.raises(ValidationError, match="document_payload"):
+@pytest.mark.parametrize(
+    ("legacy_field", "legacy_value"),
+    [("document_payload", {"legacy": True}), ("document_text", "有效材料")],
+)
+def test_fetch_request_rejects_legacy_document_fields(
+    legacy_field: str,
+    legacy_value: object,
+) -> None:
+    with pytest.raises(ValidationError, match=legacy_field):
         FetchRunRequest.model_validate(
             {
                 "message": "提取",
-                "document_text": "有效材料",
-                "document_payload": {"legacy": True},
+                legacy_field: legacy_value,
             }
         )
 
 
-def test_fetch_business_result_is_generic_json_object_or_string() -> None:
+def test_fetch_business_result_is_string_only() -> None:
     adapter = TypeAdapter[FetchBusinessResult](FetchBusinessResult)
-    json_result = {"status": "success", "arbitrary": {"future_skill": True}}
 
-    assert adapter.validate_python(json_result) == json_result
     assert adapter.validate_python("原始文本结果") == "原始文本结果"
     with pytest.raises(ValidationError):
-        adapter.validate_python(["顶层数组不在合同内"])
+        adapter.validate_python({"status": "success"})

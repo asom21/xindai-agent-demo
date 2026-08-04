@@ -1,7 +1,9 @@
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
+import yaml
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai_harness.skills import Skills
@@ -12,8 +14,15 @@ class SkillMetadata(BaseModel):
 
     id: str
     description: str
-    enabled: Literal[True] = True
+    role: Literal["intent", "business"]
+    enabled: bool
     content_hash: str
+
+
+@dataclass(frozen=True)
+class _SkillSource:
+    metadata: SkillMetadata
+    body: str
 
 
 def _read_skill_hashes(skill_root: Path) -> dict[str, str]:
@@ -47,6 +56,36 @@ def _collect_leaf_descriptions(capability: Skills) -> dict[str, str]:
     return descriptions
 
 
+def _read_frontmatter(skill_file: Path) -> tuple[dict[str, object], str]:
+    lines = skill_file.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0] != "---":
+        raise ValueError(f"Skill file must start with frontmatter: {skill_file}")
+    try:
+        closing = next(index for index, line in enumerate(lines[1:], 1) if line == "---")
+    except StopIteration:
+        raise ValueError(f"Skill frontmatter is not closed: {skill_file}") from None
+    raw = yaml.safe_load("\n".join(lines[1:closing]))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Skill frontmatter must be a mapping: {skill_file}")
+    body = "\n".join(lines[closing + 1 :]).strip()
+    return cast(dict[str, object], raw), body
+
+
+def _skill_runtime_metadata(
+    frontmatter: dict[str, object],
+    skill_id: str,
+) -> tuple[Literal["intent", "business"], bool]:
+    metadata = frontmatter.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Skill runtime metadata is missing for {skill_id}")
+    typed_metadata = cast(dict[str, object], metadata)
+    role = typed_metadata.get("role")
+    enabled = typed_metadata.get("enabled")
+    if role not in {"intent", "business"} or not isinstance(enabled, bool):
+        raise ValueError(f"Skill runtime metadata is invalid for {skill_id}")
+    return cast(Literal["intent", "business"], role), enabled
+
+
 class SkillRegistry:
     def __init__(self, skill_root: Path) -> None:
         resolved_root = skill_root.resolve(strict=True)
@@ -60,6 +99,29 @@ class SkillRegistry:
                 "Harness skill ids do not match skill files: "
                 f"capabilities={sorted(descriptions)}, files={sorted(before_hashes)}"
             )
+
+        sources: dict[str, _SkillSource] = {}
+        for skill_id, description in descriptions.items():
+            frontmatter, body = _read_frontmatter(resolved_root / skill_id / "SKILL.md")
+            role, enabled = _skill_runtime_metadata(frontmatter, skill_id)
+            sources[skill_id] = _SkillSource(
+                metadata=SkillMetadata(
+                    id=skill_id,
+                    description=description,
+                    role=role,
+                    enabled=enabled,
+                    content_hash=before_hashes[skill_id],
+                ),
+                body=body,
+            )
+
+        enabled_intents = [
+            skill_id
+            for skill_id, source in sources.items()
+            if source.metadata.role == "intent" and source.metadata.enabled
+        ]
+        if len(enabled_intents) != 1:
+            raise ValueError("exactly one enabled intent Skill is required")
 
         run_capabilities: dict[str, Skills] = {}
         run_ids: set[str] = set()
@@ -92,14 +154,9 @@ class SkillRegistry:
         if set(descriptions) != set(after_hashes) or set(descriptions) != run_ids:
             raise RuntimeError("Skill registry snapshot ids are inconsistent")
 
-        self._metadata = tuple(
-            SkillMetadata(
-                id=skill_id,
-                description=descriptions[skill_id],
-                content_hash=after_hashes[skill_id],
-            )
-            for skill_id in sorted(descriptions)
-        )
+        self._root = resolved_root
+        self._sources = sources
+        self._metadata = tuple(sources[skill_id].metadata for skill_id in sorted(sources))
         self._run_capabilities = run_capabilities
 
     def list_metadata(self) -> tuple[SkillMetadata, ...]:
@@ -110,3 +167,31 @@ class SkillRegistry:
             return self._run_capabilities[skill_id]
         except KeyError:
             raise KeyError(f"Unknown skill: {skill_id}") from None
+
+    @property
+    def intent_skill_id(self) -> str:
+        return next(
+            item.id
+            for item in self._metadata
+            if item.role == "intent" and item.enabled
+        )
+
+    @property
+    def enabled_business_skill_ids(self) -> tuple[str, ...]:
+        return tuple(
+            item.id
+            for item in self._metadata
+            if item.role == "business" and item.enabled
+        )
+
+    def instructions(self, skill_id: str) -> str:
+        try:
+            return self._sources[skill_id].body
+        except KeyError:
+            raise KeyError(f"Unknown skill: {skill_id}") from None
+
+    def enabled_business_capabilities(self) -> Skills:
+        return Skills(self._root, include=self.enabled_business_skill_ids)
+
+    def business_capabilities(self) -> Skills:
+        return self.enabled_business_capabilities()

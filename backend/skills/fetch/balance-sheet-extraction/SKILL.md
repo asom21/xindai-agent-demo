@@ -1,6 +1,9 @@
 ---
 name: balance-sheet-extraction
-description: 按原始资产负债表 Skill 合同完整提取多年度财务数据并输出标准 JSON。
+description: 处理Balance_Sheet资产负债表，完整提取多年度资产、负债和所有者权益数据。
+metadata:
+  role: business
+  enabled: true
 ---
 
 

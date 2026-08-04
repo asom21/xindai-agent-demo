@@ -12,7 +12,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.agents.contracts import ErrorEnvelope
-from app.agents.fetch.router import FetchRouteTable
 from app.agents.fetch.runner import FetchAgentRunner
 from app.agents.registry import AgentRegistry
 from app.api.routes import create_api_router
@@ -24,8 +23,8 @@ from app.core.errors import (
 from app.core.services import AppServices
 from app.observability.tracing import TraceManager, configure_observability
 from app.runtime.model import ModelRuntime, create_model_runtime
-from app.runtime.pydantic_runtime import PydanticFetchRuntime
-from app.runtime.skills import SkillRegistry
+from app.runtime.pydantic_runtime import FetchRuntimeProvider, PydanticFetchRuntime
+from app.runtime.skill_workspace import SkillWorkspace
 from app.runtime.test_cases import TestCaseRegistry
 from app.stores.memory import InMemoryConversationStore, InMemoryRunStore
 
@@ -97,14 +96,16 @@ def create_app(*, services: AppServices | None = None) -> FastAPI:
 
 
 async def _build_default_services(settings: Settings) -> AppServices:
-    skill_registry = SkillRegistry(_BACKEND_ROOT / "skills" / "fetch")
+    skill_workspace = SkillWorkspace(
+        builtin_skill_root=settings.fetch_builtin_skills_path,
+        active_root=settings.fetch_active_skills_path,
+    )
+    skill_snapshot = await skill_workspace.get_snapshot()
+    skill_registry = skill_snapshot.skill_registry
     test_case_registry = TestCaseRegistry(
         _BACKEND_ROOT.parent / "examples" / "fetch-agent" / "test-cases"
     )
-    route_table = FetchRouteTable.load(_BACKEND_ROOT / "config" / "fetch-routes.yml")
-    route_table.validate_references(
-        skill_ids={metadata.id for metadata in skill_registry.list_metadata()},
-    )
+    runtime_registry = skill_snapshot.runtime_registry
     conversation_store = InMemoryConversationStore()
     run_store = InMemoryRunStore()
     observability_enabled = configure_observability(settings)
@@ -117,17 +118,17 @@ async def _build_default_services(settings: Settings) -> AppServices:
         )
         model_runtime = create_model_runtime(settings)
         pydantic_runtime: PydanticFetchRuntime | None = None
+        runtime_provider: FetchRuntimeProvider | None = None
         fetch_runner: FetchAgentRunner | None = None
         if model_runtime is not None:
-            pydantic_runtime = PydanticFetchRuntime(
-                model_runtime.model,
-                skill_registry,
-                route_table,
-                retries=settings.fetch_agent_retries,
+            runtime_provider = FetchRuntimeProvider(
+                model=model_runtime.model,
+                workspace=skill_workspace,
+                tool_retries=settings.fetch_tool_retries,
             )
+            pydantic_runtime = (await runtime_provider.get_snapshot()).runtime
             fetch_runner = FetchAgentRunner(
-                runtime=pydantic_runtime,
-                route_table=route_table,
+                runtime_provider=runtime_provider,
                 conversation_store=conversation_store,
                 run_store=run_store,
                 trace_manager=trace_manager,
@@ -139,10 +140,12 @@ async def _build_default_services(settings: Settings) -> AppServices:
             registry=AgentRegistry(startup_model=settings.deepseek_model),
             skill_registry=skill_registry,
             test_case_registry=test_case_registry,
-            route_table=route_table,
+            runtime_registry=runtime_registry,
             conversation_store=conversation_store,
             run_store=run_store,
             trace_manager=trace_manager,
+            skill_workspace=skill_workspace,
+            runtime_provider=runtime_provider,
             model_runtime=model_runtime,
             pydantic_runtime=pydantic_runtime,
             fetch_runner=fetch_runner,

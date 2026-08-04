@@ -21,6 +21,7 @@ EXPECTED_SKILLS = {
     "cash-flow-statement-extraction",
     "income-statement-extraction",
     "account-statement-extraction",
+    "id-card-extraction",
     "other-material-handling",
 }
 
@@ -367,7 +368,55 @@ def test_harness_scans_all_standard_skills(skill_root: Path) -> None:
         skill_file = skill_root / item.id / "SKILL.md"
         assert item.content_hash == sha256(skill_file.read_bytes()).hexdigest()
     assert all(item.enabled is True for item in metadata)
+    assert {item.id for item in metadata if item.role == "intent"} == {
+        "document-type-routing"
+    }
     assert isinstance(metadata, tuple)
+
+
+@pytest.mark.parametrize(
+    "metadata_block",
+    [
+        "",
+        "metadata:\n  enabled: true\n",
+        "metadata:\n  role: intent\n",
+        "metadata:\n  role: invalid\n  enabled: true\n",
+        "metadata:\n  role: intent\n  enabled: invalid\n",
+    ],
+)
+def test_registry_requires_explicit_valid_runtime_metadata_even_for_legacy_intent_id(
+    skill_root: Path,
+    tmp_path: Path,
+    metadata_block: str,
+) -> None:
+    copied_root = copytree(skill_root, tmp_path / "fetch")
+    skill_file = copied_root / "document-type-routing" / "SKILL.md"
+    content = skill_file.read_text(encoding="utf-8")
+    content = re.sub(
+        r"metadata:\n  role: intent\n  enabled: true\n",
+        metadata_block,
+        content,
+        count=1,
+    )
+    skill_file.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="runtime metadata"):
+        SkillRegistry(copied_root)
+
+
+def test_registry_exposes_all_enabled_business_skills_as_one_deferred_catalog(
+    skill_root: Path,
+) -> None:
+    registry = SkillRegistry(skill_root)
+    capability = registry.business_capabilities()
+    leaves: list[object] = []
+
+    capability.apply(leaves.append)
+
+    assert {cast(AbstractCapability[object], leaf).id for leaf in leaves} == (
+        EXPECTED_SKILLS - {"document-type-routing"}
+    )
+    assert all(cast(AbstractCapability[object], leaf).defer_loading for leaf in leaves)
 
 
 def test_registry_returns_single_skill_capability(skill_root: Path) -> None:
@@ -438,7 +487,7 @@ def test_unknown_skill_is_rejected(skill_root: Path) -> None:
         registry.for_run("missing-skill")
 
 
-def test_skill_library_has_only_six_standard_immediate_children(skill_root: Path) -> None:
+def test_skill_library_has_only_seven_standard_immediate_children(skill_root: Path) -> None:
     child_directories = {path.name for path in skill_root.iterdir() if path.is_dir()}
 
     assert child_directories == EXPECTED_SKILLS
@@ -459,75 +508,73 @@ def test_frontmatter_matches_directory_and_loads_without_warnings(skill_root: Pa
         Skills(skill_root)
 
 
-def test_document_type_routing_preserves_intent_contract(skill_root: Path) -> None:
-    content = _read_skill(skill_root, "document-type-routing")
-
-    assert all(material_type in content for material_type in MATERIAL_TYPES)
-    assert all(tag in content for tag in OTHER_TAGS)
-    assert "综合材料" in content and "优先" in content and "other" in content
-    assert "非 other" in content and "tags" in content and "空" in content
-    assert "IntentResult" in content
-    assert "confidence" in content and "0..1" in content
-    assert "禁止输出 Skill 路径" in content
-    assert "禁止输出 Tool ID" in content
-    assert "reason_summary" in content and "不是思维链" in content
-    assert "未定义类型" in content
-
-
-def test_document_type_routing_defines_route_and_respond_decisions(
+def test_document_type_routing_preserves_original_classifier_contract(
     skill_root: Path,
 ) -> None:
     content = _read_skill(skill_root, "document-type-routing")
 
-    for required_text in (
+    assert "银行业专业的文件识别分类助手" in content
+    assert "请通读用户提交的完整原始材料" in content
+    assert "核心判断原则" in content
+    assert "具体分类标准" in content
+    assert "other 类 tag" in content
+    assert "综合性材料" in content and "other" in content
+    for material_type in MATERIAL_TYPES:
+        assert material_type in content
+    for tag in OTHER_TAGS:
+        assert tag in content
+
+
+def test_document_type_routing_requires_one_bare_json_object(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "document-type-routing")
+
+    assert "请严格输出 JSON，不要输出解释、分析过程或 Markdown" in content
+    assert '"document_type": "分类编码",' in content
+    assert '"tag": ""' in content
+    assert '"document_type": "other",' in content
+    assert '"tag": "标签1,标签2"' in content
+    assert "，\n \"tag\"" not in content
+    assert "\n- \n" not in content
+
+
+def test_document_type_routing_has_no_platform_decision_or_direct_reply_contract(
+    skill_root: Path,
+) -> None:
+    content = _read_skill(skill_root, "document-type-routing")
+
+    for removed_text in (
         "FetchDecision",
         "RouteDecision",
         "RespondDecision",
-        "DirectAnswerResult",
+        "decision=route",
+        "decision=respond",
         "普通对话",
         "缺少材料",
-        "分析",
-        "报告",
-        "Python Router",
+        "selected_skill_id",
+        "confidence",
+        "reason_summary",
+        "Capability",
+        "Run2",
     ):
-        assert required_text in content
-    assert "decision=route" in content
-    assert "decision=respond" in content
+        assert removed_text not in content
 
 
-def test_document_type_routing_preserves_ticket_classification_evidence(skill_root: Path) -> None:
+def test_document_type_routing_uses_one_visible_current_input(skill_root: Path) -> None:
     content = _read_skill(skill_root, "document-type-routing")
 
-    for required_text in (
-        "增值税专用发票",
-        "增值税普通发票",
-        "购买方",
-        "销售方",
-        "税额",
-        "价税合计",
-        "通用机打发票",
-        "行业发票",
-        "付款方",
-        "收款方",
-        "项目名称",
-        "固定面额",
-        "小长方形",
-        "壹圆",
-        "伍圆",
-        "拾圆",
-        "出租汽车专用发票",
-        "车号",
-        "里程",
-        "中国铁路",
-        "出发站",
-        "到达站",
-        "车次",
-        "座位号",
-        "票价",
-    ):
-        assert required_text in content
+    assert "提交的完整原始材料" in content
+    assert "上传的文件" not in content
+    assert "可选文档正文" not in content
+    assert "document_text" not in content
 
-    assert "综合材料" in content and "附件" in content and "主分类" in content
+
+def test_document_type_routing_owns_the_material_type_catalog(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "document-type-routing")
+
+    assert "MaterialType 固定值" not in content
+    assert "只能从以下 14 个" not in content
+    assert all(material_type in content for material_type in MATERIAL_TYPES)
+    assert all(tag in content for tag in OTHER_TAGS)
 
 
 @pytest.mark.parametrize("skill_id", FINANCIAL_ROW_CONTRACTS)
@@ -602,6 +649,31 @@ def test_account_statement_contract_is_lossless_and_non_analytical(skill_root: P
     assert "必须100%完整识别" in content
     assert "禁止所有收支金额计算" in content
     assert "禁止数据分析" in content and "禁止资金汇总" in content
+
+
+def test_id_card_contract_keeps_fields_confidence_bbox_and_json_output(skill_root: Path) -> None:
+    content = _read_skill(skill_root, "id-card-extraction")
+
+    for required_text in (
+        "姓名",
+        "性别",
+        "民族",
+        "出生日期",
+        "住址",
+        "公民身份号码",
+        "签发机关",
+        "有效期限",
+        "confidence_score",
+        "core_fields",
+        "id_card_number",
+        "error_message",
+    ):
+        assert required_text in content
+    assert "[x1,y1,x2,y2]" in content
+    assert "90-100" in content and "0-49" in content
+    assert "整体置信度＜60" in content
+    assert "任意核心字段置信度＜70" in content
+    assert "仅输出纯净标准JSON" in content
 
 
 def test_other_material_contract_is_not_a_fallback_for_unsupported_types(skill_root: Path) -> None:

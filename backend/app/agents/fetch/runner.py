@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -11,22 +10,15 @@ from typing import Literal, Protocol
 from uuid import uuid4
 
 from pydantic import HttpUrl
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
-    DirectAnswerReason,
-    DirectAnswerResult,
     FetchDecision,
     FetchResult,
     FetchRunRequest,
-    IntentResult,
-    RespondDecision,
     ResultFormat,
     ThinkingLevel,
-)
-from app.agents.fetch.router import FetchRoute, FetchRouteTable
-from app.agents.fetch.router import (
-    UnsupportedMaterialTypeError as RouteUnsupportedMaterialTypeError,
 )
 from app.core.errors import (
     AppError,
@@ -34,6 +26,8 @@ from app.core.errors import (
     ExtractionRunFailedError,
     IntentRunFailedError,
     InternalError,
+    ModelServiceRequestError,
+    SkillSelectionFailedError,
 )
 from app.observability.tracing import TraceManager
 from app.runtime.events import (
@@ -47,9 +41,12 @@ from app.runtime.events import (
 from app.runtime.model import EffectiveThinking
 from app.runtime.pydantic_runtime import (
     BusinessRuntimeRunResult,
+    FetchRuntimeSnapshot,
     PydanticFetchRuntime,
     RuntimeRunResult,
+    SkillSelectionError,
 )
+from app.runtime.skill_runtime import SkillRuntimeRegistry
 from app.stores.memory import ConversationStore, RunStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,6 +65,10 @@ class _RuntimeMetadata(Protocol):
     usage_delta: UsageSnapshot
     loaded_capabilities: set[str]
     model_request_count: int
+
+
+class RuntimeSnapshotProvider(Protocol):
+    async def get_snapshot(self) -> FetchRuntimeSnapshot: ...
 
 
 @dataclass(slots=True)
@@ -105,10 +106,6 @@ class _ExternalEmitFailure(RuntimeError):
     pass
 
 
-def _result_format_for_route(route: FetchRoute) -> ResultFormat:
-    return route.output_mode
-
-
 def _duration_ms(started_at: float) -> float:
     return max((perf_counter() - started_at) * 1_000, 0.0)
 
@@ -131,16 +128,26 @@ class FetchAgentRunner:
     def __init__(
         self,
         *,
-        runtime: PydanticFetchRuntime,
-        route_table: FetchRouteTable,
+        runtime: PydanticFetchRuntime | None = None,
+        runtime_registry: SkillRuntimeRegistry | None = None,
+        runtime_provider: RuntimeSnapshotProvider | None = None,
         conversation_store: ConversationStore,
         run_store: RunStore,
         trace_manager: TraceManager,
         model_name: str,
         thinking_resolver: EffectiveThinkingResolver,
     ) -> None:
+        if runtime_provider is None and (runtime is None or runtime_registry is None):
+            raise ValueError(
+                "static runtime and runtime registry are required without a provider"
+            )
+        if runtime_provider is not None and (
+            runtime is not None or runtime_registry is not None
+        ):
+            raise ValueError("runtime provider cannot be combined with a static runtime")
         self._runtime = runtime
-        self._route_table = route_table
+        self._runtime_registry = runtime_registry
+        self._runtime_provider = runtime_provider
         self._conversation_store = conversation_store
         self._run_store = run_store
         self._trace_manager = trace_manager
@@ -162,6 +169,7 @@ class FetchAgentRunner:
         completion_persisted = False
 
         try:
+            runtime, _runtime_registry = await self._runtime_snapshot()
             effective_thinking = self._thinking_resolver.effective_thinking(
                 request.thinking_level
             )
@@ -264,6 +272,7 @@ class FetchAgentRunner:
 
                 current_stage = "intent"
                 decision_run = await self._run_intent(
+                    runtime=runtime,
                     record=record,
                     prompt=prompt,
                     request=request,
@@ -271,86 +280,28 @@ class FetchAgentRunner:
                     emit=emit,
                 )
                 decision = decision_run.output
-                if isinstance(decision, RespondDecision):
-                    direct_result = DirectAnswerResult.model_validate(
-                        decision.response.model_dump()
-                    )
-                    if direct_result.reason is DirectAnswerReason.UNSUPPORTED_MATERIAL:
-                        raise IntentRunFailedError()
-                    await self._emit(
-                        RunEvent(
-                            run_id=run_id,
-                            event_type="direct_answer.completed",
-                            stage="router",
-                            status="completed",
-                            message="已生成直接回复",
-                        ),
-                        emit,
-                    )
-                    return await complete(direct_result, result_format="text")
-                if self._document_is_blank(request.document_text):
-                    direct_result = self._missing_document_answer()
-                    await self._emit(
-                        RunEvent(
-                            run_id=run_id,
-                            event_type="direct_answer.completed",
-                            stage="router",
-                            status="completed",
-                            message="已生成材料补充说明",
-                        ),
-                        emit,
-                    )
-                    return await complete(direct_result, result_format="text")
-                intent = decision.intent
-                record.intent = intent
+                record.decision = decision
+                record.intent = decision.intent
                 await self._update_record(record)
                 await self._emit(
                     RunEvent(
                         run_id=run_id,
-                        event_type="intent.completed",
+                        event_type="decision.completed",
                         stage="intent",
                         status="completed",
-                        message=f"已识别 {intent.document_type.value}",
-                        data=PublicEventData(intent=intent),
+                        message="意图识别已完成",
+                        data=PublicEventData(decision=decision),
                     ),
                     emit,
                 )
-
-                current_stage = "router"
-                try:
-                    route = self._route_table.select(intent.document_type)
-                except RouteUnsupportedMaterialTypeError:
-                    direct_result = self._unsupported_material_answer(intent)
-                    await self._emit(
-                        RunEvent(
-                            run_id=run_id,
-                            event_type="direct_answer.completed",
-                            stage="router",
-                            status="completed",
-                            message="已生成材料支持说明",
-                        ),
-                        emit,
-                    )
-                    return await complete(direct_result, result_format="text")
-                record.selected_skill_id = route.skill_id
-                await self._update_record(record)
-                await self._emit(
-                    RunEvent(
-                        run_id=run_id,
-                        event_type="skill.selected",
-                        stage="router",
-                        status="completed",
-                        message=f"正在加载 {route.skill_id}",
-                        data=PublicEventData(skill_id=route.skill_id),
-                    ),
-                    emit,
-                )
-
+                if decision_run.raw_output is None:
+                    raise RuntimeError("Run1 raw intent output is missing")
                 current_stage = "extraction"
                 extraction_run = await self._run_extraction(
+                    runtime=runtime,
                     record=record,
-                    route=route,
-                    prompt=prompt,
+                    routing_result=decision_run.raw_output,
+                    document=request.message,
                     request=request,
                     progress=progress,
                     emit=emit,
@@ -368,7 +319,7 @@ class FetchAgentRunner:
 
                 return await complete(
                     extraction_run.output,
-                    result_format=_result_format_for_route(route),
+                    result_format="text",
                 )
         except asyncio.CancelledError as cancellation:
             if record is not None and not completion_persisted:
@@ -437,6 +388,7 @@ class FetchAgentRunner:
     async def _run_intent(
         self,
         *,
+        runtime: PydanticFetchRuntime,
         record: RunRecord,
         prompt: str,
         request: FetchRunRequest,
@@ -447,7 +399,7 @@ class FetchAgentRunner:
         usage_before = progress.usage_snapshot()
         try:
             progress.start_run()
-            result = await self._runtime.run_intent(
+            result = await runtime.run_intent(
                 prompt=prompt,
                 thinking_level=request.thinking_level,
                 usage=progress.usage,
@@ -456,7 +408,7 @@ class FetchAgentRunner:
             )
             self._verify_runtime_result(
                 result,
-                expected_capability=self._route_table.intent_skill,
+                allowed_capabilities=frozenset(),
                 usage_before=usage_before,
                 usage=progress.usage,
             )
@@ -476,6 +428,18 @@ class FetchAgentRunner:
                 usage=progress.usage_snapshot().delta_from(usage_before),
             )
             raise
+        except ModelHTTPError as error:
+            record.intent_stage = StageSnapshot(
+                name="intent",
+                status="failed",
+                duration_ms=_duration_ms(stage_started_at),
+                usage=progress.usage_snapshot().delta_from(usage_before),
+            )
+            self._log_model_http_error("intent", error)
+            raise ModelServiceRequestError(
+                status_code=error.status_code,
+                stage="intent",
+            ) from error
         except Exception as error:
             record.intent_stage = StageSnapshot(
                 name="intent",
@@ -497,47 +461,51 @@ class FetchAgentRunner:
     async def _run_extraction(
         self,
         *,
+        runtime: PydanticFetchRuntime,
         record: RunRecord,
-        route: FetchRoute,
-        prompt: str,
+        routing_result: str,
+        document: str,
         request: FetchRunRequest,
         progress: FetchRunProgress,
         emit: ExternalEmitter,
     ) -> BusinessRuntimeRunResult:
         stage_started_at = perf_counter()
         usage_before = progress.usage_snapshot()
-        extraction_started = False
+        selected_skill_id: str | None = None
 
         async def emit_extraction_event(event: RunEvent) -> None:
-            nonlocal extraction_started
-            if event.event_type in {"output.snapshot", "output.delta"}:
+            nonlocal selected_skill_id
+            if event.event_type == "output.delta":
                 await self._emit_external(emit, event)
                 return
             await self._emit(event, emit)
             if (
-                not extraction_started
-                and event.event_type == "capability.loaded"
+                event.event_type == "capability.loaded"
                 and event.data is not None
-                and event.data.capability_id == route.skill_id
+                and event.data.capability_id is not None
             ):
-                extraction_started = True
+                if selected_skill_id is not None and selected_skill_id != event.data.capability_id:
+                    raise SkillSelectionError("Run2 loaded multiple business Skills")
+                selected_skill_id = event.data.capability_id
+                record.selected_skill_id = selected_skill_id
+                await self._update_record(record)
                 await self._emit(
                     RunEvent(
                         run_id=record.run_id,
-                        event_type="stage.started",
-                        stage="extraction",
-                        status="running",
-                        message="正在执行结构化提取",
-                        data=PublicEventData(skill_id=route.skill_id),
+                        event_type="skill.selected",
+                        stage="router",
+                        status="completed",
+                        message=f"正在加载 {selected_skill_id}",
+                        data=PublicEventData(skill_id=selected_skill_id),
                     ),
                     emit,
                 )
 
         try:
             progress.start_run()
-            result = await self._runtime.run_extraction(
-                route=route,
-                prompt=prompt,
+            result = await runtime.run_extraction(
+                routing_result=routing_result,
+                document=document,
                 thinking_level=request.thinking_level,
                 usage=progress.usage,
                 emit=emit_extraction_event,
@@ -545,12 +513,10 @@ class FetchAgentRunner:
             )
             self._verify_runtime_result(
                 result,
-                expected_capability=route.skill_id,
+                allowed_capabilities=runtime.enabled_business_skill_ids,
                 usage_before=usage_before,
                 usage=progress.usage,
             )
-            if not extraction_started:
-                raise RuntimeError("extraction capability event was not observed")
         except asyncio.CancelledError:
             record.extraction_stage = StageSnapshot(
                 name="extraction",
@@ -567,6 +533,27 @@ class FetchAgentRunner:
                 usage=progress.usage_snapshot().delta_from(usage_before),
             )
             raise
+        except SkillSelectionError as error:
+            record.extraction_stage = StageSnapshot(
+                name="extraction",
+                status="failed",
+                duration_ms=_duration_ms(stage_started_at),
+                usage=progress.usage_snapshot().delta_from(usage_before),
+            )
+            self._log_error_type("router", error)
+            raise SkillSelectionFailedError() from error
+        except ModelHTTPError as error:
+            record.extraction_stage = StageSnapshot(
+                name="extraction",
+                status="failed",
+                duration_ms=_duration_ms(stage_started_at),
+                usage=progress.usage_snapshot().delta_from(usage_before),
+            )
+            self._log_model_http_error("extraction", error)
+            raise ModelServiceRequestError(
+                status_code=error.status_code,
+                stage="extraction",
+            ) from error
         except Exception as error:
             record.extraction_stage = StageSnapshot(
                 name="extraction",
@@ -586,19 +573,31 @@ class FetchAgentRunner:
         await self._update_record(record)
         return result
 
+    async def _runtime_snapshot(
+        self,
+    ) -> tuple[PydanticFetchRuntime, SkillRuntimeRegistry]:
+        if self._runtime_provider is not None:
+            snapshot = await self._runtime_provider.get_snapshot()
+            return snapshot.runtime, snapshot.runtime_registry
+        if self._runtime is None or self._runtime_registry is None:
+            raise RuntimeError("fetch runtime is not configured")
+        return self._runtime, self._runtime_registry
+
     @staticmethod
     def _verify_runtime_result(
         result: _RuntimeMetadata,
         *,
-        expected_capability: str,
+        allowed_capabilities: frozenset[str],
         usage_before: UsageSnapshot,
         usage: RunUsage,
     ) -> None:
         actual_delta = UsageSnapshot.from_usage(usage).delta_from(usage_before)
         if result.usage_delta != actual_delta:
             raise RuntimeError("runtime usage delta does not match shared usage")
-        if result.loaded_capabilities != {expected_capability}:
-            raise RuntimeError("runtime loaded an unexpected capability set")
+        if not result.loaded_capabilities.issubset(allowed_capabilities):
+            raise RuntimeError("runtime loaded an unexpected capability")
+        if len(result.loaded_capabilities) > 1:
+            raise SkillSelectionError("runtime loaded multiple capabilities")
         if result.model_request_count != actual_delta.requests:
             raise RuntimeError("runtime model request count does not match usage")
 
@@ -613,38 +612,7 @@ class FetchAgentRunner:
 
     @staticmethod
     def _build_prompt(request: FetchRunRequest) -> str:
-        return json.dumps(
-            {
-                "document_text": request.document_text,
-                "message": request.message,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-
-    @staticmethod
-    def _unsupported_material_answer(intent: IntentResult) -> DirectAnswerResult:
-        return DirectAnswerResult(
-            reason=DirectAnswerReason.UNSUPPORTED_MATERIAL,
-            answer=(
-                f"已识别材料类型为 {intent.document_type.value}，"
-                "但当前取数 Agent 尚未配置该类型的提取能力。"
-            ),
-            detected_document_type=intent.document_type,
-        )
-
-    @staticmethod
-    def _document_is_blank(document_text: str | None) -> bool:
-        return document_text is None or not document_text.strip()
-
-    @staticmethod
-    def _missing_document_answer() -> DirectAnswerResult:
-        return DirectAnswerResult(
-            reason=DirectAnswerReason.MISSING_DOCUMENT,
-            answer="请补充需要取数的材料正文后再试。",
-        )
+        return request.message
 
     async def _create_record(self, record: RunRecord) -> None:
         try:
@@ -892,3 +860,13 @@ class FetchAgentRunner:
     @staticmethod
     def _log_error_type(stage: str, error: BaseException) -> None:
         _LOGGER.error("Fetch Agent %s failed (%s)", stage, type(error).__name__)
+
+    @staticmethod
+    def _log_model_http_error(stage: RunStageName, error: ModelHTTPError) -> None:
+        _LOGGER.error(
+            "Fetch Agent model request failed stage=%s model=%s status_code=%s retry_after=%s",
+            stage,
+            error.model_name,
+            error.status_code,
+            error.retry_after,
+        )

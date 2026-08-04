@@ -14,7 +14,7 @@ from pydantic import (
 from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
-    DirectAnswerResult,
+    FetchDecision,
     FetchResult,
     IntentResult,
     ResultFormat,
@@ -25,13 +25,11 @@ from app.runtime.model import EffectiveThinking
 RunEventType = Literal[
     "run.started",
     "stage.started",
-    "intent.completed",
-    "direct_answer.completed",
+    "decision.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
     "stage.completed",
-    "output.snapshot",
     "output.delta",
     "run.completed",
     "run.failed",
@@ -40,13 +38,11 @@ RunEventType = Literal[
 PUBLIC_EVENT_TYPES: tuple[RunEventType, ...] = (
     "run.started",
     "stage.started",
-    "intent.completed",
-    "direct_answer.completed",
+    "decision.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
     "stage.completed",
-    "output.snapshot",
     "output.delta",
     "run.completed",
     "run.failed",
@@ -56,8 +52,7 @@ _NONTERMINAL_PROCESS_EVENT_TYPES = frozenset(
     {
         "run.started",
         "stage.started",
-        "intent.completed",
-        "direct_answer.completed",
+        "decision.completed",
         "skill.selected",
         "capability.loaded",
         "model.request.completed",
@@ -161,6 +156,7 @@ class PublicEventData(BaseModel):
     requested_thinking: ThinkingLevel | None = None
     effective_thinking: EffectiveThinking | None = None
     intent: IntentResult | None = None
+    decision: FetchDecision | None = None
     skill_id: str | None = Field(
         default=None,
         min_length=1,
@@ -222,20 +218,13 @@ class RunEvent(BaseModel):
                 "stage.started requires a runnable stage and running status"
             )
 
-        if self.event_type == "intent.completed":
+        if self.event_type == "decision.completed":
             if self.stage != "intent" or self.status != "completed":
                 raise ValueError(
-                    "intent.completed requires intent stage and completed status"
+                    "decision.completed requires intent stage and completed status"
                 )
-            if self.data is None or self.data.intent is None:
-                raise ValueError("intent.completed requires data.intent")
-
-        if self.event_type == "direct_answer.completed" and (
-            self.stage != "router" or self.status != "completed"
-        ):
-            raise ValueError(
-                "direct_answer.completed requires router stage and completed status"
-            )
+            if self.data is None or self.data.decision is None:
+                raise ValueError("decision.completed requires data.decision")
 
         if self.event_type == "skill.selected":
             if self.stage != "router" or self.status != "completed":
@@ -288,24 +277,6 @@ class RunEvent(BaseModel):
                 "stage.completed requires a runnable stage and completed status"
             )
 
-        if self.event_type == "output.snapshot":
-            if self.stage != "extraction" or self.status != "running":
-                raise ValueError(
-                    "output.snapshot requires extraction stage and running status"
-                )
-            if (
-                self.data is None
-                or self.data.result_format != "json"
-                or self.data.partial is not True
-                or not isinstance(self.data.result, dict)
-                or self.data.delta is not None
-            ):
-                raise ValueError(
-                    "output.snapshot requires a partial JSON object without delta"
-                )
-            if self.error is not None or self.usage_delta is not None:
-                raise ValueError("output.snapshot must not include error or usage")
-
         if self.event_type == "output.delta":
             if self.stage != "extraction" or self.status != "running":
                 raise ValueError(
@@ -313,7 +284,7 @@ class RunEvent(BaseModel):
                 )
             if (
                 self.data is None
-                or self.data.result_format not in {"markdown", "text"}
+                or self.data.result_format != "text"
                 or self.data.partial is not True
                 or not self.data.delta
                 or self.data.result is not None
@@ -351,18 +322,8 @@ class RunEvent(BaseModel):
                 raise ValueError("run.completed requires data.result")
             if self.data.result_format is None:
                 raise ValueError("run.completed requires data.result_format")
-            is_direct_answer = isinstance(self.data.result, DirectAnswerResult) or (
-                isinstance(self.data.result, dict)
-                and self.data.result.get("result_type") == "direct_answer"
-            )
-            if is_direct_answer:
-                if self.data.result_format != "text":
-                    raise ValueError("direct answer requires text result_format")
-            elif isinstance(self.data.result, dict):
-                if self.data.result_format != "json":
-                    raise ValueError("JSON result requires json result_format")
-            elif self.data.result_format not in {"markdown", "text"}:
-                raise ValueError("text result requires markdown or text result_format")
+            if self.data.result_format != "text":
+                raise ValueError("business result requires text result_format")
             if self.error is not None:
                 raise ValueError("run.completed must not include error")
             if self.data.partial is not None or self.data.delta is not None:
@@ -397,6 +358,7 @@ class RunRecord(BaseModel):
     effective_thinking: EffectiveThinking | None = None
     model_name: str = Field(min_length=1, max_length=200)
     intent: IntentResult | None = None
+    decision: FetchDecision | None = None
     selected_skill_id: str | None = Field(default=None, min_length=1, max_length=200)
     intent_stage: StageSnapshot | None = None
     extraction_stage: StageSnapshot | None = None

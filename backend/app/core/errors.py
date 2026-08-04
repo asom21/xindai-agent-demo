@@ -68,6 +68,41 @@ class ExtractionRunFailedError(AppError):
         )
 
 
+class ModelServiceRequestError(AppError):
+    def __init__(self, *, status_code: int, stage: RunStageName) -> None:
+        if status_code in {401, 403}:
+            code = "model_service_auth_failed"
+            message = "模型服务鉴权失败"
+        elif status_code in {408, 504}:
+            code = "model_request_timeout"
+            message = "模型请求超时"
+        elif status_code == 429:
+            code = "model_rate_limited"
+            message = "模型服务请求过于频繁"
+        elif 500 <= status_code <= 599:
+            code = "model_service_unavailable"
+            message = "模型服务暂时不可用"
+        else:
+            code = "model_request_rejected"
+            message = "模型服务拒绝了请求"
+        super().__init__(
+            code=code,
+            message=message,
+            http_status=502,
+            stage=stage,
+        )
+
+
+class SkillSelectionFailedError(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            code="skill_selection_failed",
+            message="业务 Skill 选择失败",
+            http_status=502,
+            stage="router",
+        )
+
+
 class ClientDisconnectedError(AppError):
     def __init__(self, stage: RunStageName | None = None) -> None:
         super().__init__(
@@ -94,6 +129,42 @@ class TestCaseNotFoundError(AppError):
             code="test_case_not_found",
             message="测试案例不存在",
             http_status=404,
+        )
+
+
+class SkillConfigurationInvalidError(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            code="skill_config_invalid",
+            message="Skill 或材料路由配置无效",
+            http_status=422,
+        )
+
+
+class SkillEditConflictError(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            code="skill_edit_conflict",
+            message="Skill 配置已被其他修改覆盖，请刷新后重试",
+            http_status=409,
+        )
+
+
+class SkillNotFoundError(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            code="skill_not_found",
+            message="Skill 不存在",
+            http_status=404,
+        )
+
+
+class SkillOperationNotAllowedError(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            code="skill_operation_not_allowed",
+            message="当前 Skill 操作不允许",
+            http_status=409,
         )
 
 

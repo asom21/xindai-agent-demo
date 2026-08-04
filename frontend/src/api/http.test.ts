@@ -6,8 +6,7 @@ import { openFetchRun } from "../features/fetch-agent/services/fetchAgentApi";
 import { StreamProtocolError } from "../features/fetch-agent/services/streamProtocol";
 
 const validRequest: FetchRunRequest = {
-  message: "提取资产负债表",
-  document_text: '{"report_year":"2025"}',
+  message: '提取资产负债表：{"report_year":"2025"}',
   thinking_level: "low",
 };
 const RUN_ID = "11111111-1111-4111-8111-111111111111";

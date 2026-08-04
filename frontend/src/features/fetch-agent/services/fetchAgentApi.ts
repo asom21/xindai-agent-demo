@@ -7,6 +7,7 @@ import {
 } from "../../../api/http";
 import type {
   FetchRunRequest,
+  FetchDecision,
   FetchResult,
   FetchTestCaseCatalog,
   FetchTestCaseContent,
@@ -72,6 +73,7 @@ const PUBLIC_EVENT_DATA_KEYS = new Set([
   "requested_thinking",
   "effective_thinking",
   "intent",
+  "decision",
   "skill_id",
   "capability_id",
   "model_request_count",
@@ -91,47 +93,7 @@ const USAGE_KEYS: (keyof UsageSnapshot)[] = [
   "cache_write_tokens",
   "total_tokens",
 ];
-const RESULT_FORMATS = new Set(["json", "markdown", "text"]);
-const DIRECT_ANSWER_KEYS = new Set([
-  "result_type",
-  "reason",
-  "answer",
-  "detected_document_type",
-]);
-const DIRECT_ANSWER_REQUIRED_KEYS = new Set([
-  "result_type",
-  "reason",
-  "answer",
-]);
-const DIRECT_ANSWER_REASONS = new Set([
-  "chat",
-  "missing_document",
-  "out_of_scope",
-  "unsupported_material",
-]);
-const MATERIAL_TYPES = new Set([
-  "Valueadded_invoice",
-  "Common_invoice",
-  "Quota_invoice",
-  "Taxi_invoice",
-  "Train_ticket",
-  "ID_Card",
-  "Business_License",
-  "Balance_Sheet",
-  "Cash_Flow_Statement",
-  "Income_Statement",
-  "Bank_Statement",
-  "Alipay_Statement",
-  "WeChatPay_Statement",
-  "other",
-]);
-const OTHER_TAGS = new Set([
-  "主体与股权信息",
-  "治理与人员信息",
-  "经营与产品信息",
-  "合作与资信信息",
-  "财务信息",
-]);
+const RESULT_FORMATS = new Set(["text"]);
 const ACTIVE_STAGES = new Set<RunStageName>([
   "intent",
   "extraction",
@@ -143,7 +105,7 @@ const ISO_TIMESTAMP_PATTERN =
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const SKILL_CAPABILITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PUBLIC_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/;
-const SKILL_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const MATERIAL_TYPE_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
 const SKILL_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const SKILL_ROLES = new Set(["intent", "business"]);
 const SKILL_CATALOG_KEYS = new Set(["items"]);
@@ -153,7 +115,6 @@ const SKILL_ITEM_KEYS = new Set([
   "enabled",
   "content_hash",
   "role",
-  "material_types",
 ]);
 const HEALTH_KEYS = new Set([
   "status",
@@ -176,6 +137,7 @@ const TEST_CASE_METADATA_KEYS = new Set([
 ]);
 const TEST_CASE_CONTENT_KEYS = new Set(["id", "name", "content"]);
 const TEST_CASE_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SKILL_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const RUN_RECORD_KEYS = new Set([
   "run_id",
   "conversation_id",
@@ -186,6 +148,7 @@ const RUN_RECORD_KEYS = new Set([
   "effective_thinking",
   "model_name",
   "intent",
+  "decision",
   "selected_skill_id",
   "intent_stage",
   "extraction_stage",
@@ -281,21 +244,14 @@ const isSkillMetadata = (value: unknown): value is SkillMetadata => {
     !isBoundedString(value.id, 1, 200, SKILL_ID_PATTERN) ||
     typeof value.description !== "string" ||
     value.description.trim().length === 0 ||
-    value.enabled !== true ||
+    typeof value.enabled !== "boolean" ||
     !isPatternString(value.content_hash, SKILL_HASH_PATTERN) ||
     typeof value.role !== "string" ||
-    !SKILL_ROLES.has(value.role) ||
-    !Array.isArray(value.material_types)
+    !SKILL_ROLES.has(value.role)
   ) {
     return false;
   }
-  const materialTypes = value.material_types;
-  return (
-    materialTypes.every(
-      (materialType) =>
-        typeof materialType === "string" && MATERIAL_TYPES.has(materialType),
-    ) && new Set(materialTypes).size === materialTypes.length
-  );
+  return true;
 };
 
 const isStreamingHealthStatus = (
@@ -428,20 +384,9 @@ const isNullableNonNegativeNumber = (value: unknown): boolean =>
 
 const isIntentResult = (value: unknown): boolean =>
   isRecord(value) &&
-  hasOnlyKeys(
-    value,
-    new Set(["document_type", "tags", "confidence", "reason_summary"]),
-  ) &&
-  typeof value.document_type === "string" &&
-  MATERIAL_TYPES.has(value.document_type) &&
-  Array.isArray(value.tags) &&
-  value.tags.every((tag) => typeof tag === "string" && OTHER_TAGS.has(tag)) &&
-  typeof value.confidence === "number" &&
-  Number.isFinite(value.confidence) &&
-  value.confidence >= 0 &&
-  value.confidence <= 1 &&
-  isBoundedString(value.reason_summary, 1, 300) &&
-  (value.document_type === "other" || value.tags.length === 0);
+  hasExactKeys(value, new Set(["document_type", "tag"])) &&
+  isPatternString(value.document_type, MATERIAL_TYPE_PATTERN) &&
+  typeof value.tag === "string";
 
 const isUsageSnapshot = (value: unknown): value is UsageSnapshot =>
   isRecord(value) &&
@@ -500,38 +445,21 @@ const isSafeHttpUrl = (value: unknown): value is string => {
   }
 };
 
-const isDirectAnswerResult = (value: unknown): boolean =>
-  isRecord(value) &&
-  hasOnlyKeys(value, DIRECT_ANSWER_KEYS) &&
-  [...DIRECT_ANSWER_REQUIRED_KEYS].every((key) =>
-    Object.prototype.hasOwnProperty.call(value, key),
-  ) &&
-  value.result_type === "direct_answer" &&
-  typeof value.reason === "string" &&
-  DIRECT_ANSWER_REASONS.has(value.reason) &&
-  isNonEmptyString(value.answer) &&
-  (value.detected_document_type === undefined ||
-    value.detected_document_type === null ||
-    (typeof value.detected_document_type === "string" &&
-      MATERIAL_TYPES.has(value.detected_document_type)));
+const isFetchDecision = (value: unknown): value is FetchDecision => {
+  return isRecord(value) &&
+    value.decision === "route" &&
+    hasExactKeys(value, new Set(["decision", "intent"])) &&
+    isIntentResult(value.intent);
+};
 
 const isFetchResult = (value: unknown): value is FetchResult =>
-  typeof value === "string" || isRecord(value);
+  typeof value === "string";
 
 const isResultFormat = (value: unknown): boolean =>
   typeof value === "string" && RESULT_FORMATS.has(value);
 
 const resultMatchesFormat = (result: FetchResult, format: unknown): boolean => {
-  if (!isResultFormat(format)) {
-    return false;
-  }
-  if (isDirectAnswerResult(result)) {
-    return format === "text";
-  }
-  if (typeof result === "string") {
-    return format === "markdown" || format === "text";
-  }
-  return format === "json";
+  return isResultFormat(format) && typeof result === "string" && format === "text";
 };
 
 const isPublicEventData = (value: unknown): value is PublicEventData => {
@@ -588,6 +516,13 @@ const isPublicEventData = (value: unknown): value is PublicEventData => {
     return false;
   }
   if (
+    value.decision !== undefined &&
+    value.decision !== null &&
+    !isFetchDecision(value.decision)
+  ) {
+    return false;
+  }
+  if (
     value.result_format !== undefined &&
     value.result_format !== null &&
     !isResultFormat(value.result_format)
@@ -625,19 +560,16 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     hasRequiredString(event.data?.requested_thinking),
   "stage.started": (event) =>
     ACTIVE_STAGES.has(event.stage) && event.status === "running",
-  "intent.completed": (event) =>
+  "decision.completed": (event) =>
     event.stage === "intent" &&
     event.status === "completed" &&
-    event.data?.intent != null,
-  "direct_answer.completed": (event) =>
-    event.stage === "router" &&
-    event.status === "completed",
+    event.data?.decision != null,
   "skill.selected": (event) =>
     event.stage === "router" &&
     event.status === "completed" &&
     hasRequiredString(event.data?.skill_id),
   "capability.loaded": (event) =>
-    (event.stage === "intent" || event.stage === "extraction") &&
+    event.stage === "extraction" &&
     event.status === "completed" &&
     hasRequiredString(event.data?.capability_id),
   "model.request.completed": (event) =>
@@ -649,22 +581,12 @@ const EVENT_CONTRACT_GUARDS: Record<RunEventType, EventContractGuard> = {
     event.error == null,
   "stage.completed": (event) =>
     ACTIVE_STAGES.has(event.stage) && event.status === "completed",
-  "output.snapshot": (event) =>
-    event.stage === "extraction" &&
-    event.status === "running" &&
-    event.usage_delta == null &&
-    event.error == null &&
-    event.data?.result_format === "json" &&
-    event.data.partial === true &&
-    isRecord(event.data.result) &&
-    event.data.delta == null,
   "output.delta": (event) =>
     event.stage === "extraction" &&
     event.status === "running" &&
     event.usage_delta == null &&
     event.error == null &&
-    (event.data?.result_format === "markdown" ||
-      event.data?.result_format === "text") &&
+    event.data?.result_format === "text" &&
     event.data.partial === true &&
     isNonEmptyString(event.data.delta) &&
     event.data.result == null,
@@ -705,7 +627,6 @@ const hasNonNullResult = (event: RunEvent): boolean =>
 
 const hasValidEventContract = (event: RunEvent): boolean =>
   (event.event_type === "run.completed" ||
-    event.event_type === "output.snapshot" ||
     !hasNonNullResult(event)) &&
   EVENT_CONTRACT_GUARDS[event.event_type](event);
 
@@ -761,6 +682,7 @@ const isRunRecordResponse = (
         !EFFECTIVE_THINKING_LEVELS.has(value.effective_thinking))) ||
     !isBoundedString(value.model_name, 1, 200) ||
     (value.intent !== null && !isIntentResult(value.intent)) ||
+    (value.decision !== null && !isFetchDecision(value.decision)) ||
     (value.selected_skill_id !== null &&
       !isBoundedString(value.selected_skill_id, 1, 200)) ||
     (value.intent_stage !== null && !isStageSnapshot(value.intent_stage, "intent")) ||
@@ -803,6 +725,9 @@ export const normalizeRunEventEnvelope = (frame: SseFrame): RunEvent | null => {
     return invalidRunEvent();
   }
   if (frame.id !== data.event_id || frame.type !== data.event_type) {
+    return invalidRunEvent();
+  }
+  if (data.event_type === "output.snapshot") {
     return invalidRunEvent();
   }
   if (!isPublicRunEventType(data.event_type as string)) {
@@ -923,13 +848,14 @@ export const fetchRunTrace = async (
   return payload;
 };
 
-export const openFetchRun = async (
-  request: FetchRunRequest,
+export const openRunEventStream = async (
+  path: string,
+  request: unknown,
   onEvent: (event: RunEvent) => void,
   signal?: AbortSignal,
   options?: { onActivity?: () => void },
 ): Promise<void> => {
-  const response = await fetch(`${API_BASE_URL}/agents/fetch/runs`, {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
     method: "POST",
     headers: {
       Accept: "text/event-stream",
@@ -1023,3 +949,16 @@ export const openFetchRun = async (
     reader.releaseLock();
   }
 };
+
+export const openFetchRun = async (
+  request: FetchRunRequest,
+  onEvent: (event: RunEvent) => void,
+  signal?: AbortSignal,
+  options?: { onActivity?: () => void },
+): Promise<void> => openRunEventStream(
+  "/agents/fetch/runs",
+  request,
+  onEvent,
+  signal,
+  options,
+);

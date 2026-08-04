@@ -9,7 +9,7 @@ from pydantic_ai.usage import RunUsage
 
 from app.agents.fetch.models import (
     IntentResult,
-    MaterialType,
+    RouteDecision,
     ThinkingLevel,
 )
 from app.runtime.events import (
@@ -27,13 +27,11 @@ from app.runtime.events import (
 EXPECTED_EVENT_TYPES = (
     "run.started",
     "stage.started",
-    "intent.completed",
-    "direct_answer.completed",
+    "decision.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
     "stage.completed",
-    "output.snapshot",
     "output.delta",
     "run.completed",
     "run.failed",
@@ -62,11 +60,8 @@ def sample_stage_event() -> RunEvent:
     )
 
 
-def _financial_result() -> dict[str, object]:
-    return {
-        "status": "success",
-        "data": {"report_name": "资产负债表", "year_data": []},
-    }
+def _financial_result() -> str:
+    return '{"status":"success","data":{"report_name":"资产负债表"}}'
 
 
 def test_completed_event_exposes_result_format_without_public_validation() -> None:
@@ -81,13 +76,13 @@ def test_completed_event_exposes_result_format_without_public_validation() -> No
             model_request_count=1,
             run_count=1,
             duration_ms=1,
-            result_format="json",
+            result_format="text",
             result=_financial_result(),
         ),
     )
 
     assert event.data is not None
-    assert event.data.result_format == "json"
+    assert event.data.result_format == "text"
     assert "validation" not in PublicEventData.model_fields
     assert "validation" not in RunRecord.model_fields
 
@@ -112,9 +107,8 @@ def test_completed_event_requires_result_format() -> None:
 
 def _valid_process_event_payload(event_type: str) -> dict[str, object]:
     intent = IntentResult(
-        document_type=MaterialType.BALANCE_SHEET,
-        confidence=0.98,
-        reason_summary="材料属于资产负债表",
+        document_type="Balance_Sheet",
+        tag="",
     )
     common: dict[str, object] = {
         "run_id": uuid4(),
@@ -126,15 +120,15 @@ def _valid_process_event_payload(event_type: str) -> dict[str, object]:
             return {**common, "stage": "run", "status": "running"}
         case "stage.started":
             return {**common, "stage": "intent", "status": "running"}
-        case "intent.completed":
+        case "decision.completed":
             return {
                 **common,
                 "stage": "intent",
                 "status": "completed",
-                "data": {"intent": intent.model_dump(mode="json")},
+                "data": {
+                    "decision": RouteDecision(intent=intent).model_dump(mode="json")
+                },
             }
-        case "direct_answer.completed":
-            return {**common, "stage": "router", "status": "completed"}
         case "skill.selected":
             return {
                 **common,
@@ -166,8 +160,7 @@ def _valid_process_event_payload(event_type: str) -> dict[str, object]:
 PROCESS_EVENT_TYPES = (
     "run.started",
     "stage.started",
-    "intent.completed",
-    "direct_answer.completed",
+    "decision.completed",
     "skill.selected",
     "capability.loaded",
     "model.request.completed",
@@ -261,6 +254,7 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         "requested_thinking",
         "effective_thinking",
         "intent",
+        "decision",
         "skill_id",
         "capability_id",
         "model_request_count",
@@ -272,9 +266,8 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         "delta",
     }
     intent = IntentResult(
-        document_type=MaterialType.BALANCE_SHEET,
-        confidence=0.98,
-        reason_summary="材料属于资产负债表",
+        document_type="Balance_Sheet",
+        tag="",
     )
     result = _financial_result()
 
@@ -290,14 +283,14 @@ def test_public_event_data_has_only_planned_typed_fields() -> None:
         model_request_count=2,
         run_count=2,
         duration_ms=12.5,
-        result_format="json",
+        result_format="text",
         result=result,
     )
 
     assert set(PublicEventData.model_fields) == expected_fields
     assert data.trace_available is True
     assert data.intent is intent
-    assert data.result_format == "json"
+    assert data.result_format == "text"
     assert data.result == result
 
 
@@ -476,7 +469,7 @@ def test_model_request_completed_requires_single_request_usage_contract(
                 "model_request_count": 2,
                 "run_count": 1,
                 "duration_ms": 1,
-                "result_format": "json",
+                "result_format": "text",
                 "result": _financial_result(),
             },
         },
@@ -533,7 +526,7 @@ def test_terminal_events_require_authoritative_snapshot_contract(
         {
             "data": {
             "model_request_count": 1,
-            "result_format": "json",
+            "result_format": "text",
                 "result": _financial_result(),
             }
         },
@@ -580,7 +573,7 @@ def test_run_completed_rejects_semantic_contradictions(
             "model_request_count": 1,
             "run_count": 1,
             "duration_ms": 1,
-            "result_format": "json",
+            "result_format": "text",
                 "result": _financial_result(),
         },
     }
@@ -644,11 +637,9 @@ def test_nonterminal_process_events_reject_error_and_result(
         ("run.started", {"status": "completed"}),
         ("stage.started", {"stage": "router"}),
         ("stage.started", {"status": "completed"}),
-        ("intent.completed", {"stage": "router"}),
-        ("intent.completed", {"status": "running"}),
-        ("intent.completed", {"data": None}),
-        ("direct_answer.completed", {"stage": "intent"}),
-        ("direct_answer.completed", {"status": "running"}),
+        ("decision.completed", {"stage": "router"}),
+        ("decision.completed", {"status": "running"}),
+        ("decision.completed", {"data": None}),
         ("skill.selected", {"stage": "intent"}),
         ("skill.selected", {"status": "running"}),
         ("skill.selected", {"data": None}),
@@ -672,9 +663,8 @@ def test_process_event_types_reject_invalid_stage_status_or_required_data(
 
 def test_run_record_reuses_business_models_and_only_accepts_public_statuses() -> None:
     intent = IntentResult(
-        document_type=MaterialType.BALANCE_SHEET,
-        confidence=0.98,
-        reason_summary="材料属于资产负债表",
+        document_type="Balance_Sheet",
+        tag="",
     )
     stage = StageSnapshot(
         name="intent",

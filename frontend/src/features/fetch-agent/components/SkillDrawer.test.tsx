@@ -26,7 +26,6 @@ const catalog = {
     enabled: true as const,
     content_hash: `${index + 1}`.repeat(64),
     role: index === 0 ? "intent" as const : "business" as const,
-    material_types: index === 0 ? ["Balance_Sheet" as const] : [],
   })),
 };
 
@@ -103,7 +102,7 @@ describe("SkillDrawer", () => {
     expect(await screen.findAllByTestId("skill-item")).toHaveLength(6);
     expect(screen.getByText("document-type-routing")).toBeInTheDocument();
     expect(screen.getByText("意图识别 · intent")).toBeInTheDocument();
-    expect(screen.getByText("Balance_Sheet")).toBeInTheDocument();
+    expect(screen.getAllByText("已启用")).toHaveLength(6);
     expect(screen.getByText("1".repeat(12))).toBeInTheDocument();
     expect(screen.queryByText("1".repeat(64))).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /删除|编辑|启停|上传|保存/ })).not.toBeInTheDocument();

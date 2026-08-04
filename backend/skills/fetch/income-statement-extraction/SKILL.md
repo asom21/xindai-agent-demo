@@ -1,6 +1,9 @@
 ---
 name: income-statement-extraction
-description: 按原始利润表 Skill 合同完整提取多年度财务数据并输出标准 JSON。
+description: 处理Income_Statement利润表或损益表，完整提取多年度收入、成本和利润数据。
+metadata:
+  role: business
+  enabled: true
 ---
  
 你基于传入的财务报表表格结构化数据（含文本、单元格坐标bbox、表格行列全部内容），严格执行以下全流程要求：

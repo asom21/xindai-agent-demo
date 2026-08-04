@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
-from app.agents.fetch.models import IntentResult, MaterialType, ThinkingLevel
+from app.agents.fetch.models import FetchDecision, IntentResult, ThinkingLevel
 from app.runtime.events import (
     PublicError,
     RunEvent,
@@ -53,10 +53,9 @@ class SkillCatalogItem(BaseModel):
 
     id: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1)
-    enabled: Literal[True] = True
+    enabled: bool = True
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     role: SkillRole
-    material_types: list[MaterialType]
 
 
 class SkillCatalog(BaseModel):
@@ -124,6 +123,7 @@ class PublicRunRecord(BaseModel):
     effective_thinking: EffectiveThinking | None = None
     model_name: str = Field(min_length=1, max_length=200)
     intent: IntentResult | None = None
+    decision: FetchDecision | None = None
     selected_skill_id: str | None = Field(default=None, min_length=1, max_length=200)
     intent_stage: StageSnapshot | None = None
     extraction_stage: StageSnapshot | None = None

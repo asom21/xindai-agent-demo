@@ -13,12 +13,7 @@ from fastapi.testclient import TestClient
 from pydantic_ai.usage import RunUsage
 from pytest import MonkeyPatch
 
-from app.agents.fetch.models import (
-    DirectAnswerReason,
-    DirectAnswerResult,
-    FetchResult,
-    FetchRunRequest,
-)
+from app.agents.fetch.models import FetchResult, FetchRunRequest
 from app.agents.fetch.runner import FetchAgentRunner, FetchRunProgress
 from app.api.routes import stream_fetch_run
 from app.core.errors import (
@@ -29,13 +24,6 @@ from app.core.errors import (
 from app.core.services import AppServices
 from app.main import create_app
 from app.runtime.events import PublicEventData, RunEvent, UsageSnapshot
-
-
-def _direct_result() -> DirectAnswerResult:
-    return DirectAnswerResult(
-        reason=DirectAnswerReason.CHAT,
-        answer="测试回复",
-    )
 
 
 def _completed_event(run_id: UUID) -> RunEvent:
@@ -51,7 +39,7 @@ def _completed_event(run_id: UUID) -> RunEvent:
             run_count=0,
             duration_ms=0,
             result_format="text",
-            result=_direct_result(),
+            result="测试回复",
         ),
     )
 
@@ -128,7 +116,7 @@ def test_post_run_streams_started_then_completed(
 
     response = client.post(
         "/api/agents/fetch/runs",
-        json={"message": "提取", "document_text": "有效材料", "thinking_level": "low"},
+        json={"message": "提取有效材料", "thinking_level": "low"},
     )
 
     assert response.status_code == 200
@@ -149,7 +137,6 @@ def test_sse_does_not_echo_request_secrets(
         "/api/agents/fetch/runs",
         json={
             "message": secret,
-            "document_text": secret,
             "thinking_level": "low",
         },
     )
@@ -193,7 +180,7 @@ class CancelAwareRunner:
 
 async def test_stream_close_cancels_and_awaits_runner() -> None:
     runner = CancelAwareRunner()
-    request = FetchRunRequest(message="提取", document_text="有效材料")
+    request = FetchRunRequest(message="提取有效材料")
     stream = stream_fetch_run(
         cast(FetchAgentRunner, runner),
         request,
@@ -234,7 +221,7 @@ async def test_consumer_cancellation_retrieves_all_internal_tasks(
     monkeypatch: MonkeyPatch,
 ) -> None:
     runner = CancelAwareRunner()
-    request = FetchRunRequest(message="提取", document_text="有效材料")
+    request = FetchRunRequest(message="提取有效材料")
     created_tasks: list[asyncio.Task[object]] = []
     original_create_task = asyncio.create_task
 
@@ -303,7 +290,7 @@ async def test_failed_event_then_app_error_is_retrieved_by_stream_task() -> None
     try:
         stream = stream_fetch_run(
             cast(FetchAgentRunner, FailedThenRaisesRunner()),
-            FetchRunRequest(message="提取", document_text="有效材料"),
+            FetchRunRequest(message="提取有效材料"),
             heartbeat_interval_ms=10,
         )
         frames = [frame async for frame in stream if not frame.startswith(":")]
@@ -397,7 +384,7 @@ async def test_runner_exception_before_terminal_emits_safe_internal_failure(
 ) -> None:
     stream = stream_fetch_run(
         cast(FetchAgentRunner, RaisesBeforeTerminalRunner()),
-        FetchRunRequest(message="PROMPT-SECRET", document_text="PAYLOAD-SECRET"),
+        FetchRunRequest(message="PROMPT-SECRET PAYLOAD-SECRET"),
         heartbeat_interval_ms=10,
     )
 
@@ -420,7 +407,7 @@ async def test_runner_exception_before_terminal_emits_safe_internal_failure(
 async def test_runner_return_without_terminal_does_not_hang() -> None:
     stream = stream_fetch_run(
         cast(FetchAgentRunner, ReturnsWithoutTerminalRunner()),
-        FetchRunRequest(message="提取", document_text="有效材料"),
+        FetchRunRequest(message="提取有效材料"),
         heartbeat_interval_ms=10,
     )
 
@@ -452,7 +439,7 @@ async def test_direct_app_error_without_terminal_is_always_internal(
 ) -> None:
     stream = stream_fetch_run(
         cast(FetchAgentRunner, DirectAppErrorRunner(runner_error)),
-        FetchRunRequest(message="PROMPT-SECRET", document_text="PAYLOAD-SECRET"),
+        FetchRunRequest(message="PROMPT-SECRET PAYLOAD-SECRET"),
         heartbeat_interval_ms=10,
     )
 
@@ -479,7 +466,7 @@ async def _collect_stream_frames(stream: AsyncGenerator[str]) -> list[str]:
 async def test_runner_self_cancel_without_events_emits_internal_terminal() -> None:
     stream = stream_fetch_run(
         cast(FetchAgentRunner, SelfCancellingRunner()),
-        FetchRunRequest(message="提取", document_text="有效材料"),
+        FetchRunRequest(message="提取有效材料"),
         heartbeat_interval_ms=10,
     )
 
@@ -503,7 +490,7 @@ async def test_runner_self_cancel_after_nonterminal_adds_one_internal_terminal()
     )
     stream = stream_fetch_run(
         cast(FetchAgentRunner, SelfCancellingRunner((started,))),
-        FetchRunRequest(message="提取", document_text="有效材料"),
+        FetchRunRequest(message="提取有效材料"),
         heartbeat_interval_ms=10,
     )
 
@@ -551,7 +538,7 @@ async def test_stream_drops_duplicate_and_cross_run_events(
             FetchAgentRunner,
             SelfCancellingRunner((started, started, foreign_stage, local_stage)),
         ),
-        FetchRunRequest(message="提取", document_text="有效材料"),
+        FetchRunRequest(message="提取有效材料"),
         heartbeat_interval_ms=10,
     )
 
@@ -645,7 +632,7 @@ async def test_fallback_terminal_uses_shared_progress_authoritative_snapshot() -
                 run_count=2,
             ),
         ),
-        FetchRunRequest(message="提取", document_text="有效材料"),
+        FetchRunRequest(message="提取有效材料"),
         heartbeat_interval_ms=10,
     )
 
@@ -673,7 +660,7 @@ async def test_runner_self_cancel_after_queued_terminal_does_not_add_failure() -
     completed = _completed_event(uuid4())
     stream = stream_fetch_run(
         cast(FetchAgentRunner, SelfCancellingRunner((completed,))),
-        FetchRunRequest(message="提取", document_text="有效材料"),
+        FetchRunRequest(message="提取有效材料"),
         heartbeat_interval_ms=10,
     )
 

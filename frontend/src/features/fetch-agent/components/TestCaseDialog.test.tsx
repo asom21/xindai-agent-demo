@@ -96,6 +96,30 @@ describe("TestCaseDialog", () => {
     });
   });
 
+  it("warns before replacing a different visible composer draft", async () => {
+    const user = userEvent.setup();
+    loadCase.mockResolvedValue({
+      id: "bank-statement",
+      name: "银行流水",
+      content: "流水原文📄",
+    });
+    render(
+      <TestCaseDialog
+        open
+        items={items}
+        current={current}
+        composerText="用户尚未发送的草稿"
+        onCancel={vi.fn()}
+        onUse={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /银行流水/ }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("将覆盖输入框现有草稿");
+    expect(screen.getByRole("button", { name: "覆盖并使用" })).toBeEnabled();
+  });
+
   it("keeps page state unchanged when a custom edit is cancelled", async () => {
     const user = userEvent.setup();
     const onCancel = vi.fn();

@@ -6,25 +6,24 @@ import {
   ChevronRight,
   FileText,
   LockKeyhole,
+  SlidersHorizontal,
   Sparkles,
   UserRound,
 } from "lucide-react";
 
 import { ChatComposer } from "../features/fetch-agent/components/ChatComposer";
 import { CollapsibleMessage } from "../features/fetch-agent/components/CollapsibleMessage";
+import { DecisionCard } from "../features/fetch-agent/components/DecisionCard";
 import { ExecutionTimeline } from "../features/fetch-agent/components/ExecutionTimeline";
 import { FormattedResultMessage } from "../features/fetch-agent/components/FormattedResultMessage";
-import { RunMetrics } from "../features/fetch-agent/components/RunMetrics";
 import { SkillDrawer } from "../features/fetch-agent/components/SkillDrawer";
 import {
   TestCaseDialog,
   type TestCaseDraft,
 } from "../features/fetch-agent/components/TestCaseDialog";
-import { ThinkingSelector } from "../features/fetch-agent/components/ThinkingSelector";
 import { useFetchRun } from "../features/fetch-agent/hooks/useFetchRun";
 import {
   fetchHealthStatus,
-  fetchTestCase,
   fetchTestCaseCatalog,
 } from "../features/fetch-agent/services/fetchAgentApi";
 import type {
@@ -41,6 +40,13 @@ type HealthState =
 
 type VisibleThinkingLevel = "low" | "high";
 
+const EMPTY_DRAFT: TestCaseDraft = {
+  caseId: null,
+  name: "选择测试案例",
+  text: "",
+  originalText: null,
+};
+
 const CUSTOM_DRAFT: TestCaseDraft = {
   caseId: null,
   name: "自定义输入",
@@ -53,10 +59,9 @@ const isAbortError = (error: unknown): boolean =>
 
 export const FetchAgentPage = () => {
   const [testCases, setTestCases] = useState<FetchTestCaseMetadata[]>([]);
-  const [caseDraft, setCaseDraft] = useState<TestCaseDraft>(CUSTOM_DRAFT);
+  const [caseDraft, setCaseDraft] = useState<TestCaseDraft>(EMPTY_DRAFT);
   const [caseDialogOpen, setCaseDialogOpen] = useState(false);
   const [caseCatalogError, setCaseCatalogError] = useState<string | undefined>();
-  const [caseBodyError, setCaseBodyError] = useState<string | undefined>();
   const [caseLoading, setCaseLoading] = useState(true);
   const [thinking, setThinking] = useState<VisibleThinkingLevel>("low");
   const [message, setMessage] = useState("");
@@ -95,34 +100,11 @@ export const FetchAgentPage = () => {
         }
         setTestCases(catalog.items);
         setCaseCatalogError(undefined);
-        const first = catalog.items[0];
-        if (!first) {
-          setCaseDraft(CUSTOM_DRAFT);
-          return;
-        }
-        try {
-          const body = await fetchTestCase(first.id, controller.signal);
-          if (!controller.signal.aborted) {
-            setCaseBodyError(undefined);
-            setCaseDraft({
-              caseId: body.id,
-              name: body.name,
-              text: body.content,
-              originalText: body.content,
-            });
-          }
-        } catch (error) {
-          if (!controller.signal.aborted && !isAbortError(error)) {
-            setCaseBodyError("默认案例正文加载失败，可选择其他案例或使用自定义输入。");
-            setCaseDraft(CUSTOM_DRAFT);
-          }
-        }
       } catch (error) {
         if (!controller.signal.aborted && !isAbortError(error)) {
           setTestCases([]);
           setCaseCatalogError("测试案例目录加载失败，请使用自定义输入。");
-          setCaseBodyError(undefined);
-          setCaseDraft(CUSTOM_DRAFT);
+          setCaseDraft(EMPTY_DRAFT);
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -154,19 +136,35 @@ export const FetchAgentPage = () => {
       ? fetchRun.result
       : JSON.stringify(fetchRun.result, null, 2);
 
+  const updateMessage = (value: string) => {
+    setMessage(value);
+    setCaseDraft((current) => {
+      if (current.caseId !== null || current.originalText !== null) {
+        return { ...current, text: value };
+      }
+      return value.length > 0 ? { ...CUSTOM_DRAFT, text: value } : EMPTY_DRAFT;
+    });
+  };
+
   const sendMessage = () => {
     if (!canSend) {
       return;
     }
     const outgoing = message;
+    const outgoingDraft = caseDraft;
     setMessage("");
+    setCaseDraft(EMPTY_DRAFT);
     void fetchRun.start({
       message: outgoing,
-      documentText: caseDraft.text.trim().length > 0 ? caseDraft.text : null,
       thinkingLevel: thinking,
     }).then((accepted) => {
       if (!accepted) {
         setMessage((current) => current || outgoing);
+        setCaseDraft((current) =>
+          current.caseId === null && current.name === EMPTY_DRAFT.name && current.text === ""
+            ? outgoingDraft
+            : current,
+        );
       }
     });
   };
@@ -191,6 +189,10 @@ export const FetchAgentPage = () => {
             <Sparkles size={16} aria-hidden="true" />
             查看 Skill
           </button>
+          <Link className="fetch-agent-skill-button" to="/ops/skills">
+            <SlidersHorizontal size={16} aria-hidden="true" />
+            Skill 配置
+          </Link>
           {healthState.kind === "loading" && (
             <p className="fetch-agent-service fetch-agent-service--loading" role="status">
               <span aria-hidden="true" />服务连接中
@@ -236,7 +238,6 @@ export const FetchAgentPage = () => {
               </span>
               <ChevronRight size={18} aria-hidden="true" />
             </button>
-            <ThinkingSelector value={thinking} onChange={setThinking} disabled={running} />
           </div>
 
           <div className="fetch-agent-chat__body">
@@ -245,7 +246,7 @@ export const FetchAgentPage = () => {
                 <span aria-hidden="true"><Sparkles size={22} /></span>
                 <h2>准备开始取数对话</h2>
                 <p>
-                  输入问题即可开始；需要取数时可选择测试案例，系统会先判断是直接回答还是加载 Skill
+                  提交完整材料即可开始；系统会先识别材料类型，再按需加载对应 Skill，
                   生成 Skill 约定的 JSON、Markdown 或文本结果。
                 </p>
               </div>
@@ -292,31 +293,25 @@ export const FetchAgentPage = () => {
             )}
 
             {fetchRun.hasEvents && (
+              fetchRun.decision && <DecisionCard decision={fetchRun.decision} />
+            )}
+
+            {fetchRun.hasEvents && (
               <ExecutionTimeline
                 process={fetchRun.process}
                 status={fetchRun.status}
                 metrics={fetchRun.metrics}
+                traceRunId={fetchRun.traceRunId ?? fetchRun.metrics.runId}
                 error={fetchRun.error}
                 connectionStatus={fetchRun.connectionStatus}
               />
             )}
 
-            {fetchRun.error && (
+            {fetchRun.error && !fetchRun.hasEvents && (
               <p className="fetch-run-feedback" role="alert">
                 {fetchRun.error.message}
               </p>
             )}
-
-            {fetchRun.hasEvents &&
-              (fetchRun.traceRunId || fetchRun.metrics.runId || fetchRun.metrics.usage) && (
-                <RunMetrics
-                  traceRunId={fetchRun.traceRunId}
-                  model={fetchRun.model}
-                  requestedThinking={fetchRun.requestedThinking}
-                  effectiveThinking={fetchRun.effectiveThinking}
-                  metrics={fetchRun.metrics}
-                />
-              )}
 
             {!serviceReady && healthState.kind !== "loading" && (
               <p className="fetch-agent-readiness" role="status">
@@ -328,11 +323,13 @@ export const FetchAgentPage = () => {
           </div>
           <ChatComposer
             value={message}
-            onChange={setMessage}
+            onChange={updateMessage}
             onSend={sendMessage}
             onCancel={fetchRun.cancel}
             canSend={canSend}
             running={running}
+            thinkingLevel={thinking}
+            onThinkingChange={setThinking}
           />
         </section>
       </div>
@@ -342,12 +339,12 @@ export const FetchAgentPage = () => {
         running={running}
         items={testCases}
         current={caseDraft}
-        catalogError={caseCatalogError ?? caseBodyError}
+        composerText={message}
+        catalogError={caseCatalogError}
         onCancel={() => setCaseDialogOpen(false)}
-        onCaseLoaded={() => setCaseBodyError(undefined)}
         onUse={(draft) => {
+          setMessage(draft.text);
           setCaseDraft(draft);
-          setCaseBodyError(undefined);
           setCaseDialogOpen(false);
         }}
       />

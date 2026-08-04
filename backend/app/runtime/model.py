@@ -46,6 +46,7 @@ def create_model_runtime(settings: Settings) -> ModelRuntime | None:
     client = AsyncOpenAI(
         api_key=settings.deepseek_api_key.get_secret_value(),
         base_url=str(settings.deepseek_base_url),
+        max_retries=settings.deepseek_http_max_retries,
     )
     provider = DeepSeekProvider(openai_client=client)
     profile = provider.model_profile(settings.deepseek_model)

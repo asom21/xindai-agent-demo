@@ -1,6 +1,9 @@
 ---
 name: cash-flow-statement-extraction
-description: 按原始现金流量表 Skill 合同完整提取多年度财务数据并输出标准 JSON。
+description: 处理Cash_Flow_Statement现金流量表，完整提取多年度经营、投资和筹资活动现金流数据。
+metadata:
+  role: business
+  enabled: true
 ---
 
 你基于传入的财务报表表格结构化数据（含文本、单元格坐标bbox、表格行列全部原始内容），严格执行以下全流程要求：

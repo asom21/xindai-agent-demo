@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, CircleCheck, CircleX, LoaderCircle } from "lucide-react";
+import { Link } from "react-router-dom";
+import { ChevronDown, CircleCheck, CircleX, ExternalLink, LoaderCircle } from "lucide-react";
 
 import type {
   FetchConnectionStatus,
@@ -12,6 +13,7 @@ interface ExecutionTimelineProps {
   process: RunProcessItem[];
   status: FetchRunStatus;
   metrics: RunMetrics;
+  traceRunId?: string;
   error?: PublicError;
   connectionStatus?: FetchConnectionStatus;
 }
@@ -24,9 +26,6 @@ const STAGE_LABELS: Record<RunStageName, string> = {
 };
 
 const phaseLabel = (item: RunProcessItem): string => {
-  if (item.type === "direct_answer.completed") {
-    return "直接回答";
-  }
   if (item.type === "skill.selected" || item.type === "capability.loaded") {
     return "Skill 加载";
   }
@@ -37,10 +36,8 @@ const eventDescription = (type: RunEventType, label: string): string => {
   switch (type) {
     case "stage.started":
       return `${label}进行中`;
-    case "intent.completed":
+    case "decision.completed":
       return "意图识别完成";
-    case "direct_answer.completed":
-      return "已生成自然语言回复";
     case "skill.selected":
       return "业务 Skill 已选择";
     case "capability.loaded":
@@ -74,21 +71,37 @@ const summaryText = (
   }
   const currentStage = process.length > 0
     ? phaseLabel(process[process.length - 1])
-    : "准备运行";
+    : "意图识别";
   const connectionText = connectionStatus === "healthy"
     ? "连接正常"
     : "正在确认运行状态";
   return `当前阶段：${currentStage} · 已运行 ${durationText(metrics.durationMs)} · ${connectionText}`;
 };
 
+const requestProgressText = (
+  status: FetchRunStatus,
+  modelRequestCount: number | undefined,
+): string => {
+  const completed = modelRequestCount ?? 0;
+  if (status === "running") {
+    return completed === 0
+      ? "模型请求进行中"
+      : `已完成 ${completed} 次 · 请求进行中`;
+  }
+  return `${completed} 次模型请求`;
+};
+
 export const ExecutionTimeline = ({
   process,
   status,
   metrics,
+  traceRunId,
   error,
   connectionStatus = "healthy",
 }: ExecutionTimelineProps) => {
-  const [expanded, setExpanded] = useState(status === "running" || status === "failed");
+  const [expanded, setExpanded] = useState(
+    status === "running" || status === "failed" || status === "cancelled",
+  );
   const previousStatus = useRef<FetchRunStatus>(status);
   const latestItem = useRef<HTMLLIElement>(null);
   const failedItem = useRef<HTMLLIElement>(null);
@@ -102,16 +115,12 @@ export const ExecutionTimeline = ({
       return true;
     });
   }, [process]);
-  const isDirectAnswer = uniqueProcess.some(
-    (item) => item.type === "direct_answer.completed",
-  );
-
   useEffect(() => {
     if (previousStatus.current === status) {
       return;
     }
     previousStatus.current = status;
-    if (status === "running" || status === "failed") {
+    if (status === "running" || status === "failed" || status === "cancelled") {
       setExpanded(true);
     } else if (status === "success") {
       setExpanded(false);
@@ -145,7 +154,14 @@ export const ExecutionTimeline = ({
           </span>
           <ChevronDown className="execution-timeline__chevron" size={17} aria-hidden="true" />
         </button>
-        <small>{metrics.modelRequestCount ?? 0} 次模型请求</small>
+        <div className="execution-timeline__meta">
+          <small>{requestProgressText(status, metrics.modelRequestCount)}</small>
+          {traceRunId && (
+            <Link to={`/runs/${traceRunId}`}>
+              查看链路 <ExternalLink size={14} aria-hidden="true" />
+            </Link>
+          )}
+        </div>
       </div>
 
       <div className="execution-timeline__content" hidden={!expanded}>
@@ -172,9 +188,7 @@ export const ExecutionTimeline = ({
               <span className="execution-timeline__dot" aria-hidden="true" />
               <div>
                 <strong>完成</strong>
-                <span>
-                  {isDirectAnswer ? "处理完成" : "结构化结果已生成"}
-                </span>
+                <span>业务结果已生成</span>
               </div>
             </li>
           )}
@@ -185,7 +199,13 @@ export const ExecutionTimeline = ({
               aria-label={`失败阶段：${failedLabel}`}
             >
               <span className="execution-timeline__dot" aria-hidden="true" />
-              <div><strong>{failedLabel}</strong><span>该阶段执行失败</span></div>
+              <div><strong>{failedLabel}</strong><span role="alert">{error?.message ?? "该阶段执行失败"}</span></div>
+            </li>
+          )}
+          {status === "cancelled" && (
+            <li className="execution-timeline__item execution-timeline__item--failed">
+              <span className="execution-timeline__dot" aria-hidden="true" />
+              <div><strong>运行已取消</strong><span role="alert">{error?.message ?? "本次运行已取消"}</span></div>
             </li>
           )}
         </ol>

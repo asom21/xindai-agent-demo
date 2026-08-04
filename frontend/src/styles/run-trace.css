@@ -91,7 +91,7 @@
 .run-trace-badge--pending,
 .run-trace-badge--running { background: #fff1d8; color: #744400; }
 .run-trace-badge--completed,
-.run-trace-badge--responded { background: #e2f3e9; color: #08643f; }
+.run-trace-badge--unsupported { background: #fff4d6; color: #73510d; }
 .run-trace-badge--failed { background: #f9e6e9; color: #a8293a; }
 .run-trace-badge--cancelled,
 .run-trace-badge--skipped { background: #eaf0f5; color: #536174; }
@@ -280,4 +280,9 @@
   .run-trace-header__actions { display: grid; }
   .run-trace-header__actions a { justify-content: center; }
   .run-trace-step__meta { grid-template-columns: minmax(0, 1fr); }
+}
+.run-trace-decision {
+  width: min(100%, 1180px);
+  margin: 0 auto 20px;
+  box-shadow: 0 12px 32px rgb(33 63 96 / 8%);
 }

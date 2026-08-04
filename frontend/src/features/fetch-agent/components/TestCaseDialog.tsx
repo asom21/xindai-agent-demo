@@ -17,6 +17,7 @@ interface TestCaseDialogProps {
   running?: boolean;
   items: FetchTestCaseMetadata[];
   current: TestCaseDraft;
+  composerText?: string;
   catalogError?: string;
   onCancel: () => void;
   onCaseLoaded?: () => void;
@@ -33,6 +34,7 @@ export const TestCaseDialog = ({
   running = false,
   items,
   current,
+  composerText = "",
   catalogError,
   onCancel,
   onCaseLoaded,
@@ -192,6 +194,7 @@ export const TestCaseDialog = ({
     !loadFailed &&
     caseBodyReady &&
     (custom || text.trim().length > 0);
+  const willOverwrite = composerText.trim().length > 0 && composerText !== text;
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (event.key === "Escape") {
@@ -326,6 +329,11 @@ export const TestCaseDialog = ({
           >
             恢复案例原文
           </button>
+          {willOverwrite && (
+            <p className="test-case-dialog__overwrite" role="status">
+              将覆盖输入框现有草稿
+            </p>
+          )}
           <div>
             <button type="button" onClick={onCancel}>取消</button>
             <button
@@ -344,7 +352,7 @@ export const TestCaseDialog = ({
                 });
               }}
             >
-              使用此输入
+              {willOverwrite ? "覆盖并使用" : "使用此输入"}
             </button>
           </div>
         </footer>

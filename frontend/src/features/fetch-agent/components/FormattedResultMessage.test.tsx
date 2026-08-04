@@ -14,7 +14,7 @@ describe("FormattedResultMessage", () => {
     });
     const content = JSON.stringify({ status: "success", data: { amount: 100 } });
 
-    render(<FormattedResultMessage content={content} format="json" />);
+    render(<FormattedResultMessage content={content} format="text" />);
 
     const code = screen.getByText(/"amount": 100/);
     expect(code.textContent).toContain('\n  "data": {');
@@ -24,11 +24,18 @@ describe("FormattedResultMessage", () => {
     );
   });
 
+  it("keeps malformed JSON-like text as a successful raw message", () => {
+    render(<FormattedResultMessage content={'{"status":'} format="text" />);
+
+    expect(screen.queryByText("JSON 结果")).not.toBeInTheDocument();
+    expect(screen.getByText('{"status":')).toBeInTheDocument();
+  });
+
   it("renders GFM Markdown without enabling raw HTML", () => {
     const { container } = render(
       <FormattedResultMessage
         content={"## 流水结果\n\n| 日期 | 金额 |\n| --- | ---: |\n| 2026-08-01 | 100 |\n\n<script>alert(1)</script>"}
-        format="markdown"
+        format="text"
       />,
     );
 
